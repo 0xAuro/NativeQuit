@@ -685,7 +685,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             cx,
             draw_btn_y + btn_h + 26.0 * scale,
-            static_view("D-Pad / Mouse: Select     A / Enter: Confirm     B / Esc: Back"),
+            static_view("D-Pad / Arrows / Mouse: Select     A / Enter: Confirm     B / Esc: Back"),
             14.5 * scale,
             VISE_FONT_REGULAR,
             0.64,
