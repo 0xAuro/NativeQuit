@@ -11,12 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Added `skip_confirmation = false` option in `NativeQuit.ini` (with live hot-reload) to bypass the confirmation modal and quit immediately when selecting **Quit Game**.
+- Added a `skip_confirmation` setting in `NativeQuit.ini` (defaults to `false`) if you want **Quit Game** to exit immediately without showing the confirmation screen. Changes apply live without restarting the game.
 
 ### Fixed
 
-- Added a Win32 `GetAsyncKeyState` keyboard polling fallback (plus Up/Down/W/S support), System32 `xinput1_4.dll` fallback, and `winmm.dll` (`joyGetPosEx`) DirectInput/HID gamepad fallback so keyboard and controllers work reliably across all ports.
-- Added shared process-scoped toast slot stacking (`Local\AuroViseToastSlot_*`) so update toasts from multiple plugins stack cleanly instead of overlapping.
+- Improved controller and keyboard compatibility across all ports (supports arrow keys, WASD, PlayStation/DualSense, Xbox, and generic controllers).
+- Update alert popups now stack neatly instead of overlapping if multiple mods show an update notice at the same time.
 
 ## [0.1.0] - 2026-12-18
 
