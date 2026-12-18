@@ -1067,9 +1067,8 @@ fn ensure_pause_entry_registered() {
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
-    if MODAL_OPEN.load(Ordering::Acquire) {
+    if MODAL_VISIBLE.load(Ordering::Acquire) {
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
-        MODAL_VISIBLE.store(false, Ordering::Release);
         close_modal_now();
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
