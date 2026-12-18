@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Added a Win32 `GetAsyncKeyState` keyboard polling fallback (plus Up/Down/W/S support) alongside VISE `register_key` so keyboard navigation works reliably across all ports.
+- Added a Win32 `GetAsyncKeyState` keyboard polling fallback (plus Up/Down/W/S support), System32 `xinput1_4.dll` fallback, and `winmm.dll` (`joyGetPosEx`) DirectInput/HID gamepad fallback so keyboard and controllers work reliably across all ports.
+- Added shared process-scoped toast slot stacking (`Local\AuroViseToastSlot_*`) so update toasts from multiple plugins stack cleanly instead of overlapping.
 
 ## [0.1.0] - 2026-12-18
 

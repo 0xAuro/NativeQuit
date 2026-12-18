@@ -6,6 +6,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
+
 use crate::config;
 use crate::log;
 use crate::quit_modal::{
@@ -228,7 +240,51 @@ static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
 static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
 static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
-static TOAST_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
+struct ToastActiveState {
+    started: Instant,
+    slot: u32,
+    mutex: usize,
+}
+
+impl ToastActiveState {
+    fn acquire() -> Self {
+        let pid = unsafe { GetCurrentProcessId() };
+        for slot in 0..4u32 {
+            let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
+                .encode_utf16()
+                .collect();
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if h.is_null() {
+                continue;
+            }
+            if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                return Self {
+                    started: Instant::now(),
+                    slot,
+                    mutex: h as usize,
+                };
+            }
+            unsafe { CloseHandle(h) };
+        }
+        Self {
+            started: Instant::now(),
+            slot: 0,
+            mutex: 0,
+        }
+    }
+}
+
+impl Drop for ToastActiveState {
+    fn drop(&mut self) {
+        if self.mutex != 0 {
+            unsafe {
+                CloseHandle(self.mutex as HANDLE);
+            }
+        }
+    }
+}
+
+static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -710,14 +766,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let Some(notice) = update_check::peek_pending() else {
         return;
     };
-    let elapsed_s = {
-        let mut started = TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner());
-        let t0 = *started.get_or_insert_with(Instant::now);
-        t0.elapsed().as_secs_f32()
+    let (elapsed_s, slot) = {
+        let mut guard = TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(ToastActiveState::acquire);
+        (st.started.elapsed().as_secs_f32(), st.slot)
     };
     if elapsed_s >= TOAST_TOTAL_S {
         update_check::clear_pending();
-        *TOAST_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
     let alpha = toast_alpha(elapsed_s);
@@ -732,9 +788,9 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     }
     let scale = (vh / 1080.0).clamp(0.75, 1.5);
     let box_w = (440.0 * scale).min(vw * 0.42);
-    let box_h = 82.0 * scale;
-    let x = 28.0 * scale;
-    let y = (vh - box_h) * 0.5;
+    let box_h = 84.0 * scale;
+    let x = (28.0 * scale).round();
+    let y = ((vh - box_h) * 0.5 + (slot as f32) * (box_h + 12.0 * scale)).round();
     let pad = 16.0 * scale;
 
     let line1 = format!(
@@ -748,8 +804,8 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             draw.ctx,
             x,
             y,
-            box_w,
-            box_h,
+            box_w.round(),
+            box_h.round(),
             0.05,
             0.06,
             0.08,
@@ -760,44 +816,47 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             draw.ctx,
             x,
             y,
-            4.0 * scale,
-            box_h,
+            (4.0 * scale).round(),
+            box_h.round(),
             0.86,
             0.24,
             0.26,
             0.96 * alpha,
             2.0 * scale,
         );
-        (draw.draw_text)(
-            draw.ctx,
+        draw_crisp_text(
+            draw,
             x + pad + 4.0 * scale,
             y + 10.0 * scale,
             static_view("NativeQuit Update"),
-            0.96 * scale,
+            16.5 * scale,
+            VISE_FONT_BOLD,
             0.98,
             0.98,
             1.0,
             alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
-        (draw.draw_text)(
-            draw.ctx,
+        draw_crisp_text(
+            draw,
             x + pad + 4.0 * scale,
             y + 34.0 * scale,
             view_of(&line1),
-            0.86 * scale,
+            14.5 * scale,
+            VISE_FONT_REGULAR,
             0.88,
             0.91,
             0.95,
             0.95 * alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
-        (draw.draw_text)(
-            draw.ctx,
+        draw_crisp_text(
+            draw,
             x + pad + 4.0 * scale,
             y + 56.0 * scale,
             view_of(line2),
-            0.78 * scale,
+            13.0 * scale,
+            VISE_FONT_REGULAR,
             0.66,
             0.72,
             0.82,
@@ -1050,6 +1109,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+    *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let session = SESSION
         .get()
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
