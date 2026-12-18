@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-18
+
+### Added
+
+- Native Pause Menu **Quit Game** entry (VISE ABI 1.5 `register_pause_entry`) with a full-screen confirmation modal (`Cancel` / `Quit Game`), smooth fade-in and fade-out transitions, and full gamepad (SDL3 + XInput), mouse, and keyboard support across all compatible ports.
+- Graceful game exit via `WM_CLOSE` with automatic `ExitProcess(0)` fallback.
+- Optional startup update checker (`check_updates = true` in `NativeQuit.ini`) with a left-aligned DX12 overlay toast (`VISE::_SHOW_HINT` fallback).

@@ -1,0 +1,475 @@
+//! State machine, gamepad/mouse/keyboard input, and clean exit logic for the Quit Game modal.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
+    PostMessageW, WM_CLOSE,
+};
+
+use crate::log;
+
+const VK_BACK: u32 = 0x08;
+const VK_RETURN: u32 = 0x0D;
+const VK_ESCAPE: u32 = 0x1B;
+const VK_SPACE: u32 = 0x20;
+const VK_LEFT: u32 = 0x25;
+const VK_RIGHT: u32 = 0x27;
+const VK_A: u32 = 0x41;
+const VK_D: u32 = 0x44;
+
+const XINPUT_DPAD_LEFT: u16 = 0x0004;
+const XINPUT_DPAD_RIGHT: u16 = 0x0008;
+const XINPUT_A: u16 = 0x1000;
+const XINPUT_B: u16 = 0x2000;
+const STICK_DEADZONE: i16 = 14_000;
+
+const SDL_BUTTON_SOUTH: i32 = 0;
+const SDL_BUTTON_EAST: i32 = 1;
+const SDL_BUTTON_DPAD_LEFT: i32 = 13;
+const SDL_BUTTON_DPAD_RIGHT: i32 = 14;
+const SDL_AXIS_LEFTX: i32 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalButton {
+    Cancel,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalAction {
+    Left,
+    Right,
+    Confirm,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalOutcome {
+    None,
+    Close,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuitModalState {
+    pub selected: ModalButton,
+    pending_outcome: ModalOutcome,
+}
+
+impl QuitModalState {
+    pub const fn new() -> Self {
+        Self {
+            selected: ModalButton::Cancel,
+            pending_outcome: ModalOutcome::None,
+        }
+    }
+
+    pub fn open(&mut self) {
+        self.selected = ModalButton::Cancel;
+        self.pending_outcome = ModalOutcome::None;
+    }
+
+    pub fn apply(&mut self, action: ModalAction) {
+        match action {
+            ModalAction::Left => self.selected = ModalButton::Cancel,
+            ModalAction::Right => self.selected = ModalButton::Quit,
+            ModalAction::Confirm => {
+                self.pending_outcome = match self.selected {
+                    ModalButton::Cancel => ModalOutcome::Close,
+                    ModalButton::Quit => ModalOutcome::Quit,
+                };
+            }
+            ModalAction::Cancel => {
+                self.pending_outcome = ModalOutcome::Close;
+            }
+        }
+    }
+
+    pub fn take_outcome(&mut self) -> ModalOutcome {
+        let out = self.pending_outcome;
+        self.pending_outcome = ModalOutcome::None;
+        out
+    }
+}
+
+pub fn action_from_vk(vk_code: u32) -> Option<ModalAction> {
+    match vk_code {
+        VK_LEFT | VK_A => Some(ModalAction::Left),
+        VK_RIGHT | VK_D => Some(ModalAction::Right),
+        VK_RETURN | VK_SPACE => Some(ModalAction::Confirm),
+        VK_ESCAPE | VK_BACK => Some(ModalAction::Cancel),
+        _ => None,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XInputState {
+    packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        for dll in [
+            b"xinput1_4.dll\0".as_slice(),
+            b"xinput1_3.dll\0".as_slice(),
+            b"xinput9_1_0.dll\0".as_slice(),
+        ] {
+            let mut h = GetModuleHandleA(dll.as_ptr());
+            if h.is_null() {
+                h = LoadLibraryA(dll.as_ptr());
+            }
+            if !h.is_null() {
+                if let Some(p) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
+                    return Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        XInputGetStateFn,
+                    >(p));
+                }
+            }
+        }
+        None
+    })
+}
+
+struct Sdl3GamepadApi {
+    get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
+    get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
+    open_gamepad: unsafe extern "C" fn(u32) -> *mut c_void,
+    close_gamepad: unsafe extern "C" fn(*mut c_void),
+    get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
+    get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
+    free: unsafe extern "C" fn(*mut c_void),
+}
+
+fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
+    static API: OnceLock<Option<Sdl3GamepadApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
+        if h.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let p = GetProcAddress(h, concat!($name, "\0").as_ptr())?;
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+            }};
+        }
+        Some(Sdl3GamepadApi {
+            get_gamepads: sym!(
+                "SDL_GetGamepads",
+                unsafe extern "C" fn(*mut i32) -> *mut u32
+            ),
+            get_gamepad_from_id: sym!(
+                "SDL_GetGamepadFromID",
+                unsafe extern "C" fn(u32) -> *mut c_void
+            ),
+            open_gamepad: sym!("SDL_OpenGamepad", unsafe extern "C" fn(u32) -> *mut c_void),
+            close_gamepad: sym!("SDL_CloseGamepad", unsafe extern "C" fn(*mut c_void)),
+            get_button: sym!(
+                "SDL_GetGamepadButton",
+                unsafe extern "C" fn(*mut c_void, i32) -> bool
+            ),
+            get_axis: sym!(
+                "SDL_GetGamepadAxis",
+                unsafe extern "C" fn(*mut c_void, i32) -> i16
+            ),
+            free: sym!("SDL_free", unsafe extern "C" fn(*mut c_void)),
+        })
+    })
+    .as_ref()
+}
+
+fn sample_sdl3_mask() -> u16 {
+    let Some(sdl) = resolve_sdl3_api() else {
+        return 0;
+    };
+    let mut count = 0i32;
+    let ids = unsafe { (sdl.get_gamepads)(&mut count) };
+    if ids.is_null() || count <= 0 {
+        if !ids.is_null() {
+            unsafe { (sdl.free)(ids as *mut c_void) };
+        }
+        return 0;
+    }
+    let mut mask = 0u16;
+    let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
+    for &id in slice {
+        let existing = unsafe { (sdl.get_gamepad_from_id)(id) };
+        let (pad, owned) = if !existing.is_null() {
+            (existing, false)
+        } else {
+            let opened = unsafe { (sdl.open_gamepad)(id) };
+            if opened.is_null() {
+                continue;
+            }
+            (opened, true)
+        };
+        unsafe {
+            if (sdl.get_button)(pad, SDL_BUTTON_DPAD_LEFT)
+                || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) < -STICK_DEADZONE
+            {
+                mask |= XINPUT_DPAD_LEFT;
+            }
+            if (sdl.get_button)(pad, SDL_BUTTON_DPAD_RIGHT)
+                || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) > STICK_DEADZONE
+            {
+                mask |= XINPUT_DPAD_RIGHT;
+            }
+            if (sdl.get_button)(pad, SDL_BUTTON_SOUTH) {
+                mask |= XINPUT_A;
+            }
+            if (sdl.get_button)(pad, SDL_BUTTON_EAST) {
+                mask |= XINPUT_B;
+            }
+            if owned {
+                (sdl.close_gamepad)(pad);
+            }
+        }
+    }
+    unsafe { (sdl.free)(ids as *mut c_void) };
+    mask
+}
+
+fn sample_xinput_mask() -> u16 {
+    let Some(get_state) = resolve_xinput_get_state() else {
+        return 0;
+    };
+    let mut mask = 0u16;
+    for idx in 0..4u32 {
+        let mut st = XInputState::default();
+        if unsafe { get_state(idx, &mut st) } != 0 {
+            continue;
+        }
+        let g = st.gamepad;
+        mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
+        if g.thumb_lx < -STICK_DEADZONE {
+            mask |= XINPUT_DPAD_LEFT;
+        } else if g.thumb_lx > STICK_DEADZONE {
+            mask |= XINPUT_DPAD_RIGHT;
+        }
+    }
+    mask
+}
+
+fn sample_combined_mask() -> u16 {
+    sample_sdl3_mask() | sample_xinput_mask()
+}
+
+pub struct GamepadPoller {
+    prev_mask: u16,
+    ignore_until: Option<Instant>,
+}
+
+impl GamepadPoller {
+    pub const fn new() -> Self {
+        Self {
+            prev_mask: 0,
+            ignore_until: None,
+        }
+    }
+
+    pub fn reset_on_open(&mut self) {
+        self.prev_mask = sample_combined_mask() | XINPUT_A;
+        self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+    }
+
+    pub fn poll(&mut self) -> Vec<ModalAction> {
+        let now = Instant::now();
+        let mask = sample_combined_mask();
+        let mut actions = Vec::new();
+        if self.ignore_until.is_some_and(|t| now < t) {
+            self.prev_mask = mask | (self.prev_mask & XINPUT_A);
+            return actions;
+        }
+        self.ignore_until = None;
+
+        let pressed = mask & !self.prev_mask;
+        self.prev_mask = mask;
+
+        if (pressed & XINPUT_DPAD_LEFT) != 0 {
+            actions.push(ModalAction::Left);
+        }
+        if (pressed & XINPUT_DPAD_RIGHT) != 0 {
+            actions.push(ModalAction::Right);
+        }
+        if (pressed & XINPUT_A) != 0 {
+            actions.push(ModalAction::Confirm);
+        }
+        if (pressed & XINPUT_B) != 0 {
+            actions.push(ModalAction::Cancel);
+        }
+        actions
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MouseSnapshot {
+    pub x: f32,
+    pub y: f32,
+    pub moved: bool,
+    pub clicked: bool,
+}
+
+pub struct MouseTracker {
+    prev_down: bool,
+    last_pos: Option<(f32, f32)>,
+}
+
+impl MouseTracker {
+    pub const fn new() -> Self {
+        Self {
+            prev_down: false,
+            last_pos: None,
+        }
+    }
+
+    pub fn reset_on_open(&mut self) {
+        self.prev_down = true;
+        self.last_pos = None;
+    }
+
+    pub fn poll(&mut self) -> Option<MouseSnapshot> {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return None;
+        }
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.is_null() {
+            unsafe {
+                ScreenToClient(hwnd, &mut pt);
+            }
+        }
+        let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        Some(self.update(pt.x as f32, pt.y as f32, down))
+    }
+
+    fn update(&mut self, x: f32, y: f32, down: bool) -> MouseSnapshot {
+        let moved = match self.last_pos {
+            Some((lx, ly)) => (x - lx).abs() > 1.5 || (y - ly).abs() > 1.5,
+            None => false,
+        };
+        if moved || self.last_pos.is_none() {
+            self.last_pos = Some((x, y));
+        }
+        let clicked = down && !self.prev_down;
+        self.prev_down = down;
+        MouseSnapshot {
+            x,
+            y,
+            moved,
+            clicked,
+        }
+    }
+}
+
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
+    let mut win_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == pid_param as u32 && IsWindowVisible(hwnd) != 0 {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+/// Requests a graceful process exit via `WM_CLOSE` on the host's windows, falling back to
+/// `ExitProcess(0)` after 500 ms if the host does not close on its own.
+pub fn request_clean_exit() {
+    if EXIT_REQUESTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    log::line("NativeQuit: user confirmed quit; posting WM_CLOSE");
+    let pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        EnumWindows(Some(close_own_windows), pid as LPARAM);
+    }
+    let _ = std::thread::Builder::new()
+        .name("nq-exit-fallback".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_millis(500));
+            log::line("NativeQuit: host still running after WM_CLOSE; calling ExitProcess(0)");
+            unsafe {
+                ExitProcess(0);
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        action_from_vk, ModalAction, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
+        VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    };
+
+    #[test]
+    fn defaults_to_cancel_and_handles_navigation_and_confirm() {
+        let mut st = QuitModalState::new();
+        st.open();
+        assert_eq!(st.selected, ModalButton::Cancel);
+
+        st.apply(ModalAction::Confirm);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+
+        st.open();
+        st.apply(ModalAction::Right);
+        assert_eq!(st.selected, ModalButton::Quit);
+        st.apply(ModalAction::Confirm);
+        assert_eq!(st.take_outcome(), ModalOutcome::Quit);
+
+        st.open();
+        st.apply(ModalAction::Right);
+        st.apply(ModalAction::Cancel);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn vk_mapping_handles_arrows_enter_and_esc() {
+        assert_eq!(action_from_vk(VK_LEFT), Some(ModalAction::Left));
+        assert_eq!(action_from_vk(VK_RIGHT), Some(ModalAction::Right));
+        assert_eq!(action_from_vk(VK_RETURN), Some(ModalAction::Confirm));
+        assert_eq!(action_from_vk(VK_ESCAPE), Some(ModalAction::Cancel));
+    }
+
+    #[test]
+    fn stationary_mouse_does_not_steal_focus() {
+        let mut mt = MouseTracker::new();
+        mt.reset_on_open();
+        let s1 = mt.update(300.0, 200.0, false);
+        assert!(!s1.moved);
+        assert!(!s1.clicked);
+        let s2 = mt.update(300.5, 200.5, false);
+        assert!(!s2.moved);
+        let s3 = mt.update(310.0, 200.0, true);
+        assert!(s3.moved);
+        assert!(s3.clicked);
+    }
+}
