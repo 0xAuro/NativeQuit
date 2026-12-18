@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::config;
 use crate::log;
 use crate::quit_modal::{
     self, GamepadPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
@@ -323,6 +324,11 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     }
     if !is_gameplay_paused() {
         return 0;
+    }
+    if config::skip_confirmation_enabled() {
+        QUITTING.store(true, Ordering::Release);
+        quit_modal::request_clean_exit();
+        return 1;
     }
     MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner()).open();
     PAD_POLLER

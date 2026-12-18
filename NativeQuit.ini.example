@@ -1,3 +1,6 @@
 ; Check GitHub Releases on startup and show a brief in-game toast if a newer version is out.
 ; Set to false to disable update checks.
 check_updates = true
+
+; Skip the confirmation modal and quit immediately when selecting "Quit Game" in the Pause Menu.
+skip_confirmation = false
