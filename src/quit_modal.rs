@@ -84,8 +84,9 @@ impl QuitModalState {
 
     pub fn apply(&mut self, action: ModalAction) {
         match action {
-            ModalAction::Left => self.selected = ModalButton::Cancel,
-            ModalAction::Right => self.selected = ModalButton::Quit,
+            // Visual layout: YES (Quit) is on the left, NO (Cancel) is on the right.
+            ModalAction::Left => self.selected = ModalButton::Quit,
+            ModalAction::Right => self.selected = ModalButton::Cancel,
             ModalAction::Confirm => {
                 self.pending_outcome = match self.selected {
                     ModalButton::Cancel => ModalOutcome::Close,
@@ -93,6 +94,7 @@ impl QuitModalState {
                 };
             }
             ModalAction::Cancel => {
+                self.selected = ModalButton::Cancel;
                 self.pending_outcome = ModalOutcome::Close;
             }
         }
@@ -451,42 +453,45 @@ fn sample_combined_mask() -> u16 {
 
 pub struct GamepadPoller {
     prev_mask: u16,
-    ignore_until: Option<Instant>,
+    suppress_confirm_until: Option<Instant>,
 }
 
 impl GamepadPoller {
     pub const fn new() -> Self {
         Self {
             prev_mask: 0,
-            ignore_until: None,
+            suppress_confirm_until: None,
         }
     }
 
     pub fn reset_on_open(&mut self) {
         self.prev_mask = sample_combined_mask() | XINPUT_A;
-        self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+        self.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(160));
     }
 
     pub fn poll(&mut self) -> Vec<ModalAction> {
         let now = Instant::now();
         let mask = sample_combined_mask();
-        let mut actions = Vec::new();
-        if self.ignore_until.is_some_and(|t| now < t) {
-            self.prev_mask = mask | (self.prev_mask & XINPUT_A);
-            return actions;
+        let suppress_confirm = self.suppress_confirm_until.is_some_and(|t| now < t);
+        if !suppress_confirm {
+            self.suppress_confirm_until = None;
         }
-        self.ignore_until = None;
 
         let pressed = mask & !self.prev_mask;
-        self.prev_mask = mask;
+        self.prev_mask = if suppress_confirm {
+            mask | (self.prev_mask & XINPUT_A)
+        } else {
+            mask
+        };
 
+        let mut actions = Vec::new();
         if (pressed & XINPUT_DPAD_LEFT) != 0 {
             actions.push(ModalAction::Left);
         }
         if (pressed & XINPUT_DPAD_RIGHT) != 0 {
             actions.push(ModalAction::Right);
         }
-        if (pressed & XINPUT_A) != 0 {
+        if !suppress_confirm && (pressed & XINPUT_A) != 0 {
             actions.push(ModalAction::Confirm);
         }
         if (pressed & XINPUT_B) != 0 {
@@ -604,17 +609,25 @@ mod tests {
         st.open();
         assert_eq!(st.selected, ModalButton::Cancel);
 
+        // Default is NO (Cancel): Confirm closes safely.
         st.apply(ModalAction::Confirm);
         assert_eq!(st.take_outcome(), ModalOutcome::Close);
 
         st.open();
-        st.apply(ModalAction::Right);
+        st.apply(ModalAction::Left);
         assert_eq!(st.selected, ModalButton::Quit);
         st.apply(ModalAction::Confirm);
         assert_eq!(st.take_outcome(), ModalOutcome::Quit);
 
         st.open();
+        st.apply(ModalAction::Left);
         st.apply(ModalAction::Right);
+        assert_eq!(st.selected, ModalButton::Cancel);
+        st.apply(ModalAction::Confirm);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+
+        st.open();
+        st.apply(ModalAction::Left);
         st.apply(ModalAction::Cancel);
         assert_eq!(st.take_outcome(), ModalOutcome::Close);
     }

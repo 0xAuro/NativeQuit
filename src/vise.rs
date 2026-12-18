@@ -343,8 +343,7 @@ fn emit_log(host: Option<usize>, level: i32, msg: &str) {
     }
 }
 
-fn close_modal_now() {
-    MODAL_OPEN.store(false, Ordering::Release);
+fn release_pause_page_to_host() {
     LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     let close_ctx = {
         let guard = SESSION
@@ -372,8 +371,18 @@ fn close_modal_now() {
     }
 }
 
+fn close_modal_now() {
+    MODAL_OPEN.store(false, Ordering::Release);
+    MODAL_VISIBLE.store(false, Ordering::Release);
+    release_pause_page_to_host();
+}
+
 fn start_modal_close(selected: ModalButton) {
-    close_modal_now();
+    // Keep MODAL_VISIBLE true and hold pause-page ownership until the 160ms fade-out
+    // completes so the B/Esc press that closed the prompt is swallowed by `on_pause_command`
+    // and cannot leak through to exit GTA VI's Pause Menu.
+    MODAL_OPEN.store(false, Ordering::Release);
+    LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingOut {
         started: Instant::now(),
         selected,
@@ -434,7 +443,7 @@ unsafe extern "C" fn on_pause_command(
     _entry: ViseHandle,
     _cmd: *const VisePauseCommand,
 ) -> i32 {
-    if MODAL_OPEN.load(Ordering::Acquire) {
+    if MODAL_VISIBLE.load(Ordering::Acquire) {
         1
     } else {
         0
@@ -471,6 +480,125 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
     mx >= x && mx <= x + w && my >= y && my <= y + h
 }
 
+/// Draws a horizontal rule that fades smoothly from left to right.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_fading_rule(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    max_alpha: f32,
+) {
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
+    let sy = y.round();
+    let sh = h.max(1.0).round();
+    for i in 0..SEGMENTS {
+        let t = (i as f32 + 0.5) / (SEGMENTS as f32);
+        let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
+        if a <= 0.002 {
+            continue;
+        }
+        let sx = (x + (i as f32) * seg_w).round();
+        let next_x = (x + ((i + 1) as f32) * seg_w).round();
+        let sw = (next_x - sx).max(1.0);
+        unsafe {
+            (draw.draw_rect)(draw.ctx, sx, sy, sw, sh, r, g, b, a, 0.0);
+        }
+    }
+}
+
+/// Draws a clean text-only bottom-sheet option (`YES` / `NO`) with no button/keycap icons.
+/// The selected option gets a crisp bright highlight pill; unselected options stay subtle.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_text_option(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &'static str,
+    selected: bool,
+    scale: f32,
+    alpha: f32,
+) {
+    let rx = x.round();
+    let ry = y.round();
+    let rw = w.round();
+    let rh = h.round();
+
+    if selected {
+        unsafe {
+            (draw.draw_rect)(
+                draw.ctx,
+                rx,
+                ry,
+                rw,
+                rh,
+                0.96,
+                0.96,
+                0.99,
+                0.96 * alpha,
+                2.0 * scale,
+            );
+        }
+    } else {
+        unsafe {
+            (draw.draw_rect)(
+                draw.ctx,
+                rx,
+                ry,
+                rw,
+                rh,
+                1.0,
+                1.0,
+                1.0,
+                0.07 * alpha,
+                2.0 * scale,
+            );
+            (draw.draw_rect_outline)(
+                draw.ctx,
+                rx,
+                ry,
+                rw,
+                rh,
+                1.0,
+                1.0,
+                1.0,
+                0.20 * alpha,
+                2.0 * scale,
+                1.0,
+            );
+        }
+    }
+
+    let label_size = 18.0 * scale;
+    let (tr, tg, tb, ta) = if selected {
+        (0.09, 0.08, 0.14, alpha)
+    } else {
+        (0.88, 0.88, 0.93, 0.82 * alpha)
+    };
+    unsafe {
+        draw_crisp_text(
+            draw,
+            rx + rw * 0.5,
+            ry + (rh - label_size) * 0.5 - 1.0 * scale,
+            static_view(label),
+            label_size,
+            VISE_FONT_BOLD,
+            tr,
+            tg,
+            tb,
+            ta,
+            VISE_TEXT_ALIGN_CENTER,
+        );
+    }
+}
+
 unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     if !MODAL_VISIBLE.load(Ordering::Acquire) {
         return;
@@ -484,18 +612,18 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let interactive = MODAL_OPEN.load(Ordering::Acquire);
     let scale = (vh / 1080.0).clamp(0.75, 1.65);
 
-    let cx = vw * 0.5;
-    let rule_w = (vw * 0.56).clamp(480.0 * scale, 960.0 * scale);
-    let rule_x1 = cx - rule_w * 0.5;
-    let rule_x2 = cx + rule_w * 0.5;
-    let base_rule_y = vh * 0.45;
+    // GTA VI bottom-sheet confirmation geometry (matches native 1080p proportions)
+    let base_panel_y = (vh * (757.0 / 1080.0)).round();
+    let panel_h = vh - base_panel_y;
+    let margin_x = 67.0 * scale;
 
-    let btn_w = 210.0 * scale;
-    let btn_h = 44.0 * scale;
-    let btn_gap = 20.0 * scale;
-    let btn_y = base_rule_y + 112.0 * scale;
-    let cancel_x = cx - btn_gap * 0.5 - btn_w;
-    let quit_x = cx + btn_gap * 0.5;
+    // Bottom-right clean text options: [ YES ]  [ NO ] (default: NO)
+    let opt_h = 40.0 * scale;
+    let opt_y = vh - 68.0 * scale;
+    let opt_w = 104.0 * scale;
+    let opt_gap = 14.0 * scale;
+    let no_x = vw - margin_x - opt_w;
+    let yes_x = no_x - opt_gap - opt_w;
 
     let mut selected = ModalButton::Cancel;
     let mut trigger_quit = false;
@@ -514,21 +642,22 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             st.apply(act);
         }
         if let Some(m) = mouse {
-            let over_cancel = hit(m.x, m.y, cancel_x, btn_y, btn_w, btn_h);
-            let over_quit = hit(m.x, m.y, quit_x, btn_y, btn_w, btn_h);
+            let over_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
+            let over_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
+            let above_sheet = m.y < base_panel_y;
             if m.moved || m.clicked {
-                if over_cancel {
-                    st.selected = ModalButton::Cancel;
-                } else if over_quit {
+                if over_yes {
                     st.selected = ModalButton::Quit;
+                } else if over_no {
+                    st.selected = ModalButton::Cancel;
                 }
             }
             if m.clicked {
-                if over_cancel {
-                    st.apply(quit_modal::ModalAction::Cancel);
-                } else if over_quit {
+                if over_yes {
                     st.selected = ModalButton::Quit;
                     st.apply(quit_modal::ModalAction::Confirm);
+                } else if over_no || above_sheet {
+                    st.apply(quit_modal::ModalAction::Cancel);
                 }
             }
         }
@@ -561,7 +690,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             }
             ModalAnim::FadingIn(started) => {
                 let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
-                (p, (1.0 - p) * 10.0 * scale, selected)
+                (p, (1.0 - p) * 26.0 * scale, selected)
             }
             ModalAnim::FadingOut {
                 started,
@@ -571,193 +700,123 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 if t >= 1.0 {
                     *anim = ModalAnim::Hidden;
                     MODAL_VISIBLE.store(false, Ordering::Release);
+                    drop(anim);
+                    if !QUITTING.load(Ordering::Acquire) {
+                        release_pause_page_to_host();
+                    }
                     return;
                 }
                 let p = 1.0 - ease_out_cubic(t);
-                (p, (1.0 - p) * 6.0 * scale, snap)
+                (p, (1.0 - p) * 20.0 * scale, snap)
             }
         }
     };
 
-    let rule_y = base_rule_y + slide_y;
-    let draw_btn_y = btn_y + slide_y;
+    let panel_y = (base_panel_y + slide_y).round();
+    let draw_opt_y = opt_y + slide_y;
 
     unsafe {
-        // Full-screen native alert dim backdrop (no floating card)
+        // Subtle dim scrim above the bottom sheet so the Pause Menu remains visible behind it.
+        if panel_y > 0.0 {
+            (draw.draw_rect)(
+                draw.ctx,
+                0.0,
+                0.0,
+                vw,
+                panel_y,
+                0.03,
+                0.03,
+                0.06,
+                0.38 * alpha,
+                0.0,
+            );
+        }
+
+        // Full-width dark slate bottom sheet (#1F1F2D)
         (draw.draw_rect)(
             draw.ctx,
             0.0,
-            0.0,
+            panel_y,
             vw,
-            vh,
-            0.02,
-            0.025,
-            0.035,
-            0.88 * alpha,
+            (panel_h + 32.0 * scale).round(),
+            0.122,
+            0.122,
+            0.176,
+            0.98 * alpha,
             0.0,
         );
 
-        // Large uppercase title above a wide thin horizontal rule
-        draw_crisp_text(
-            draw,
-            cx,
-            rule_y - 58.0 * scale,
-            static_view("QUIT GAME"),
-            36.0 * scale,
-            VISE_FONT_BOLD,
-            0.97,
-            0.98,
-            1.0,
-            alpha,
-            VISE_TEXT_ALIGN_CENTER,
-        );
-        (draw.draw_line)(
-            draw.ctx,
-            rule_x1.round(),
-            rule_y.round(),
-            rule_x2.round(),
-            rule_y.round(),
-            1.0,
-            1.0,
-            1.0,
-            1.0,
-            0.28 * alpha,
+        // Crisp 1px top border (#4E4660)
+        (draw.draw_rect)(
+            draw.ctx, 0.0, panel_y, vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0,
         );
 
-        // Centered body copy
+        // Left-aligned uppercase title
         draw_crisp_text(
             draw,
-            cx,
-            rule_y + 24.0 * scale,
-            static_view("Are you sure you want to quit to desktop?"),
-            19.0 * scale,
-            VISE_FONT_REGULAR,
-            0.92,
+            margin_x,
+            panel_y + 38.0 * scale,
+            static_view("EXIT GAME?"),
+            42.0 * scale,
+            VISE_FONT_BOLD,
+            0.97,
+            0.97,
+            0.99,
+            alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+
+        // Fading Vice City pink horizontal rule (#F06EA0 -> transparent)
+        let rule_w = (640.0 * scale).min(vw - margin_x * 2.0);
+        draw_fading_rule(
+            draw,
+            margin_x,
+            panel_y + 98.0 * scale,
+            rule_w,
+            2.0 * scale,
             0.94,
-            0.97,
+            0.43,
+            0.63,
+            0.85 * alpha,
+        );
+
+        // Left-aligned body text
+        draw_crisp_text(
+            draw,
+            margin_x,
+            panel_y + 122.0 * scale,
+            static_view("Any progress you haven't saved will be lost."),
+            21.0 * scale,
+            VISE_FONT_REGULAR,
+            0.86,
+            0.86,
+            0.91,
             0.96 * alpha,
-            VISE_TEXT_ALIGN_CENTER,
-        );
-        draw_crisp_text(
-            draw,
-            cx,
-            rule_y + 56.0 * scale,
-            static_view("Any unsaved progress will be lost."),
-            16.0 * scale,
-            VISE_FONT_REGULAR,
-            0.66,
-            0.70,
-            0.78,
-            0.90 * alpha,
-            VISE_TEXT_ALIGN_CENTER,
+            VISE_TEXT_ALIGN_LEFT,
         );
 
-        // Flat native-style Cancel button
-        let cancel_sel = render_selected == ModalButton::Cancel;
-        if cancel_sel {
-            (draw.draw_rect)(
-                draw.ctx,
-                cancel_x.round(),
-                draw_btn_y.round(),
-                btn_w.round(),
-                btn_h.round(),
-                0.96,
-                0.97,
-                1.0,
-                0.96 * alpha,
-                2.0 * scale,
-            );
-        } else {
-            (draw.draw_rect_outline)(
-                draw.ctx,
-                cancel_x.round(),
-                draw_btn_y.round(),
-                btn_w.round(),
-                btn_h.round(),
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                0.22 * alpha,
-                2.0 * scale,
-            );
-        }
-        let (ctr, ctg, ctb) = if cancel_sel {
-            (0.05, 0.06, 0.08)
-        } else {
-            (0.86, 0.88, 0.92)
-        };
-        draw_crisp_text(
+        // Bottom-right text-only options (highlight follows selected option, default: NO)
+        draw_text_option(
             draw,
-            cancel_x + btn_w * 0.5,
-            draw_btn_y + (btn_h - 18.0 * scale) * 0.5,
-            static_view("Cancel"),
-            18.0 * scale,
-            VISE_FONT_BOLD,
-            ctr,
-            ctg,
-            ctb,
+            yes_x,
+            draw_opt_y,
+            opt_w,
+            opt_h,
+            "YES",
+            render_selected == ModalButton::Quit,
+            scale,
             alpha,
-            VISE_TEXT_ALIGN_CENTER,
         );
-
-        // Flat native-style Quit Game button
-        let quit_sel = render_selected == ModalButton::Quit;
-        if quit_sel {
-            (draw.draw_rect)(
-                draw.ctx,
-                quit_x.round(),
-                draw_btn_y.round(),
-                btn_w.round(),
-                btn_h.round(),
-                0.84,
-                0.18,
-                0.20,
-                0.96 * alpha,
-                2.0 * scale,
-            );
-        } else {
-            (draw.draw_rect_outline)(
-                draw.ctx,
-                quit_x.round(),
-                draw_btn_y.round(),
-                btn_w.round(),
-                btn_h.round(),
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-                0.22 * alpha,
-                2.0 * scale,
-            );
-        }
-        draw_crisp_text(
+        draw_text_option(
             draw,
-            quit_x + btn_w * 0.5,
-            draw_btn_y + (btn_h - 18.0 * scale) * 0.5,
-            static_view("Quit Game"),
-            18.0 * scale,
-            VISE_FONT_BOLD,
-            0.98,
-            0.98,
-            1.0,
+            no_x,
+            draw_opt_y,
+            opt_w,
+            opt_h,
+            "NO",
+            render_selected == ModalButton::Cancel,
+            scale,
             alpha,
-            VISE_TEXT_ALIGN_CENTER,
-        );
-
-        // Centered control hint below buttons (avoids overlapping GTA VI's bottom-right bar)
-        draw_crisp_text(
-            draw,
-            cx,
-            draw_btn_y + btn_h + 26.0 * scale,
-            static_view("D-Pad / Arrows / Mouse: Select     A / Enter: Confirm     B / Esc: Back"),
-            14.5 * scale,
-            VISE_FONT_REGULAR,
-            0.64,
-            0.69,
-            0.77,
-            0.88 * alpha,
-            VISE_TEXT_ALIGN_CENTER,
         );
     }
 }
