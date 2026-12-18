@@ -415,7 +415,7 @@ pub fn request_clean_exit() {
     let _ = std::thread::Builder::new()
         .name("nq-exit-fallback".into())
         .spawn(|| {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(200));
             log::line("NativeQuit: host still running after WM_CLOSE; calling ExitProcess(0)");
             unsafe {
                 ExitProcess(0);

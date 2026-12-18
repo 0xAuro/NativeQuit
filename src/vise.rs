@@ -22,6 +22,8 @@ const VISE_LOG_INFO: i32 = 2;
 const VISE_LOG_WARN: i32 = 3;
 const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 const VISE_TEXT_ALIGN_CENTER: i32 = 1;
+const VISE_FONT_REGULAR: i32 = 0;
+const VISE_FONT_BOLD: i32 = 1;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 14.0;
@@ -35,6 +37,8 @@ const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
 const MODAL_FADE_OUT_S: f32 = 0.16;
 const PAUSE_TICK_STALE_MS: u64 = 120;
+/// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
+const REGISTER_DELAY_TICKS: u32 = 15;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -73,6 +77,53 @@ struct ViseDrawApi {
     draw_text:
         unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, f32, f32, f32, f32, i32),
     measure_text: unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32),
+    draw_text_px: Option<
+        unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, i32, f32, f32, f32, f32, i32),
+    >,
+    measure_text_px:
+        Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+}
+
+/// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
+/// falling back to scaled `draw_text` on older hosts.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_crisp_text(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    text: ViseStrView,
+    size_px: f32,
+    weight: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    align: i32,
+) {
+    let sx = x.round();
+    let sy = y.round();
+    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
+    if has_px {
+        if let Some(f) = draw.draw_text_px {
+            unsafe {
+                f(
+                    draw.ctx,
+                    sx,
+                    sy,
+                    text,
+                    size_px.round(),
+                    weight,
+                    r,
+                    g,
+                    b,
+                    a,
+                    align,
+                )
+            };
+            return;
+        }
+    }
+    unsafe { (draw.draw_text)(draw.ctx, sx, sy, text, size_px / 16.0, r, g, b, a, align) };
 }
 
 #[repr(C)]
@@ -167,6 +218,8 @@ static SESSION: std::sync::OnceLock<Mutex<Option<HostSession>>> = std::sync::Onc
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+static TICK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
@@ -265,6 +318,9 @@ fn start_modal_close(selected: ModalButton) {
 }
 
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
+    if QUITTING.load(Ordering::Acquire) {
+        return 1;
+    }
     if !is_gameplay_paused() {
         return 0;
     }
@@ -352,17 +408,18 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let interactive = MODAL_OPEN.load(Ordering::Acquire);
     let scale = (vh / 1080.0).clamp(0.75, 1.65);
 
-    let card_w = (540.0 * scale).min(vw * 0.86);
-    let card_h = 232.0 * scale;
-    let card_x = (vw - card_w) * 0.5;
-    let base_y = (vh - card_h) * 0.5;
-    let pad = 28.0 * scale;
-    let btn_gap = 16.0 * scale;
-    let btn_w = (card_w - pad * 2.0 - btn_gap) * 0.5;
+    let cx = vw * 0.5;
+    let rule_w = (vw * 0.56).clamp(480.0 * scale, 960.0 * scale);
+    let rule_x1 = cx - rule_w * 0.5;
+    let rule_x2 = cx + rule_w * 0.5;
+    let base_rule_y = vh * 0.45;
+
+    let btn_w = 210.0 * scale;
     let btn_h = 44.0 * scale;
-    let btn_y = base_y + card_h - pad - btn_h - 24.0 * scale;
-    let cancel_x = card_x + pad;
-    let quit_x = cancel_x + btn_w + btn_gap;
+    let btn_gap = 20.0 * scale;
+    let btn_y = base_rule_y + 112.0 * scale;
+    let cancel_x = cx - btn_gap * 0.5 - btn_w;
+    let quit_x = cx + btn_gap * 0.5;
 
     let mut selected = ModalButton::Cancel;
     let mut trigger_quit = false;
@@ -382,7 +439,6 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         if let Some(m) = mouse {
             let over_cancel = hit(m.x, m.y, cancel_x, btn_y, btn_w, btn_h);
             let over_quit = hit(m.x, m.y, quit_x, btn_y, btn_w, btn_h);
-            let inside_card = hit(m.x, m.y, card_x, base_y, card_w, card_h);
             if m.moved || m.clicked {
                 if over_cancel {
                     st.selected = ModalButton::Cancel;
@@ -391,7 +447,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 }
             }
             if m.clicked {
-                if over_cancel || !inside_card {
+                if over_cancel {
                     st.apply(quit_modal::ModalAction::Cancel);
                 } else if over_quit {
                     st.selected = ModalButton::Quit;
@@ -408,14 +464,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     }
 
     if trigger_quit {
-        close_modal_now();
-        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
-        MODAL_VISIBLE.store(false, Ordering::Release);
+        QUITTING.store(true, Ordering::Release);
+        MODAL_OPEN.store(false, Ordering::Release);
+        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingOut {
+            started: Instant::now(),
+            selected: ModalButton::Quit,
+        };
         quit_modal::request_clean_exit();
-        return;
-    }
-
-    if trigger_close {
+    } else if trigger_close {
         start_modal_close(selected);
     }
 
@@ -446,86 +502,72 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         }
     };
 
-    let card_y = base_y + slide_y;
+    let rule_y = base_rule_y + slide_y;
     let draw_btn_y = btn_y + slide_y;
 
     unsafe {
-        // Full-screen dim backdrop
-        (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, 0.72 * alpha, 0.0);
-
-        // Native-style dark alert card
+        // Full-screen native alert dim backdrop (no floating card)
         (draw.draw_rect)(
             draw.ctx,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            0.07,
-            0.08,
-            0.10,
-            0.96 * alpha,
-            6.0 * scale,
-        );
-        (draw.draw_rect_outline)(
-            draw.ctx,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            1.0,
-            0.85,
-            0.88,
-            0.94,
-            0.22 * alpha,
-            6.0 * scale,
+            0.0,
+            0.0,
+            vw,
+            vh,
+            0.02,
+            0.025,
+            0.035,
+            0.88 * alpha,
+            0.0,
         );
 
-        // Uppercase alert title + thin horizontal rule
-        (draw.draw_text)(
-            draw.ctx,
-            card_x + card_w * 0.5,
-            card_y + 22.0 * scale,
+        // Large uppercase title above a wide thin horizontal rule
+        draw_crisp_text(
+            draw,
+            cx,
+            rule_y - 58.0 * scale,
             static_view("QUIT GAME"),
-            1.35 * scale,
+            36.0 * scale,
+            VISE_FONT_BOLD,
             0.97,
             0.98,
             1.0,
             alpha,
             VISE_TEXT_ALIGN_CENTER,
         );
-        let rule_y = card_y + 58.0 * scale;
         (draw.draw_line)(
             draw.ctx,
-            card_x + pad,
-            rule_y,
-            card_x + card_w - pad,
-            rule_y,
+            rule_x1.round(),
+            rule_y.round(),
+            rule_x2.round(),
+            rule_y.round(),
             1.0,
             1.0,
             1.0,
             1.0,
-            0.22 * alpha,
+            0.28 * alpha,
         );
 
-        // Body message
-        (draw.draw_text)(
-            draw.ctx,
-            card_x + card_w * 0.5,
-            rule_y + 18.0 * scale,
+        // Centered body copy
+        draw_crisp_text(
+            draw,
+            cx,
+            rule_y + 24.0 * scale,
             static_view("Are you sure you want to quit to desktop?"),
-            1.02 * scale,
-            0.90,
+            19.0 * scale,
+            VISE_FONT_REGULAR,
             0.92,
-            0.96,
-            0.95 * alpha,
+            0.94,
+            0.97,
+            0.96 * alpha,
             VISE_TEXT_ALIGN_CENTER,
         );
-        (draw.draw_text)(
-            draw.ctx,
-            card_x + card_w * 0.5,
-            rule_y + 44.0 * scale,
+        draw_crisp_text(
+            draw,
+            cx,
+            rule_y + 56.0 * scale,
             static_view("Any unsaved progress will be lost."),
-            0.88 * scale,
+            16.0 * scale,
+            VISE_FONT_REGULAR,
             0.66,
             0.70,
             0.78,
@@ -533,36 +575,48 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_CENTER,
         );
 
-        // Cancel button
+        // Flat native-style Cancel button
         let cancel_sel = render_selected == ModalButton::Cancel;
-        let (cr, cg, cb, ca) = if cancel_sel {
-            (0.94, 0.96, 1.0, 0.96 * alpha)
+        if cancel_sel {
+            (draw.draw_rect)(
+                draw.ctx,
+                cancel_x.round(),
+                draw_btn_y.round(),
+                btn_w.round(),
+                btn_h.round(),
+                0.96,
+                0.97,
+                1.0,
+                0.96 * alpha,
+                2.0 * scale,
+            );
         } else {
-            (0.14, 0.16, 0.20, 0.90 * alpha)
-        };
-        (draw.draw_rect)(
-            draw.ctx,
-            cancel_x,
-            draw_btn_y,
-            btn_w,
-            btn_h,
-            cr,
-            cg,
-            cb,
-            ca,
-            4.0 * scale,
-        );
+            (draw.draw_rect_outline)(
+                draw.ctx,
+                cancel_x.round(),
+                draw_btn_y.round(),
+                btn_w.round(),
+                btn_h.round(),
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.22 * alpha,
+                2.0 * scale,
+            );
+        }
         let (ctr, ctg, ctb) = if cancel_sel {
-            (0.06, 0.07, 0.09)
+            (0.05, 0.06, 0.08)
         } else {
-            (0.88, 0.90, 0.94)
+            (0.86, 0.88, 0.92)
         };
-        (draw.draw_text)(
-            draw.ctx,
+        draw_crisp_text(
+            draw,
             cancel_x + btn_w * 0.5,
-            draw_btn_y + 12.0 * scale,
+            draw_btn_y + (btn_h - 18.0 * scale) * 0.5,
             static_view("Cancel"),
-            1.02 * scale,
+            18.0 * scale,
+            VISE_FONT_BOLD,
             ctr,
             ctg,
             ctb,
@@ -570,31 +624,43 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_CENTER,
         );
 
-        // Quit Game button
+        // Flat native-style Quit Game button
         let quit_sel = render_selected == ModalButton::Quit;
-        let (qr, qg, qb, qa) = if quit_sel {
-            (0.82, 0.20, 0.22, 0.96 * alpha)
+        if quit_sel {
+            (draw.draw_rect)(
+                draw.ctx,
+                quit_x.round(),
+                draw_btn_y.round(),
+                btn_w.round(),
+                btn_h.round(),
+                0.84,
+                0.18,
+                0.20,
+                0.96 * alpha,
+                2.0 * scale,
+            );
         } else {
-            (0.14, 0.16, 0.20, 0.90 * alpha)
-        };
-        (draw.draw_rect)(
-            draw.ctx,
-            quit_x,
-            draw_btn_y,
-            btn_w,
-            btn_h,
-            qr,
-            qg,
-            qb,
-            qa,
-            4.0 * scale,
-        );
-        (draw.draw_text)(
-            draw.ctx,
+            (draw.draw_rect_outline)(
+                draw.ctx,
+                quit_x.round(),
+                draw_btn_y.round(),
+                btn_w.round(),
+                btn_h.round(),
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.22 * alpha,
+                2.0 * scale,
+            );
+        }
+        draw_crisp_text(
+            draw,
             quit_x + btn_w * 0.5,
-            draw_btn_y + 12.0 * scale,
+            draw_btn_y + (btn_h - 18.0 * scale) * 0.5,
             static_view("Quit Game"),
-            1.02 * scale,
+            18.0 * scale,
+            VISE_FONT_BOLD,
             0.98,
             0.98,
             1.0,
@@ -602,17 +668,18 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_CENTER,
         );
 
-        // Footer hint
-        (draw.draw_text)(
-            draw.ctx,
-            card_x + card_w * 0.5,
-            card_y + card_h - 24.0 * scale,
-            static_view("D-Pad / Mouse: Select   A / Enter: Confirm   B / Esc: Cancel"),
-            0.78 * scale,
-            0.60,
-            0.65,
-            0.73,
-            0.85 * alpha,
+        // Centered control hint below buttons (avoids overlapping GTA VI's bottom-right bar)
+        draw_crisp_text(
+            draw,
+            cx,
+            draw_btn_y + btn_h + 26.0 * scale,
+            static_view("D-Pad / Mouse: Select     A / Enter: Confirm     B / Esc: Back"),
+            14.5 * scale,
+            VISE_FONT_REGULAR,
+            0.64,
+            0.69,
+            0.77,
+            0.88 * alpha,
             VISE_TEXT_ALIGN_CENTER,
         );
     }
@@ -866,7 +933,10 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         MODAL_VISIBLE.store(false, Ordering::Release);
         close_modal_now();
     }
-    ensure_pause_entry_registered();
+    let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+    if ticks >= REGISTER_DELAY_TICKS {
+        ensure_pause_entry_registered();
+    }
     maybe_show_update_hint(dt);
 }
 
@@ -903,6 +973,7 @@ pub unsafe extern "C" fn vise_plugin_init(
     crate::ensure_runtime_init();
 
     unsafe {
+        (*info).size = std::mem::size_of::<VisePluginInfo>() as u32;
         (*info).abi_major = VISE_ABI_MAJOR;
         (*info).abi_minor = 5;
         (*info).name = static_view("NativeQuit");
