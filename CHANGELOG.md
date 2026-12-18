@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
 ### Changed
 
 - Redesigned the quit confirmation prompt as a clean bottom panel (`EXIT GAME?`) that matches the game's style, with a fading pink divider line and simple **YES** / **NO** choices (defaulting to **NO**).
