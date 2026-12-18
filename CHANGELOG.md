@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
+### Added
+
+- Added a `skip_confirmation` setting in `NativeQuit.ini` (defaults to `false`) if you want **Quit Game** to exit immediately without showing the confirmation screen. Changes apply live without restarting the game.
+
+### Fixed
+
+- Improved controller and keyboard compatibility across all ports (supports arrow keys, WASD, PlayStation/DualSense, Xbox, and generic controllers).
+- Update alert popups now stack neatly instead of overlapping if multiple mods show an update notice at the same time.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

@@ -22,9 +22,13 @@ const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_SPACE: u32 = 0x20;
 const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
 const VK_A: u32 = 0x41;
 const VK_D: u32 = 0x44;
+const VK_S: u32 = 0x53;
+const VK_W: u32 = 0x57;
 
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
 const XINPUT_DPAD_RIGHT: u16 = 0x0008;
@@ -103,11 +107,76 @@ impl QuitModalState {
 
 pub fn action_from_vk(vk_code: u32) -> Option<ModalAction> {
     match vk_code {
-        VK_LEFT | VK_A => Some(ModalAction::Left),
-        VK_RIGHT | VK_D => Some(ModalAction::Right),
+        VK_LEFT | VK_UP | VK_A | VK_W => Some(ModalAction::Left),
+        VK_RIGHT | VK_DOWN | VK_D | VK_S => Some(ModalAction::Right),
         VK_RETURN | VK_SPACE => Some(ModalAction::Confirm),
         VK_ESCAPE | VK_BACK => Some(ModalAction::Cancel),
         _ => None,
+    }
+}
+
+const POLLED_VKS: &[u32] = &[
+    VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_A, VK_W, VK_D, VK_S, VK_RETURN, VK_SPACE, VK_ESCAPE,
+    VK_BACK,
+];
+
+/// Fallback Win32 keyboard poller so keyboard navigation still works on hosts where VISE
+/// `register_key` events are suppressed or intercepted.
+pub struct KeyboardPoller {
+    prev_mask: u16,
+    ignore_until: Option<Instant>,
+}
+
+impl KeyboardPoller {
+    pub const fn new() -> Self {
+        Self {
+            prev_mask: 0,
+            ignore_until: None,
+        }
+    }
+
+    fn sample_mask() -> u16 {
+        let mut win_pid: u32 = 0;
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
+            if win_pid != unsafe { GetCurrentProcessId() } {
+                return 0;
+            }
+        }
+        let mut mask = 0u16;
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
+                mask |= 1u16 << i;
+            }
+        }
+        mask
+    }
+
+    pub fn reset_on_open(&mut self) {
+        self.prev_mask = Self::sample_mask();
+        self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+    }
+
+    pub fn poll(&mut self) -> Vec<ModalAction> {
+        let mask = Self::sample_mask();
+        if self.ignore_until.is_some_and(|t| Instant::now() < t) {
+            self.prev_mask = mask;
+            return Vec::new();
+        }
+        self.ignore_until = None;
+        let pressed = mask & !self.prev_mask;
+        self.prev_mask = mask;
+
+        let mut actions = Vec::new();
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if (pressed & (1u16 << i)) != 0 {
+                if let Some(act) = action_from_vk(vk) {
+                    actions.push(act);
+                }
+            }
+        }
+        actions
     }
 }
 
@@ -132,11 +201,14 @@ struct XInputState {
 
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
-fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
-    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
+fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
+    static FNS: OnceLock<Vec<XInputGetStateFn>> = OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let mut out = Vec::new();
+        let mut seen_ptrs = Vec::new();
         for dll in [
             b"xinput1_4.dll\0".as_slice(),
+            b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
             b"xinput1_3.dll\0".as_slice(),
             b"xinput9_1_0.dll\0".as_slice(),
         ] {
@@ -146,15 +218,102 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
             }
             if !h.is_null() {
                 if let Some(p) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
-                    return Some(std::mem::transmute::<
-                        unsafe extern "system" fn() -> isize,
-                        XInputGetStateFn,
-                    >(p));
+                    let addr = p as usize;
+                    if !seen_ptrs.contains(&addr) {
+                        seen_ptrs.push(addr);
+                        out.push(std::mem::transmute::<
+                            unsafe extern "system" fn() -> isize,
+                            XInputGetStateFn,
+                        >(p));
+                    }
                 }
             }
         }
-        None
+        out
     })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JoyInfoEx {
+    dw_size: u32,
+    dw_flags: u32,
+    dw_xpos: u32,
+    dw_ypos: u32,
+    dw_zpos: u32,
+    dw_rpos: u32,
+    dw_upos: u32,
+    dw_vpos: u32,
+    dw_buttons: u32,
+    dw_button_number: u32,
+    dw_pov: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+
+const JOY_RETURNALL: u32 = 0x00FF;
+
+fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
+    static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
+        if h.is_null() {
+            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            JoyGetPosExFn,
+        >(p))
+    })
+}
+
+/// Fallback DirectInput/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for DualSense,
+/// DualShock 4, and generic controllers on non-SDL3 ports.
+fn sample_winmm_mask() -> u16 {
+    let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
+        return 0;
+    };
+    let mut mask = 0u16;
+    for idx in 0..4u32 {
+        let mut info = JoyInfoEx {
+            dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+            dw_flags: JOY_RETURNALL,
+            ..Default::default()
+        };
+        if unsafe { joy_get_pos_ex(idx, &mut info) } != 0 {
+            continue;
+        }
+        // Standard HID/DirectInput left stick X (0..=65535, center ~32767)
+        if info.dw_xpos < 18_000 {
+            mask |= XINPUT_DPAD_LEFT;
+        } else if info.dw_xpos > 47_500 {
+            mask |= XINPUT_DPAD_RIGHT;
+        }
+        // D-Pad POV hat in hundredths of a degree (65535 = centered)
+        if info.dw_pov < 36_000 {
+            if (22_500..=31_500).contains(&info.dw_pov) {
+                mask |= XINPUT_DPAD_LEFT;
+            } else if (4_500..=13_500).contains(&info.dw_pov) {
+                mask |= XINPUT_DPAD_RIGHT;
+            }
+        }
+        // DualShock 4 / DualSense: bit 1 (0x02) = Cross (confirm), bit 2 (0x04) = Circle (cancel).
+        // Generic HID pads: bit 0 (0x01) = South/A, bit 1 (0x02) = East/B.
+        // Only used when neither SDL3 nor XInput sees a controller.
+        if (info.dw_buttons & 0x0002) != 0 {
+            mask |= XINPUT_A;
+        }
+        if (info.dw_buttons & 0x0004) != 0 {
+            mask |= XINPUT_B;
+        }
+    }
+    mask
 }
 
 struct Sdl3GamepadApi {
@@ -256,29 +415,38 @@ fn sample_sdl3_mask() -> u16 {
     mask
 }
 
-fn sample_xinput_mask() -> u16 {
-    let Some(get_state) = resolve_xinput_get_state() else {
-        return 0;
-    };
+fn sample_xinput_mask() -> (u16, bool) {
     let mut mask = 0u16;
-    for idx in 0..4u32 {
-        let mut st = XInputState::default();
-        if unsafe { get_state(idx, &mut st) } != 0 {
-            continue;
-        }
-        let g = st.gamepad;
-        mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
-        if g.thumb_lx < -STICK_DEADZONE {
-            mask |= XINPUT_DPAD_LEFT;
-        } else if g.thumb_lx > STICK_DEADZONE {
-            mask |= XINPUT_DPAD_RIGHT;
+    let mut any_connected = false;
+    for &get_state in resolve_xinput_get_states() {
+        for idx in 0..4u32 {
+            let mut st = XInputState::default();
+            if unsafe { get_state(idx, &mut st) } != 0 {
+                continue;
+            }
+            any_connected = true;
+            let g = st.gamepad;
+            mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
+            if g.thumb_lx < -STICK_DEADZONE {
+                mask |= XINPUT_DPAD_LEFT;
+            } else if g.thumb_lx > STICK_DEADZONE {
+                mask |= XINPUT_DPAD_RIGHT;
+            }
         }
     }
-    mask
+    (mask, any_connected)
 }
 
 fn sample_combined_mask() -> u16 {
-    sample_sdl3_mask() | sample_xinput_mask()
+    let sdl_mask = sample_sdl3_mask();
+    let (xi_mask, xi_connected) = sample_xinput_mask();
+    let mut mask = sdl_mask | xi_mask;
+    // Only fall back to winmm (DirectInput/HID) when neither SDL3 nor XInput is present/connected,
+    // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
+    if resolve_sdl3_api().is_none() && !xi_connected {
+        mask |= sample_winmm_mask();
+    }
+    mask
 }
 
 pub struct GamepadPoller {
