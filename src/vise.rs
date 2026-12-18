@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::config;
 use crate::log;
 use crate::quit_modal::{
-    self, GamepadPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
+    self, GamepadPoller, KeyboardPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
 };
 use crate::update_check;
 
@@ -226,6 +226,7 @@ static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
+static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
 static MOUSE_TRACKER: Mutex<MouseTracker> = Mutex::new(MouseTracker::new());
 static TOAST_STARTED: Mutex<Option<Instant>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
@@ -335,6 +336,10 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
+    KEY_POLLER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset_on_open();
     MOUSE_TRACKER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -433,13 +438,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
     if interactive {
         let pad_actions = PAD_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
+        let key_actions = KEY_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
         let mouse = MOUSE_TRACKER
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .poll();
 
         let mut st = MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        for act in pad_actions {
+        for act in pad_actions.into_iter().chain(key_actions) {
             st.apply(act);
         }
         if let Some(m) = mouse {

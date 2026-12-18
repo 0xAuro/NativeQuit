@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `skip_confirmation = false` option in `NativeQuit.ini` (with live hot-reload) to bypass the confirmation modal and quit immediately when selecting **Quit Game**.
 
+### Fixed
+
+- Added a Win32 `GetAsyncKeyState` keyboard polling fallback (plus Up/Down/W/S support) alongside VISE `register_key` so keyboard navigation works reliably across all ports.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

@@ -22,9 +22,13 @@ const VK_RETURN: u32 = 0x0D;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_SPACE: u32 = 0x20;
 const VK_LEFT: u32 = 0x25;
+const VK_UP: u32 = 0x26;
 const VK_RIGHT: u32 = 0x27;
+const VK_DOWN: u32 = 0x28;
 const VK_A: u32 = 0x41;
 const VK_D: u32 = 0x44;
+const VK_S: u32 = 0x53;
+const VK_W: u32 = 0x57;
 
 const XINPUT_DPAD_LEFT: u16 = 0x0004;
 const XINPUT_DPAD_RIGHT: u16 = 0x0008;
@@ -103,11 +107,76 @@ impl QuitModalState {
 
 pub fn action_from_vk(vk_code: u32) -> Option<ModalAction> {
     match vk_code {
-        VK_LEFT | VK_A => Some(ModalAction::Left),
-        VK_RIGHT | VK_D => Some(ModalAction::Right),
+        VK_LEFT | VK_UP | VK_A | VK_W => Some(ModalAction::Left),
+        VK_RIGHT | VK_DOWN | VK_D | VK_S => Some(ModalAction::Right),
         VK_RETURN | VK_SPACE => Some(ModalAction::Confirm),
         VK_ESCAPE | VK_BACK => Some(ModalAction::Cancel),
         _ => None,
+    }
+}
+
+const POLLED_VKS: &[u32] = &[
+    VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, VK_A, VK_W, VK_D, VK_S, VK_RETURN, VK_SPACE, VK_ESCAPE,
+    VK_BACK,
+];
+
+/// Fallback Win32 keyboard poller so keyboard navigation still works on hosts where VISE
+/// `register_key` events are suppressed or intercepted.
+pub struct KeyboardPoller {
+    prev_mask: u16,
+    ignore_until: Option<Instant>,
+}
+
+impl KeyboardPoller {
+    pub const fn new() -> Self {
+        Self {
+            prev_mask: 0,
+            ignore_until: None,
+        }
+    }
+
+    fn sample_mask() -> u16 {
+        let mut win_pid: u32 = 0;
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
+            if win_pid != unsafe { GetCurrentProcessId() } {
+                return 0;
+            }
+        }
+        let mut mask = 0u16;
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
+                mask |= 1u16 << i;
+            }
+        }
+        mask
+    }
+
+    pub fn reset_on_open(&mut self) {
+        self.prev_mask = Self::sample_mask();
+        self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+    }
+
+    pub fn poll(&mut self) -> Vec<ModalAction> {
+        let mask = Self::sample_mask();
+        if self.ignore_until.is_some_and(|t| Instant::now() < t) {
+            self.prev_mask = mask;
+            return Vec::new();
+        }
+        self.ignore_until = None;
+        let pressed = mask & !self.prev_mask;
+        self.prev_mask = mask;
+
+        let mut actions = Vec::new();
+        for (i, &vk) in POLLED_VKS.iter().enumerate() {
+            if (pressed & (1u16 << i)) != 0 {
+                if let Some(act) = action_from_vk(vk) {
+                    actions.push(act);
+                }
+            }
+        }
+        actions
     }
 }
 
