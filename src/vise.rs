@@ -50,6 +50,9 @@ const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
 const MODAL_FADE_OUT_S: f32 = 0.16;
 const PAUSE_TICK_STALE_MS: u64 = 120;
+/// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
+/// cannot immediately re-trigger `on_pause_select`.
+const REOPEN_COOLDOWN_MS: u64 = 350;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 15;
 
@@ -235,6 +238,7 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 static TICK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
@@ -341,6 +345,7 @@ fn emit_log(host: Option<usize>, level: i32, msg: &str) {
 
 fn close_modal_now() {
     MODAL_OPEN.store(false, Ordering::Release);
+    LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     let close_ctx = {
         let guard = SESSION
             .get()
@@ -377,6 +382,10 @@ fn start_modal_close(selected: ModalButton) {
 
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
     if QUITTING.load(Ordering::Acquire) {
+        return 1;
+    }
+    let closed_ms = LAST_CLOSED_MS.load(Ordering::Acquire);
+    if closed_ms != 0 && monotonic_ms().saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS {
         return 1;
     }
     if !is_gameplay_paused() {
