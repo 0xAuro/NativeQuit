@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Redesigned the quit confirmation prompt as a clean bottom panel (`EXIT GAME?`) that matches the game's style, with a fading pink divider line and simple **YES** / **NO** choices (defaulting to **NO**).
+
+### Fixed
+
+- D-Pad Left/Right now switches between **YES** and **NO** immediately with no delay and matches the left-to-right layout.
+- Pressing Back (`B` or `Esc`) to cancel now reliably returns you to the Pause Menu instead of closing the whole Pause Menu.
+- If you unpause while the prompt is fading out, it now closes cleanly right away.
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
