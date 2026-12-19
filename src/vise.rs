@@ -943,11 +943,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let y = ((vh - box_h) * 0.5 + (slot as f32) * (box_h + 12.0 * scale)).round();
     let pad = 16.0 * scale;
 
-    let line1 = format!(
-        "v{} available (current: v{})",
-        notice.latest, notice.current
-    );
-    let line2 = "github.com/0xAuro/NativeQuit/releases";
+    let (line1, line2) = notice.toast_lines();
 
     unsafe {
         (draw.draw_rect)(
