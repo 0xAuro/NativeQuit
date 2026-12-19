@@ -37,6 +37,10 @@ const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
+const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+const VISE_PAUSE_ICON_STOCK: u32 = 2;
+/// Stock Pause Menu "Game" icon index (ABI 1.9).
+const VISE_PAUSE_ICON_GAME: u32 = 1;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 14.0;
@@ -79,6 +83,23 @@ struct ViseNativeCtx {
     returns: [u64; 4],
 }
 
+type ViseDrawRectGradientFn = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+
 #[repr(C)]
 struct ViseDrawApi {
     size: u32,
@@ -98,6 +119,41 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+}
+
+/// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_gradient(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    direction: i32,
+) -> bool {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.draw_rect_gradient {
+            unsafe {
+                f(
+                    draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
+                )
+            };
+            return true;
+        }
+    }
+    false
 }
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
@@ -118,8 +174,9 @@ unsafe fn draw_crisp_text(
 ) {
     let sx = x.round();
     let sy = y.round();
-    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
-    if has_px {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_text_px {
             unsafe {
                 f(
@@ -163,6 +220,10 @@ struct VisePauseEntryDesc {
     on_select: VisePauseSelectFn,
     on_command: Option<VisePauseCommandFn>,
     user: *mut c_void,
+    // ABI 1.9 icon tail (ignored safely by ABI 1.5-1.8 hosts).
+    icon_kind: u32,
+    icon_index: u32,
+    icon_key: u64,
 }
 
 type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
@@ -480,7 +541,8 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
     mx >= x && mx <= x + w && my >= y && my <= y + h
 }
 
-/// Draws a horizontal rule that fades smoothly from left to right.
+/// Draws a horizontal rule that fades smoothly from left to right using ABI 1.10
+/// `draw_rect_gradient` when available, with a multi-slice fallback on older hosts.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_fading_rule(
     draw: &ViseDrawApi,
@@ -493,10 +555,30 @@ unsafe fn draw_fading_rule(
     b: f32,
     max_alpha: f32,
 ) {
-    const SEGMENTS: usize = 24;
-    let seg_w = w / (SEGMENTS as f32);
     let sy = y.round();
     let sh = h.max(1.0).round();
+    if unsafe {
+        try_draw_gradient(
+            draw,
+            x.round(),
+            sy,
+            w.round(),
+            sh,
+            r,
+            g,
+            b,
+            max_alpha,
+            r,
+            g,
+            b,
+            0.0,
+            VISE_GRADIENT_HORIZONTAL,
+        )
+    } {
+        return;
+    }
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
     for i in 0..SEGMENTS {
         let t = (i as f32 + 0.5) / (SEGMENTS as f32);
         let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
@@ -861,11 +943,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let y = ((vh - box_h) * 0.5 + (slot as f32) * (box_h + 12.0 * scale)).round();
     let pad = 16.0 * scale;
 
-    let line1 = format!(
-        "v{} available (current: v{})",
-        notice.latest, notice.current
-    );
-    let line2 = "github.com/0xAuro/NativeQuit/releases";
+    let (line1, line2) = notice.toast_lines();
 
     unsafe {
         (draw.draw_rect)(
@@ -1043,6 +1121,9 @@ fn ensure_pause_entry_registered() {
         on_select: on_pause_select,
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_GAME,
+        icon_key: 0,
     };
     let mut handle = ViseHandle {
         id: 0,

@@ -1,6 +1,8 @@
 //! Background GitHub release update check via Windows `WinHttp`.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -17,28 +19,52 @@ const REPO_HOST: &str = "github.com";
 const LATEST_RELEASE_PATH: &str = "/0xAuro/NativeQuit/releases/latest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Minimum recommended VISE version for this release.
+/// Bump this constant per release (for example, to the release containing letilav0/VISE#346).
+pub const MIN_VISE_VERSION: &str = "0.8.0";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UpdateNotice {
-    pub current: String,
-    pub latest: String,
+pub enum UpdateNotice {
+    ModUpdate { current: String, latest: String },
+    OutdatedVise { installed: String, minimum: String },
 }
 
 impl UpdateNotice {
     pub fn hint_title(&self) -> &'static str {
-        "NativeQuit Update Available"
+        match self {
+            UpdateNotice::ModUpdate { .. } => "NativeQuit Update Available",
+            UpdateNotice::OutdatedVise { .. } => "VISE Update Recommended",
+        }
+    }
+
+    pub fn toast_lines(&self) -> (String, &'static str) {
+        match self {
+            UpdateNotice::ModUpdate { current, latest } => (
+                format!("v{latest} available (current: v{current})"),
+                "github.com/0xAuro/NativeQuit/releases",
+            ),
+            UpdateNotice::OutdatedVise { installed, minimum } => (
+                format!("Installed VISE v{installed} is below v{minimum}"),
+                "Update VISE (warn_outdated_vise = false hides)",
+            ),
+        }
     }
 
     pub fn hint_body(&self) -> String {
-        format!(
-            "v{} is out (you have v{}). Download from github.com/0xAuro/NativeQuit/releases",
-            self.latest, self.current
-        )
+        match self {
+            UpdateNotice::ModUpdate { current, latest } => format!(
+                "v{latest} is out (you have v{current}). Download from github.com/0xAuro/NativeQuit/releases"
+            ),
+            UpdateNotice::OutdatedVise { installed, minimum } => format!(
+                "Installed VISE v{installed} is below v{minimum}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeQuit.ini to hide."
+            ),
+        }
     }
 }
 
 static CHECK_STARTED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
-static PENDING_NOTICE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static PENDING_NOTICE: Mutex<VecDeque<UpdateNotice>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Semver(u64, u64, u64);
@@ -202,18 +228,86 @@ pub fn start_background_check() {
                 log::line(&format!(
                     "NativeQuit: update available: v{latest} (installed: v{CURRENT_VERSION})"
                 ));
-                let notice = UpdateNotice {
+                let notice = UpdateNotice::ModUpdate {
                     current: CURRENT_VERSION.to_string(),
                     latest,
                 };
-                *PENDING_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
-                HAS_PENDING.store(true, Ordering::Release);
+                push_pending(notice);
             } else {
                 log::line(&format!(
                     "NativeQuit: up to date (v{CURRENT_VERSION}, latest v{latest})"
                 ));
             }
         });
+}
+
+fn push_pending(notice: UpdateNotice) {
+    PENDING_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(notice);
+    HAS_PENDING.store(true, Ordering::Release);
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_pos = json.find(&needle)?;
+    let rest = &json[key_pos + needle.len()..];
+    let after_colon = rest.trim_start().strip_prefix(':')?.trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    Some(after_quote[..end].to_string())
+}
+
+fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = plugin_dir {
+        if let Some(parent) = dir.parent() {
+            out.push(parent.join("vise-bundle.json"));
+        }
+        out.push(dir.join("vise-bundle.json"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            out.push(parent.join("vise-bundle.json"));
+        }
+    }
+    out
+}
+
+/// Checks the installed `vise-bundle.json` version against `MIN_VISE_VERSION` and queues a warning if older.
+pub fn check_vise_version(plugin_dir: Option<&Path>) {
+    if !crate::config::warn_outdated_vise_enabled() {
+        log::line("NativeQuit: VISE version warning disabled (warn_outdated_vise = false)");
+        return;
+    }
+    let Some((path, json)) = vise_manifest_candidates(plugin_dir)
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+    else {
+        log::line("NativeQuit: vise-bundle.json not found; skipping VISE version check");
+        return;
+    };
+    let Some(installed) = extract_json_string(&json, "version") else {
+        log::line(&format!(
+            "NativeQuit: could not read version from {}",
+            path.display()
+        ));
+        return;
+    };
+    if is_newer(&installed, MIN_VISE_VERSION) {
+        log::line(&format!(
+            "NativeQuit: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
+        ));
+        push_pending(UpdateNotice::OutdatedVise {
+            installed,
+            minimum: MIN_VISE_VERSION.to_string(),
+        });
+    } else {
+        log::line(&format!(
+            "NativeQuit: installed VISE v{installed} meets minimum v{MIN_VISE_VERSION}"
+        ));
+    }
 }
 
 pub fn has_pending() -> bool {
@@ -227,17 +321,22 @@ pub fn peek_pending() -> Option<UpdateNotice> {
     PENDING_NOTICE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .front()
+        .cloned()
 }
 
 pub fn clear_pending() {
-    HAS_PENDING.store(false, Ordering::Release);
-    *PENDING_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut queue = PENDING_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.pop_front();
+    HAS_PENDING.store(!queue.is_empty(), Ordering::Release);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_tag_from_location, is_newer, parse_semver, Semver, UpdateNotice};
+    use super::{
+        extract_json_string, extract_tag_from_location, is_newer, parse_semver, Semver,
+        UpdateNotice,
+    };
 
     #[test]
     fn semver_parsing_and_comparison() {
@@ -263,11 +362,29 @@ mod tests {
 
     #[test]
     fn notice_fits_vise_255_byte_limit() {
-        let notice = UpdateNotice {
+        let notice = UpdateNotice::ModUpdate {
             current: "0.1.0".into(),
             latest: "0.2.0".into(),
         };
         assert!(notice.hint_title().len() <= 255);
         assert!(notice.hint_body().len() <= 255);
+    }
+
+    #[test]
+    fn extracts_version_from_vise_bundle_json() {
+        let json = r#"{ "schema": "vise.bundle_manifest.v1", "version": "0.8.0", "abi": "1.1" }"#;
+        assert_eq!(
+            extract_json_string(json, "version").as_deref(),
+            Some("0.8.0")
+        );
+        assert!(is_newer("0.8.0", "0.9.1"));
+        assert!(!is_newer("0.8.0", "0.8.0"));
+        assert!(!is_newer("0.9.0", "0.8.0"));
+        let warn = UpdateNotice::OutdatedVise {
+            installed: "0.7.1".into(),
+            minimum: "0.8.0".into(),
+        };
+        assert_eq!(warn.hint_title(), "VISE Update Recommended");
+        assert!(warn.hint_body().contains("warn_outdated_vise = false"));
     }
 }

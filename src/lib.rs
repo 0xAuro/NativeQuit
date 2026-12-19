@@ -41,7 +41,9 @@ pub(crate) fn ensure_runtime_init() {
         log::init_beside_module(module);
         log::line("NativeQuit: runtime initialized");
         let ini = ini_path_beside_module(module);
+        let plugin_dir = ini.parent().map(std::path::Path::to_path_buf);
         config::init(ini);
+        update_check::check_vise_version(plugin_dir.as_deref());
         if config::check_updates_enabled() {
             update_check::start_background_check();
         }

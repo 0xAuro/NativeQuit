@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
+static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
 
 struct WatchedIni {
@@ -20,12 +21,16 @@ const DEFAULT_INI: &str = "\
 ; Set to false to disable update checks.\n\
 check_updates = true\n\
 \n\
+; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
+warn_outdated_vise = true\n\
+\n\
 ; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.\n\
 skip_confirmation = false\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedConfig {
     check_updates: bool,
+    warn_outdated_vise: bool,
     skip_confirmation: bool,
 }
 
@@ -51,6 +56,7 @@ fn parse_bool(raw: &str) -> Option<bool> {
 fn parse_config(text: &str) -> ParsedConfig {
     let mut cfg = ParsedConfig {
         check_updates: true,
+        warn_outdated_vise: true,
         skip_confirmation: false,
     };
     for raw in text.lines() {
@@ -62,6 +68,10 @@ fn parse_config(text: &str) -> ParsedConfig {
         if key.eq_ignore_ascii_case("check_updates") {
             if let Some(b) = parse_bool(v) {
                 cfg.check_updates = b;
+            }
+        } else if key.eq_ignore_ascii_case("warn_outdated_vise") {
+            if let Some(b) = parse_bool(v) {
+                cfg.warn_outdated_vise = b;
             }
         } else if key.eq_ignore_ascii_case("skip_confirmation") {
             if let Some(b) = parse_bool(v) {
@@ -80,6 +90,7 @@ fn load_file(path: &Path) {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let cfg = parse_config(&text);
     CHECK_UPDATES.store(cfg.check_updates, Ordering::Relaxed);
+    WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
 }
 
@@ -94,6 +105,10 @@ pub fn init(path: PathBuf) {
 
 pub fn check_updates_enabled() -> bool {
     CHECK_UPDATES.load(Ordering::Relaxed)
+}
+
+pub fn warn_outdated_vise_enabled() -> bool {
+    WARN_OUTDATED_VISE.load(Ordering::Relaxed)
 }
 
 pub fn skip_confirmation_enabled() -> bool {
@@ -119,6 +134,7 @@ mod tests {
             parse_config(""),
             ParsedConfig {
                 check_updates: true,
+                warn_outdated_vise: true,
                 skip_confirmation: false,
             }
         );
@@ -126,13 +142,17 @@ mod tests {
             parse_config("check_updates = false\nskip_confirmation = true ; instant quit\n"),
             ParsedConfig {
                 check_updates: false,
+                warn_outdated_vise: true,
                 skip_confirmation: true,
             }
         );
         assert_eq!(
-            parse_config("check_updates = 0\nskip_confirmation = invalid\n"),
+            parse_config(
+                "check_updates = 0\nwarn_outdated_vise = false\nskip_confirmation = invalid\n"
+            ),
             ParsedConfig {
                 check_updates: false,
+                warn_outdated_vise: false,
                 skip_confirmation: false,
             }
         );
