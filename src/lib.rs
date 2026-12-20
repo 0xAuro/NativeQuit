@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 mod config;
+mod lang;
 mod log;
 mod quit_modal;
 mod update_check;

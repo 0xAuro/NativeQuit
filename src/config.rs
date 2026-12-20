@@ -1,5 +1,7 @@
-//! Configuration loader for `NativeQuit.ini` (supports hot-reloading `skip_confirmation`).
+//! Configuration loader for `NativeQuit.ini` (supports hot-reloading `skip_confirmation`
+//! and `language`).
 
+use crate::lang::Lang;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -25,13 +27,20 @@ check_updates = true\n\
 warn_outdated_vise = true\n\
 \n\
 ; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.\n\
-skip_confirmation = false\n";
+skip_confirmation = false\n\
+\n\
+; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
+; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,\n\
+; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu\n\
+; entry label is applied on the next game start.\n\
+language = auto\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedConfig {
     check_updates: bool,
     warn_outdated_vise: bool,
     skip_confirmation: bool,
+    language: Option<Lang>,
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -58,6 +67,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         check_updates: true,
         warn_outdated_vise: true,
         skip_confirmation: false,
+        language: None,
     };
     for raw in text.lines() {
         let line = raw.split([';', '#']).next().unwrap_or("").trim();
@@ -77,6 +87,8 @@ fn parse_config(text: &str) -> ParsedConfig {
             if let Some(b) = parse_bool(v) {
                 cfg.skip_confirmation = b;
             }
+        } else if key.eq_ignore_ascii_case("language") {
+            cfg.language = Lang::parse(v);
         }
     }
     cfg
@@ -92,6 +104,7 @@ fn load_file(path: &Path) {
     CHECK_UPDATES.store(cfg.check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
+    crate::lang::set_pinned(cfg.language);
 }
 
 pub fn init(path: PathBuf) {
@@ -111,7 +124,9 @@ pub fn warn_outdated_vise_enabled() -> bool {
     WARN_OUTDATED_VISE.load(Ordering::Relaxed)
 }
 
-pub fn skip_confirmation_enabled() -> bool {
+/// Re-reads the ini when its timestamp changed, so `skip_confirmation` and
+/// `language` apply without restarting the game.
+fn refresh_if_changed() {
     if let Ok(mut guard) = WATCH.lock() {
         if let Some(watch) = guard.as_mut() {
             let mtime = file_mtime(&watch.path);
@@ -121,12 +136,22 @@ pub fn skip_confirmation_enabled() -> bool {
             }
         }
     }
+}
+
+/// Called from the tick path so a `language =` edit is picked up while playing.
+pub fn reload_if_changed() {
+    refresh_if_changed();
+}
+
+pub fn skip_confirmation_enabled() -> bool {
+    refresh_if_changed();
     SKIP_CONFIRMATION.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_config, ParsedConfig};
+    use crate::lang::Lang;
 
     #[test]
     fn parses_check_updates_and_skip_confirmation_with_defaults() {
@@ -136,6 +161,7 @@ mod tests {
                 check_updates: true,
                 warn_outdated_vise: true,
                 skip_confirmation: false,
+                language: None,
             }
         );
         assert_eq!(
@@ -144,6 +170,7 @@ mod tests {
                 check_updates: false,
                 warn_outdated_vise: true,
                 skip_confirmation: true,
+                language: None,
             }
         );
         assert_eq!(
@@ -154,7 +181,32 @@ mod tests {
                 check_updates: false,
                 warn_outdated_vise: false,
                 skip_confirmation: false,
+                language: None,
             }
+        );
+    }
+
+    #[test]
+    fn language_can_be_pinned_or_left_on_auto() {
+        assert_eq!(
+            parse_config("language = ru\n").language,
+            Some(Lang::Ru),
+            "short code pins the language"
+        );
+        assert_eq!(
+            parse_config("language = pt-BR ; brazilian\n").language,
+            Some(Lang::Pt),
+            "locale form and trailing comment are accepted"
+        );
+        assert_eq!(
+            parse_config("language = auto\n").language,
+            None,
+            "auto follows the game"
+        );
+        assert_eq!(
+            parse_config("language = klingon\n").language,
+            None,
+            "unknown value falls back to following the game"
         );
     }
 }

@@ -41,13 +41,16 @@ pub enum UpdateNotice {
 }
 
 impl UpdateNotice {
-    pub fn hint_title(&self) -> &'static str {
+    pub fn hint_title(&self) -> String {
+        let texts = crate::lang::strings();
         match self {
-            UpdateNotice::ModUpdate { .. } => "NativeQuit Update",
-            UpdateNotice::OutdatedVise { required: true, .. } => "VISE Update Required",
+            UpdateNotice::ModUpdate { .. } => texts.mod_update_title.to_string(),
+            UpdateNotice::OutdatedVise { required: true, .. } => {
+                texts.vise_required_title.to_string()
+            }
             UpdateNotice::OutdatedVise {
                 required: false, ..
-            } => "VISE Update Recommended",
+            } => texts.vise_recommended_title.to_string(),
         }
     }
 
@@ -61,51 +64,66 @@ impl UpdateNotice {
         }
     }
 
-    pub fn toast_lines(&self) -> (String, &'static str) {
+    pub fn toast_lines(&self) -> (String, String) {
+        let texts = crate::lang::strings();
         match self {
             UpdateNotice::ModUpdate { current, latest } => (
-                format!("v{latest} available (installed: v{current})"),
-                "Download the latest release on GitHub",
+                crate::lang::fill(
+                    texts.mod_line1,
+                    &[("{latest}", latest), ("{current}", current)],
+                ),
+                texts.mod_line2.to_string(),
             ),
             UpdateNotice::OutdatedVise {
                 installed,
                 target,
                 required: true,
             } => (
-                format!("Installed VISE v{installed} is below minimum v{target}"),
-                "Update VISE to avoid bugs (warn_outdated_vise = false hides)",
+                crate::lang::fill(
+                    texts.vise_min_line1,
+                    &[("{installed}", installed), ("{target}", target)],
+                ),
+                texts.vise_min_line2.to_string(),
             ),
             UpdateNotice::OutdatedVise {
                 installed,
                 target,
                 required: false,
             } => (
-                format!("Installed VISE v{installed} (recommended: v{target})"),
-                "Update VISE for new features & fixes (warn_outdated_vise = false hides)",
+                crate::lang::fill(
+                    texts.vise_rec_line1,
+                    &[("{installed}", installed), ("{target}", target)],
+                ),
+                texts.vise_rec_line2.to_string(),
             ),
         }
     }
 
     pub fn hint_body(&self) -> String {
-        match self {
-            UpdateNotice::ModUpdate { current, latest } => format!(
-                "v{latest} is out (you have v{current}). Download from github.com/0xAuro/NativeQuit/releases"
+        let texts = crate::lang::strings();
+        let body = match self {
+            UpdateNotice::ModUpdate { current, latest } => crate::lang::fill(
+                texts.mod_hint,
+                &[("{latest}", latest), ("{current}", current)],
             ),
             UpdateNotice::OutdatedVise {
                 installed,
                 target,
                 required: true,
-            } => format!(
-                "Installed VISE v{installed} is below minimum v{target}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeQuit.ini to hide."
+            } => crate::lang::fill(
+                texts.vise_min_hint,
+                &[("{installed}", installed), ("{target}", target)],
             ),
             UpdateNotice::OutdatedVise {
                 installed,
                 target,
                 required: false,
-            } => format!(
-                "Installed VISE v{installed} is below recommended v{target}. Update VISE for new features and fixes. Set warn_outdated_vise = false in NativeQuit.ini to hide."
+            } => crate::lang::fill(
+                texts.vise_rec_hint,
+                &[("{installed}", installed), ("{target}", target)],
             ),
-        }
+        };
+        crate::lang::clamp_bytes(&body, 255)
     }
 }
 
@@ -430,7 +448,11 @@ pub fn vise_requesters_line() -> String {
     if names.is_empty() {
         names.push("NativeQuit");
     }
-    format!("Requested by: {}", names.join(", "))
+    format!(
+        "{}: {}",
+        crate::lang::strings().requested_by,
+        names.join(", ")
+    )
 }
 
 fn claim_vise_warning_once() -> bool {

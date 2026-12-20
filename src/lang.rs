@@ -1,0 +1,679 @@
+//! Static UI strings for every language GTA VI ships, plus language detection
+//! through the game's own localization state.
+//!
+//! GTA VI exposes its current language through `LOCALIZATION::GET_CURRENT_LANGUAGE`,
+//! which returns the joaat hash of the language code (`joaat("es")` for Spanish).
+//! GTA V-style small ids are accepted as well so older/other port builds still map
+//! onto the same table. The resolved language is stored in an atomic so the render
+//! path can pick strings every frame without locking.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Native hash of `LOCALIZATION::GET_CURRENT_LANGUAGE` in the build 1.0.2.1 map.
+pub const GET_CURRENT_LANGUAGE_HASH: u64 = 0x397C_A033_246E_825A;
+
+/// Stored when no language has been detected and none is pinned in `NativeQuit.ini`.
+const UNKNOWN: u8 = u8::MAX;
+
+/// Languages available in the game, matching the shipped localization set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Lang {
+    En = 0,
+    Fr = 1,
+    De = 2,
+    It = 3,
+    Es = 4,
+    Pt = 5,
+    Pl = 6,
+    Ru = 7,
+    Ko = 8,
+    Ja = 9,
+    Zh = 10,
+    Tr = 11,
+}
+
+impl Lang {
+    /// Short code used in `NativeQuit.ini` and in logs.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Fr => "fr",
+            Lang::De => "de",
+            Lang::It => "it",
+            Lang::Es => "es",
+            Lang::Pt => "pt",
+            Lang::Pl => "pl",
+            Lang::Ru => "ru",
+            Lang::Ko => "ko",
+            Lang::Ja => "ja",
+            Lang::Zh => "zh",
+            Lang::Tr => "tr",
+        }
+    }
+
+    /// Stable tag of this language, used to notice that the label the game already
+    /// drew belongs to another language.
+    pub fn index(self) -> u8 {
+        self as u8
+    }
+
+    fn from_index(raw: u8) -> Option<Lang> {
+        match raw {
+            0 => Some(Lang::En),
+            1 => Some(Lang::Fr),
+            2 => Some(Lang::De),
+            3 => Some(Lang::It),
+            4 => Some(Lang::Es),
+            5 => Some(Lang::Pt),
+            6 => Some(Lang::Pl),
+            7 => Some(Lang::Ru),
+            8 => Some(Lang::Ko),
+            9 => Some(Lang::Ja),
+            10 => Some(Lang::Zh),
+            11 => Some(Lang::Tr),
+            _ => None,
+        }
+    }
+
+    /// Accepts a short code (`ru`), a locale (`ru-ru`), or an English name
+    /// (`russian`), as written in `NativeQuit.ini`.
+    pub fn parse(raw: &str) -> Option<Lang> {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() || token == "auto" {
+            return None;
+        }
+        LANG_CODES
+            .iter()
+            .find_map(|(lang, codes)| codes.iter().any(|code| *code == token).then_some(*lang))
+    }
+}
+
+/// RAGE `joaat32` over the lowercased bytes of `text`. This is the form the game
+/// hashes language codes with: `LOCALIZATION::GET_CURRENT_LANGUAGE` returns
+/// `joaat("ru")` = `0xCF07_9985` on a Russian client, which is the anchor the
+/// tests below keep honest.
+pub fn joaat(text: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for byte in text.bytes() {
+        hash = hash.wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash = hash.wrapping_add(hash << 15);
+    hash
+}
+
+/// Language codes each language answers to, both as reported by the game and as
+/// written by players in `NativeQuit.ini`.
+const LANG_CODES: [(Lang, &[&str]); 12] = [
+    (
+        Lang::En,
+        &[
+            "en", "en-us", "en-gb", "en_us", "en_gb", "american", "english",
+        ],
+    ),
+    (Lang::Fr, &["fr", "fr-fr", "fr_fr", "french"]),
+    (Lang::De, &["de", "de-de", "de_de", "german"]),
+    (Lang::It, &["it", "it-it", "it_it", "italian"]),
+    (
+        Lang::Es,
+        &[
+            "es", "es-es", "es_es", "es-mx", "es_mx", "es-419", "mx", "mex", "spanish", "mexican",
+        ],
+    ),
+    (
+        Lang::Pt,
+        &[
+            "pt",
+            "pt-br",
+            "pt_br",
+            "pt-pt",
+            "br",
+            "portuguese",
+            "brazilian",
+        ],
+    ),
+    (Lang::Pl, &["pl", "pl-pl", "pl_pl", "polish"]),
+    (Lang::Ru, &["ru", "ru-ru", "ru_ru", "russian"]),
+    (Lang::Ko, &["ko", "ko-kr", "ko_kr", "kr", "korean"]),
+    (Lang::Ja, &["ja", "ja-jp", "ja_jp", "jp", "japanese"]),
+    (
+        Lang::Zh,
+        &[
+            "zh",
+            "zh-cn",
+            "zh-tw",
+            "zh_cn",
+            "zh_tw",
+            "zh-hans",
+            "zh-hant",
+            "chs",
+            "cht",
+            "cn",
+            "tw",
+            "chinese",
+            "chinesesimp",
+            "chinesetrad",
+        ],
+    ),
+    (Lang::Tr, &["tr", "tr-tr", "tr_tr", "turkish"]),
+];
+
+/// GTA V-style small language ids, kept as a fallback for hosts that return them.
+const GTA5_IDS: [Lang; 13] = [
+    Lang::En,
+    Lang::Fr,
+    Lang::De,
+    Lang::It,
+    Lang::Es,
+    Lang::Pt,
+    Lang::Pl,
+    Lang::Ru,
+    Lang::Ko,
+    Lang::Zh,
+    Lang::Ja,
+    Lang::Es,
+    Lang::Zh,
+];
+
+/// Maps the value returned by `LOCALIZATION::GET_CURRENT_LANGUAGE` onto a [`Lang`].
+pub fn from_native_id(raw: u32) -> Option<Lang> {
+    if raw < GTA5_IDS.len() as u32 {
+        return Some(GTA5_IDS[raw as usize]);
+    }
+    LANG_CODES
+        .iter()
+        .find_map(|(lang, codes)| codes.iter().any(|code| raw == joaat(code)).then_some(*lang))
+}
+
+/// One language's worth of static UI strings. Placeholders such as `{latest}` are
+/// substituted by [`fill`]; every table must carry the same placeholder set as English.
+pub struct Strings {
+    pub pause_label: &'static str,
+    pub modal_title: &'static str,
+    pub modal_body: &'static str,
+    pub yes: &'static str,
+    pub no: &'static str,
+    pub mod_update_title: &'static str,
+    pub vise_required_title: &'static str,
+    pub vise_recommended_title: &'static str,
+    pub mod_line1: &'static str,
+    pub mod_line2: &'static str,
+    pub mod_hint: &'static str,
+    pub vise_min_line1: &'static str,
+    pub vise_min_line2: &'static str,
+    pub vise_min_hint: &'static str,
+    pub vise_rec_line1: &'static str,
+    pub vise_rec_line2: &'static str,
+    pub vise_rec_hint: &'static str,
+    /// Caption on the alert card, `{seconds}` substituted.
+    pub toast_timer: &'static str,
+    /// Prefix of the alert card requester line, followed by `: names`.
+    pub requested_by: &'static str,
+}
+
+const EN: Strings = Strings {
+    pause_label: "Quit Game",
+    modal_title: "EXIT GAME?",
+    modal_body: "Any progress you haven't saved will be lost.",
+    yes: "YES",
+    no: "NO",
+    mod_update_title: "NativeQuit Update",
+    vise_required_title: "VISE Update Required",
+    vise_recommended_title: "VISE Update Recommended",
+    mod_line1: "v{latest} available (installed: v{current})",
+    mod_line2: "Download the latest release on GitHub",
+    mod_hint: "v{latest} is out (you have v{current}). Download from github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "Installed VISE v{installed} is below minimum v{target}",
+    vise_min_line2: "Update VISE to avoid bugs (warn_outdated_vise = false hides)",
+    vise_min_hint: "Installed VISE v{installed} is below minimum v{target}. Update VISE to avoid bugs. Set warn_outdated_vise = false in NativeQuit.ini to hide.",
+    vise_rec_line1: "Installed VISE v{installed} (recommended: v{target})",
+    vise_rec_line2: "Update VISE for new features & fixes (warn_outdated_vise = false hides)",
+    vise_rec_hint: "Installed VISE v{installed} is below recommended v{target}. Update VISE for new features and fixes. Set warn_outdated_vise = false in NativeQuit.ini to hide.",
+    toast_timer: "(hiding alert in {seconds}s)",
+    requested_by: "Requested by",
+};
+
+const FR: Strings = Strings {
+    pause_label: "Quitter le jeu",
+    modal_title: "QUITTER LE JEU ?",
+    modal_body: "Toute progression non sauvegardée sera perdue.",
+    yes: "OUI",
+    no: "NON",
+    mod_update_title: "Mise à jour de NativeQuit",
+    vise_required_title: "Mise à jour de VISE requise",
+    vise_recommended_title: "Mise à jour de VISE recommandée",
+    mod_line1: "v{latest} disponible (installée : v{current})",
+    mod_line2: "Téléchargez la dernière version sur GitHub",
+    mod_hint: "v{latest} est sortie (vous avez v{current}). Téléchargement sur github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "VISE v{installed} installé est inférieur au minimum v{target}",
+    vise_min_line2: "Mettez à jour VISE pour éviter les bugs (warn_outdated_vise = false masque)",
+    vise_min_hint: "VISE v{installed} installé est inférieur au minimum v{target}. Mettez à jour VISE pour éviter les bugs. Définissez warn_outdated_vise = false dans NativeQuit.ini pour masquer.",
+    vise_rec_line1: "VISE v{installed} installé (recommandé : v{target})",
+    vise_rec_line2: "Mettez à jour VISE pour les nouveautés et correctifs (warn_outdated_vise = false masque)",
+    vise_rec_hint: "VISE v{installed} installé est inférieur à la version recommandée v{target}. Mettez à jour VISE pour les nouveautés et correctifs. Définissez warn_outdated_vise = false dans NativeQuit.ini pour masquer.",
+    toast_timer: "(masquer dans {seconds} s)",
+    requested_by: "Demandé par",
+};
+
+const DE: Strings = Strings {
+    pause_label: "Spiel beenden",
+    modal_title: "SPIEL BEENDEN?",
+    modal_body: "Nicht gespeicherter Fortschritt geht verloren.",
+    yes: "JA",
+    no: "NEIN",
+    mod_update_title: "NativeQuit-Update",
+    vise_required_title: "VISE-Update erforderlich",
+    vise_recommended_title: "VISE-Update empfohlen",
+    mod_line1: "v{latest} verfügbar (installiert: v{current})",
+    mod_line2: "Neueste Version auf GitHub herunterladen",
+    mod_hint: "v{latest} ist erschienen (installiert: v{current}). Download auf github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "Installiertes VISE v{installed} ist älter als das Minimum v{target}",
+    vise_min_line2: "VISE aktualisieren, um Fehler zu vermeiden (warn_outdated_vise = false blendet aus)",
+    vise_min_hint: "Installiertes VISE v{installed} ist älter als das Minimum v{target}. VISE aktualisieren, um Fehler zu vermeiden. Setze warn_outdated_vise = false in NativeQuit.ini, um auszublenden.",
+    vise_rec_line1: "Installiertes VISE v{installed} (empfohlen: v{target})",
+    vise_rec_line2: "VISE für neue Funktionen & Korrekturen aktualisieren (warn_outdated_vise = false blendet aus)",
+    vise_rec_hint: "Installiertes VISE v{installed} ist älter als die empfohlene Version v{target}. VISE für neue Funktionen und Korrekturen aktualisieren. Setze warn_outdated_vise = false in NativeQuit.ini, um auszublenden.",
+    toast_timer: "(Ausblenden in {seconds} s)",
+    requested_by: "Angefordert von",
+};
+
+const IT: Strings = Strings {
+    pause_label: "Esci dal gioco",
+    modal_title: "ESCI DAL GIOCO?",
+    modal_body: "I progressi non salvati andranno persi.",
+    yes: "SÌ",
+    no: "NO",
+    mod_update_title: "Aggiornamento di NativeQuit",
+    vise_required_title: "Aggiornamento di VISE necessario",
+    vise_recommended_title: "Aggiornamento di VISE consigliato",
+    mod_line1: "v{latest} disponibile (installata: v{current})",
+    mod_line2: "Scarica l'ultima versione su GitHub",
+    mod_hint: "v{latest} è disponibile (hai v{current}). Scaricala da github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "VISE v{installed} installato è inferiore al minimo v{target}",
+    vise_min_line2: "Aggiorna VISE per evitare bug (warn_outdated_vise = false nasconde)",
+    vise_min_hint: "VISE v{installed} installato è inferiore al minimo v{target}. Aggiorna VISE per evitare bug. Imposta warn_outdated_vise = false in NativeQuit.ini per nascondere.",
+    vise_rec_line1: "VISE v{installed} installato (consigliata: v{target})",
+    vise_rec_line2: "Aggiorna VISE per nuove funzioni e correzioni (warn_outdated_vise = false nasconde)",
+    vise_rec_hint: "VISE v{installed} installato è inferiore alla versione consigliata v{target}. Aggiorna VISE per nuove funzioni e correzioni. Imposta warn_outdated_vise = false in NativeQuit.ini per nascondere.",
+    toast_timer: "(nascondi tra {seconds} s)",
+    requested_by: "Richiesto da",
+};
+
+const ES: Strings = Strings {
+    pause_label: "Salir del juego",
+    modal_title: "¿SALIR DEL JUEGO?",
+    modal_body: "Se perderá el progreso que no hayas guardado.",
+    yes: "SÍ",
+    no: "NO",
+    mod_update_title: "Actualización de NativeQuit",
+    vise_required_title: "Actualización de VISE necesaria",
+    vise_recommended_title: "Actualización de VISE recomendada",
+    mod_line1: "v{latest} disponible (instalada: v{current})",
+    mod_line2: "Descarga la última versión en GitHub",
+    mod_hint: "v{latest} ya salió (tienes v{current}). Descárgala en github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "VISE v{installed} instalado es anterior al mínimo v{target}",
+    vise_min_line2: "Actualiza VISE para evitar errores (warn_outdated_vise = false oculta)",
+    vise_min_hint: "VISE v{installed} instalado es anterior al mínimo v{target}. Actualiza VISE para evitar errores. Pon warn_outdated_vise = false en NativeQuit.ini para ocultarlo.",
+    vise_rec_line1: "VISE v{installed} instalado (recomendada: v{target})",
+    vise_rec_line2: "Actualiza VISE para nuevas funciones y correcciones (warn_outdated_vise = false oculta)",
+    vise_rec_hint: "VISE v{installed} instalado es anterior a la versión recomendada v{target}. Actualiza VISE para nuevas funciones y correcciones. Pon warn_outdated_vise = false en NativeQuit.ini para ocultarlo.",
+    toast_timer: "(ocultar en {seconds} s)",
+    requested_by: "Solicitado por",
+};
+
+const PT: Strings = Strings {
+    pause_label: "Sair do jogo",
+    modal_title: "SAIR DO JOGO?",
+    modal_body: "O progresso não salvo será perdido.",
+    yes: "SIM",
+    no: "NÃO",
+    mod_update_title: "Atualização do NativeQuit",
+    vise_required_title: "Atualização do VISE necessária",
+    vise_recommended_title: "Atualização do VISE recomendada",
+    mod_line1: "v{latest} disponível (instalada: v{current})",
+    mod_line2: "Baixe a versão mais recente no GitHub",
+    mod_hint: "v{latest} já saiu (você tem v{current}). Baixe em github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "O VISE v{installed} instalado é anterior ao mínimo v{target}",
+    vise_min_line2: "Atualize o VISE para evitar erros (warn_outdated_vise = false oculta)",
+    vise_min_hint: "O VISE v{installed} instalado é anterior ao mínimo v{target}. Atualize o VISE para evitar erros. Defina warn_outdated_vise = false em NativeQuit.ini para ocultar.",
+    vise_rec_line1: "O VISE v{installed} instalado (recomendada: v{target})",
+    vise_rec_line2: "Atualize o VISE para novos recursos e correções (warn_outdated_vise = false oculta)",
+    vise_rec_hint: "O VISE v{installed} instalado é anterior à versão recomendada v{target}. Atualize o VISE para novos recursos e correções. Defina warn_outdated_vise = false em NativeQuit.ini para ocultar.",
+    toast_timer: "(ocultar em {seconds} s)",
+    requested_by: "Solicitado por",
+};
+
+const PL: Strings = Strings {
+    pause_label: "Wyjdź z gry",
+    modal_title: "WYJDŹ Z GRY?",
+    modal_body: "Niezapisane postępy zostaną utracone.",
+    yes: "TAK",
+    no: "NIE",
+    mod_update_title: "Aktualizacja NativeQuit",
+    vise_required_title: "Wymagana aktualizacja VISE",
+    vise_recommended_title: "Zalecana aktualizacja VISE",
+    mod_line1: "Dostępna v{latest} (zainstalowano: v{current})",
+    mod_line2: "Pobierz najnowsze wydanie na GitHubie",
+    mod_hint: "Wyszła v{latest} (masz v{current}). Pobierz z github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "Zainstalowany VISE v{installed} jest starszy niż minimalny v{target}",
+    vise_min_line2: "Zaktualizuj VISE, aby uniknąć błędów (warn_outdated_vise = false ukrywa)",
+    vise_min_hint: "Zainstalowany VISE v{installed} jest starszy niż minimalny v{target}. Zaktualizuj VISE, aby uniknąć błędów. Ustaw warn_outdated_vise = false w NativeQuit.ini, aby ukryć.",
+    vise_rec_line1: "Zainstalowany VISE v{installed} (zalecany: v{target})",
+    vise_rec_line2: "Zaktualizuj VISE dla nowych funkcji i poprawek (warn_outdated_vise = false ukrywa)",
+    vise_rec_hint: "Zainstalowany VISE v{installed} jest starszy niż zalecany v{target}. Zaktualizuj VISE dla nowych funkcji i poprawek. Ustaw warn_outdated_vise = false w NativeQuit.ini, aby ukryć.",
+    toast_timer: "(ukrycie za {seconds} s)",
+    requested_by: "Żądane przez",
+};
+
+const RU: Strings = Strings {
+    pause_label: "Выйти из игры",
+    modal_title: "ВЫЙТИ ИЗ ИГРЫ?",
+    modal_body: "Несохранённый прогресс будет утерян.",
+    yes: "ДА",
+    no: "НЕТ",
+    mod_update_title: "Обновление NativeQuit",
+    vise_required_title: "Нужно обновление VISE",
+    vise_recommended_title: "Рекомендуется обновление VISE",
+    mod_line1: "Доступна v{latest} (установлена v{current})",
+    mod_line2: "Скачайте последний выпуск на GitHub",
+    mod_hint: "Вышла v{latest} (у вас v{current}). Скачайте на github.com/0xAuro/NativeQuit/releases",
+    vise_min_line1: "Установлен VISE v{installed} — ниже минимального v{target}",
+    vise_min_line2: "Обновите VISE, чтобы избежать ошибок (warn_outdated_vise = false скрывает)",
+    vise_min_hint: "VISE v{installed} ниже минимального v{target}. Обновите VISE, чтобы избежать ошибок (скрыть: warn_outdated_vise = false).",
+    vise_rec_line1: "Установлен VISE v{installed} (рекомендуется v{target})",
+    vise_rec_line2: "Обновите VISE ради новых возможностей и исправлений (warn_outdated_vise = false скрывает)",
+    vise_rec_hint: "VISE v{installed} ниже рекомендуемого v{target}. Обновите VISE ради новых функций и исправлений (скрыть: warn_outdated_vise = false).",
+    toast_timer: "(скрытие через {seconds} с)",
+    requested_by: "Запросили",
+};
+
+const KO: Strings = Strings {
+    pause_label: "게임 종료",
+    modal_title: "게임을 종료하시겠습니까?",
+    modal_body: "저장하지 않은 진행 상황은 사라집니다.",
+    yes: "예",
+    no: "아니요",
+    mod_update_title: "NativeQuit 업데이트",
+    vise_required_title: "VISE 업데이트 필요",
+    vise_recommended_title: "VISE 업데이트 권장",
+    mod_line1: "v{latest} 버전 사용 가능 (설치됨: v{current})",
+    mod_line2: "GitHub에서 최신 릴리스를 다운로드하세요",
+    mod_hint: "v{latest}가 나왔습니다 (설치 버전 v{current}). github.com/0xAuro/NativeQuit/releases에서 다운로드",
+    vise_min_line1: "설치된 VISE v{installed}이 최소 버전 v{target}보다 낮습니다",
+    vise_min_line2: "오류를 피하려면 VISE를 업데이트하세요 (warn_outdated_vise = false 숨김)",
+    vise_min_hint: "설치된 VISE v{installed}이 최소 버전 v{target}보다 낮습니다. 오류를 피하려면 VISE를 업데이트하세요. 숨기려면 NativeQuit.ini에서 warn_outdated_vise = false로 설정하세요.",
+    vise_rec_line1: "설치된 VISE v{installed} (권장: v{target})",
+    vise_rec_line2: "새 기능과 수정 사항을 위해 VISE를 업데이트하세요 (warn_outdated_vise = false 숨김)",
+    vise_rec_hint: "설치된 VISE v{installed}이 권장 버전 v{target}보다 낮습니다. 새 기능과 수정 사항을 위해 VISE를 업데이트하세요. 숨기려면 NativeQuit.ini에서 warn_outdated_vise = false로 설정하세요.",
+    toast_timer: "{seconds}초 후 숨김",
+    requested_by: "요청한 모드",
+};
+
+const JA: Strings = Strings {
+    pause_label: "ゲームを終了",
+    modal_title: "ゲームを終了しますか?",
+    modal_body: "保存していない進行状況は失われます。",
+    yes: "はい",
+    no: "いいえ",
+    mod_update_title: "NativeQuit の更新",
+    vise_required_title: "VISE の更新が必要",
+    vise_recommended_title: "VISE の更新推奨",
+    mod_line1: "v{latest} が入手可能です (インストール済み: v{current})",
+    mod_line2: "GitHub で最新リリースをダウンロード",
+    mod_hint: "v{latest} が公開されました (インストール済み: v{current})。github.com/0xAuro/NativeQuit/releases からダウンロード",
+    vise_min_line1: "インストール済み VISE v{installed} は最低要件 v{target} 未満です",
+    vise_min_line2: "不具合を防ぐため VISE を更新してください (warn_outdated_vise = false で非表示)",
+    vise_min_hint: "インストール済み VISE v{installed} は最低要件 v{target} 未満です。不具合を防ぐため VISE を更新してください。非表示にするには NativeQuit.ini で warn_outdated_vise = false にしてください。",
+    vise_rec_line1: "インストール済み VISE v{installed} (推奨: v{target})",
+    vise_rec_line2: "新機能と修正のため VISE を更新してください (warn_outdated_vise = false で非表示)",
+    vise_rec_hint: "インストール済み VISE v{installed} は推奨 v{target} 未満です。新機能と修正のため VISE を更新してください。非表示にするには NativeQuit.ini で warn_outdated_vise = false にしてください。",
+    toast_timer: "{seconds}秒後に非表示",
+    requested_by: "要求元",
+};
+
+const ZH: Strings = Strings {
+    pause_label: "退出游戏",
+    modal_title: "要退出游戏吗？",
+    modal_body: "未保存的进度将会丢失。",
+    yes: "是",
+    no: "否",
+    mod_update_title: "NativeQuit 更新",
+    vise_required_title: "需要更新 VISE",
+    vise_recommended_title: "建议更新 VISE",
+    mod_line1: "已有 v{latest}（当前安装：v{current}）",
+    mod_line2: "请在 GitHub 下载最新版本",
+    mod_hint: "v{latest} 已发布（当前为 v{current}）。请到 github.com/0xAuro/NativeQuit/releases 下载",
+    vise_min_line1: "已安装的 VISE v{installed} 低于最低要求 v{target}",
+    vise_min_line2: "请更新 VISE 以避免错误（warn_outdated_vise = false 可隐藏）",
+    vise_min_hint: "已安装的 VISE v{installed} 低于最低要求 v{target}。请更新 VISE 以避免错误。如需隐藏提示，请在 NativeQuit.ini 中设置 warn_outdated_vise = false。",
+    vise_rec_line1: "已安装的 VISE v{installed}（建议：v{target}）",
+    vise_rec_line2: "更新 VISE 可获得新功能与修复（warn_outdated_vise = false 可隐藏）",
+    vise_rec_hint: "已安装的 VISE v{installed} 低于建议版本 v{target}。更新 VISE 可获得新功能与修复。如需隐藏提示，请在 NativeQuit.ini 中设置 warn_outdated_vise = false。",
+    toast_timer: "（{seconds} 秒后隐藏）",
+    requested_by: "请求者",
+};
+
+const TR: Strings = Strings {
+    pause_label: "Oyundan çık",
+    modal_title: "OYUNDAN ÇIKILSIN MI?",
+    modal_body: "Kaydedilmemiş ilerleme kaybolacak.",
+    yes: "EVET",
+    no: "HAYIR",
+    mod_update_title: "NativeQuit güncellemesi",
+    vise_required_title: "VISE güncellemesi gerekli",
+    vise_recommended_title: "VISE güncellemesi önerilir",
+    mod_line1: "v{latest} mevcut (kurulu: v{current})",
+    mod_line2: "En son sürümü GitHub'dan indirin",
+    mod_hint: "v{latest} çıktı (sizde v{current}). github.com/0xAuro/NativeQuit/releases adresinden indirin",
+    vise_min_line1: "Kurulu VISE v{installed}, minimum v{target} sürümünden eski",
+    vise_min_line2: "Hataları önlemek için VISE'i güncelleyin (warn_outdated_vise = false gizler)",
+    vise_min_hint: "Kurulu VISE v{installed}, minimum v{target} sürümünden eski. Hataları önlemek için VISE'i güncelleyin. Gizlemek için NativeQuit.ini içinde warn_outdated_vise = false yapın.",
+    vise_rec_line1: "Kurulu VISE v{installed} (önerilen: v{target})",
+    vise_rec_line2: "Yeni özellikler ve düzeltmeler için VISE'i güncelleyin (warn_outdated_vise = false gizler)",
+    vise_rec_hint: "Kurulu VISE v{installed}, önerilen v{target} sürümünden eski. Yeni özellikler ve düzeltmeler için VISE'i güncelleyin. Gizlemek için NativeQuit.ini içinde warn_outdated_vise = false yapın.",
+    toast_timer: "({seconds} sn içinde gizlenir)",
+    requested_by: "Talep eden",
+};
+
+fn table(lang: Lang) -> &'static Strings {
+    match lang {
+        Lang::En => &EN,
+        Lang::Fr => &FR,
+        Lang::De => &DE,
+        Lang::It => &IT,
+        Lang::Es => &ES,
+        Lang::Pt => &PT,
+        Lang::Pl => &PL,
+        Lang::Ru => &RU,
+        Lang::Ko => &KO,
+        Lang::Ja => &JA,
+        Lang::Zh => &ZH,
+        Lang::Tr => &TR,
+    }
+}
+
+static DETECTED: AtomicU8 = AtomicU8::new(UNKNOWN);
+static PINNED: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+/// Remembers the language reported by the game (cheap, lock-free, idempotent).
+pub fn set_detected(lang: Lang) {
+    DETECTED.store(lang.index(), Ordering::Release);
+}
+
+/// `language =` from `NativeQuit.ini`; `None` clears the pin and follows the game.
+pub fn set_pinned(lang: Option<Lang>) {
+    PINNED.store(
+        lang.map_or(UNKNOWN, |value| value.index()),
+        Ordering::Release,
+    );
+}
+
+/// Language pinned in the config, if any.
+pub fn pinned() -> Option<Lang> {
+    Lang::from_index(PINNED.load(Ordering::Acquire))
+}
+
+/// Language last reported by the game, if detection succeeded.
+pub fn detected() -> Option<Lang> {
+    Lang::from_index(DETECTED.load(Ordering::Acquire))
+}
+
+/// Picks the language to use: a pinned config value wins, then the language the
+/// game reports, then English. Kept free of process state so it is testable.
+pub fn resolve(pinned: Option<Lang>, detected: Option<Lang>) -> Lang {
+    pinned.or(detected).unwrap_or(Lang::En)
+}
+
+/// Language the UI should use right now.
+pub fn current() -> Lang {
+    resolve(pinned(), detected())
+}
+
+/// Static strings for the current language.
+pub fn strings() -> &'static Strings {
+    table(current())
+}
+
+/// Substitutes `{latest}`, `{current}`, `{installed}` and `{target}` placeholders.
+pub fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    let mut text = template.to_string();
+    for (key, value) in values {
+        text = text.replace(key, value);
+    }
+    text
+}
+
+/// Shortens text to a byte budget, cutting on a `char` boundary. VISE documents
+/// its hint native as taking at most 255 bytes, and some languages run longer.
+pub fn clamp_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_LANGS: [Lang; 12] = [
+        Lang::En,
+        Lang::Fr,
+        Lang::De,
+        Lang::It,
+        Lang::Es,
+        Lang::Pt,
+        Lang::Pl,
+        Lang::Ru,
+        Lang::Ko,
+        Lang::Ja,
+        Lang::Zh,
+        Lang::Tr,
+    ];
+
+    const PLACEHOLDERS: [&str; 4] = ["{latest}", "{current}", "{installed}", "{target}"];
+
+    fn placeholders_of(text: &str) -> Vec<&'static str> {
+        PLACEHOLDERS
+            .iter()
+            .copied()
+            .filter(|key| text.contains(key))
+            .collect()
+    }
+
+    #[test]
+    fn every_table_matches_the_english_placeholder_set() {
+        type Field = fn(&Strings) -> &'static str;
+        let fields: [Field; 6] = [
+            |s| s.mod_line1,
+            |s| s.mod_hint,
+            |s| s.vise_min_line1,
+            |s| s.vise_min_hint,
+            |s| s.vise_rec_line1,
+            |s| s.vise_rec_hint,
+        ];
+        for lang in ALL_LANGS {
+            for field in fields {
+                assert_eq!(
+                    placeholders_of(field(table(lang))),
+                    placeholders_of(field(table(Lang::En))),
+                    "{lang:?} placeholder drift"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_hint_fits_the_vise_255_byte_budget() {
+        // Worst case: substituted versions longer than the placeholder itself.
+        let values: [(&str, &str); 4] = [
+            ("{latest}", "0.10.0-beta"),
+            ("{current}", "0.10.0-alpha"),
+            ("{installed}", "0.10.0-beta"),
+            ("{target}", "0.10.0-beta"),
+        ];
+        for lang in ALL_LANGS {
+            let texts = table(lang);
+            for field in [texts.mod_hint, texts.vise_min_hint, texts.vise_rec_hint] {
+                let filled = fill(field, &values);
+                assert!(
+                    filled.len() <= 255,
+                    "{lang:?} hint is {} bytes, over the 255 byte VISE budget",
+                    filled.len()
+                );
+                assert_eq!(clamp_bytes(&filled, 255), filled, "{lang:?} hint clamped");
+            }
+        }
+    }
+
+    #[test]
+    fn native_ids_map_onto_languages() {
+        // The value a Russian client really reports, captured from
+        // NativeQuit.log: joaat("ru") == 0xCF079985.
+        assert_eq!(joaat("ru"), 0xCF07_9985);
+        assert_eq!(from_native_id(0xCF07_9985), Some(Lang::Ru));
+        assert_eq!(from_native_id(7), Some(Lang::Ru));
+        assert_eq!(from_native_id(0), Some(Lang::En));
+        assert_eq!(from_native_id(joaat("es")), Some(Lang::Es));
+        assert_eq!(from_native_id(joaat("zh-cn")), Some(Lang::Zh));
+        assert_eq!(from_native_id(joaat("pt-br")), Some(Lang::Pt));
+        assert_eq!(from_native_id(joaat("turkish")), Some(Lang::Tr));
+        assert_eq!(from_native_id(0xFFFF_FFFF), None);
+    }
+
+    #[test]
+    fn config_codes_are_accepted_and_auto_clears_the_pin() {
+        assert_eq!(Lang::parse("ru"), Some(Lang::Ru));
+        assert_eq!(Lang::parse(" ru-RU "), Some(Lang::Ru));
+        assert_eq!(Lang::parse("russian"), Some(Lang::Ru));
+        assert_eq!(Lang::parse("auto"), None);
+        assert_eq!(Lang::parse(""), None);
+        assert_eq!(Lang::parse("klingon"), None);
+    }
+
+    #[test]
+    fn pinned_language_wins_over_detection() {
+        assert_eq!(resolve(None, Some(Lang::De)), Lang::De);
+        assert_eq!(resolve(Some(Lang::Ru), Some(Lang::De)), Lang::Ru);
+        assert_eq!(resolve(Some(Lang::Ru), None), Lang::Ru);
+        assert_eq!(resolve(None, None), Lang::En);
+        assert_eq!(table(resolve(Some(Lang::Ru), None)).yes, RU.yes);
+    }
+
+    #[test]
+    fn fill_substitutes_placeholders() {
+        let text = fill(
+            table(Lang::En).mod_line1,
+            &[("{latest}", "0.3.0"), ("{current}", "0.2.1")],
+        );
+        assert_eq!(text, "v0.3.0 available (installed: v0.2.1)");
+    }
+}

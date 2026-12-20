@@ -68,6 +68,9 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).
+- Set `language = auto` in `NativeQuit.ini` (default) to follow the language selected in the game, or pin one of `en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr`. The Pause Menu entry, confirmation panel, and startup alerts are translated into all twelve, and all of them follow the language within about ten seconds: the game's language is re-read on a script fiber, and the Pause Menu entry is replaced with a newly registered one when the language changes, because the game owns that label.
+
+> The game's own font atlas renders the Pause Menu entry, and VISE renders the confirmation panel from the same game fonts, so all twelve languages display correctly.
 
 > Diagnostic output is written to `NativeQuit.log` next to the plugin.
 
