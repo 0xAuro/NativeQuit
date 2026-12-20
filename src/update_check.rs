@@ -275,6 +275,33 @@ fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+fn claim_vise_warning_once() -> bool {
+    use std::sync::atomic::AtomicUsize;
+    static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    let name = to_wide_null("Local\\0xAuro_VISE_Outdated_Warned");
+    // SAFETY: valid null-terminated UTF-16 name; handle is intentionally kept alive for process lifetime.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    CLAIM_HANDLE.store(handle as usize, Ordering::Relaxed);
+    !already
+}
+
 /// Checks the installed `vise-bundle.json` version against `MIN_VISE_VERSION` and queues a warning if older.
 pub fn check_vise_version(plugin_dir: Option<&Path>) {
     if !crate::config::warn_outdated_vise_enabled() {
@@ -296,13 +323,19 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         return;
     };
     if is_newer(&installed, MIN_VISE_VERSION) {
-        log::line(&format!(
-            "NativeQuit: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
-        ));
-        push_pending(UpdateNotice::OutdatedVise {
-            installed,
-            minimum: MIN_VISE_VERSION.to_string(),
-        });
+        if claim_vise_warning_once() {
+            log::line(&format!(
+                "NativeQuit: installed VISE v{installed} is older than minimum v{MIN_VISE_VERSION}"
+            ));
+            push_pending(UpdateNotice::OutdatedVise {
+                installed,
+                minimum: MIN_VISE_VERSION.to_string(),
+            });
+        } else {
+            log::line(&format!(
+                "NativeQuit: installed VISE v{installed} < v{MIN_VISE_VERSION} (warning already claimed by another 0xAuro plugin)"
+            ));
+        }
     } else {
         log::line(&format!(
             "NativeQuit: installed VISE v{installed} meets minimum v{MIN_VISE_VERSION}"
