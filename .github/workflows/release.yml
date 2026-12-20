@@ -58,8 +58,14 @@ jobs:
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "NativeQuit-v${VER}.zip"; then
+              echo "has_zip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has_zip=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "has_zip=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Decide whether to build
@@ -67,10 +73,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXISTS="${{ steps.ver.outputs.release_exists }}"
+          HAS_ZIP="${{ steps.ver.outputs.has_zip }}"
           FORCE="${{ github.event.inputs.force_reupload || 'false' }}"
-          if [[ "$EXISTS" == "true" && "$FORCE" != "true" ]]; then
-            echo "Release ${{ steps.ver.outputs.tag }} already exists; skipping build."
+          if [[ "$HAS_ZIP" == "true" && "$FORCE" != "true" ]]; then
+            echo "Release ${{ steps.ver.outputs.tag }} already has NativeQuit-v${{ steps.ver.outputs.version }}.zip; skipping build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
