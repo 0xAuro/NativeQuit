@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 
 - Startup VISE version check (`MIN_VISE_VERSION = 0.9.1`) that warns when the installed VISE bundle is outdated, deduplicated across `0xAuro` plugins so only one warning is shown per game session, with `warn_outdated_vise = true` in `NativeQuit.ini` to opt out.
