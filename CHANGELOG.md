@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Startup VISE version check (`MIN_VISE_VERSION = 0.9.1`) that warns when the installed VISE bundle is outdated, deduplicated across `0xAuro` plugins so only one warning is shown per game session, with `warn_outdated_vise = true` in `NativeQuit.ini` to opt out.
+- Startup VISE version check driven by remote `vise-compat.json` (`min_vise_version` + `recommended_vise_version`, with compiled-in `0.9.1` fallback when offline), deduplicated across `0xAuro` plugins so only one warning is shown per game session, with `warn_outdated_vise = true` in `NativeQuit.ini` to opt out.
 - Live 30-second countdown (`(hiding alert in Ns)`) on startup alerts, with the VISE warning stacked cleanly above mod update cards.
 
 ### Changed

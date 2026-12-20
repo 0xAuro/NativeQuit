@@ -1120,7 +1120,6 @@ unsafe fn tick_and_draw_toast(
     clear: fn(),
     start_slot: u32,
     end_slot: u32,
-    accent: (f32, f32, f32),
 ) {
     let Some(notice) = notice else {
         return;
@@ -1135,6 +1134,7 @@ unsafe fn tick_and_draw_toast(
         *state.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return;
     }
+    let accent = notice.toast_accent();
     unsafe { draw_toast_card(d, &notice, elapsed_s, slot, accent) };
 }
 
@@ -1154,7 +1154,6 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_vise,
                 0,
                 1,
-                (0.96, 0.68, 0.22),
             );
         }
     }
@@ -1167,7 +1166,6 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 update_check::clear_pending_mod,
                 1,
                 5,
-                (0.55, 0.36, 0.96),
             );
         }
     }
