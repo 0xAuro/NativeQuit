@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The confirmation panel now answers DualSense, DualSense Edge and DualShock 4 controllers on hosts that load SDL3 but keep PlayStation pads out of it (VODKA reads them from HID itself). They are read straight from HID, over USB or Bluetooth, opened shared and only while the panel is open: `winmm` lists them but, over Bluetooth, stops following them once the host switches the pad to its full input report. Before, only the keyboard and mouse worked there.
+- The `winmm` fallback for other controllers is used whenever neither SDL3 nor XInput lists a connected controller, not only when SDL3 is missing.
+
 ## [0.2.2] - 2026-12-20
 
 ### Added
