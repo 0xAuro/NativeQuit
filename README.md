@@ -64,7 +64,7 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 
 - Open the in-game **Pause Menu** and select **Quit Game**.
 - Choose **NO** (default) or **YES** using gamepad (`D-Pad` / stick, `A` confirm, `B` cancel), mouse (hover, click, or click outside to cancel), or keyboard (`Left`/`Right`, `Enter`, `Esc`).
-- Confirming sends a clean `WM_CLOSE` to the host window (with an automatic `ExitProcess(0)` fallback).
+- Confirming sends `WM_CLOSE` to the game window; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).
