@@ -35,16 +35,21 @@ const VISE_LOG_INFO: i32 = 2;
 const VISE_LOG_WARN: i32 = 3;
 const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 const VISE_TEXT_ALIGN_CENTER: i32 = 1;
+const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
+const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+const VISE_PAUSE_ICON_STOCK: u32 = 2;
+/// Stock Pause Menu "Game" icon index (ABI 1.9).
+const VISE_PAUSE_ICON_GAME: u32 = 1;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
-const UPDATE_HINT_SECONDS: f32 = 14.0;
+const UPDATE_HINT_SECONDS: f32 = 30.0;
 const UPDATE_HINT_INITIAL_DELAY_S: f64 = 4.0;
 const UPDATE_HINT_RETRY_INTERVAL_S: f64 = 2.0;
 const UPDATE_HINT_MAX_ATTEMPTS: u32 = 10;
 
-const TOAST_TOTAL_S: f32 = 14.0;
+const TOAST_TOTAL_S: f32 = 30.0;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
@@ -79,6 +84,23 @@ struct ViseNativeCtx {
     returns: [u64; 4],
 }
 
+type ViseDrawRectGradientFn = unsafe extern "C" fn(
+    *mut c_void,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+);
+
 #[repr(C)]
 struct ViseDrawApi {
     size: u32,
@@ -98,6 +120,41 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+}
+
+/// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_gradient(
+    draw: &ViseDrawApi,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r0: f32,
+    g0: f32,
+    b0: f32,
+    a0: f32,
+    r1: f32,
+    g1: f32,
+    b1: f32,
+    a1: f32,
+    direction: i32,
+) -> bool {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
+        if let Some(f) = draw.draw_rect_gradient {
+            unsafe {
+                f(
+                    draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
+                )
+            };
+            return true;
+        }
+    }
+    false
 }
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
@@ -118,8 +175,9 @@ unsafe fn draw_crisp_text(
 ) {
     let sx = x.round();
     let sy = y.round();
-    let has_px = (draw.size as usize) >= std::mem::size_of::<ViseDrawApi>();
-    if has_px {
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_text_px {
             unsafe {
                 f(
@@ -163,6 +221,10 @@ struct VisePauseEntryDesc {
     on_select: VisePauseSelectFn,
     on_command: Option<VisePauseCommandFn>,
     user: *mut c_void,
+    // ABI 1.9 icon tail (ignored safely by ABI 1.5-1.8 hosts).
+    icon_kind: u32,
+    icon_index: u32,
+    icon_key: u64,
 }
 
 type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
@@ -251,9 +313,9 @@ struct ToastActiveState {
 }
 
 impl ToastActiveState {
-    fn acquire() -> Self {
+    fn acquire_in(start_slot: u32, end_slot: u32) -> Self {
         let pid = unsafe { GetCurrentProcessId() };
-        for slot in 0..4u32 {
+        for slot in start_slot..end_slot {
             let name: Vec<u16> = format!("Local\\AuroViseToastSlot_{pid}_{slot}\0")
                 .encode_utf16()
                 .collect();
@@ -272,7 +334,7 @@ impl ToastActiveState {
         }
         Self {
             started: Instant::now(),
-            slot: 0,
+            slot: start_slot,
             mutex: 0,
         }
     }
@@ -289,6 +351,7 @@ impl Drop for ToastActiveState {
 }
 
 static TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
+static VISE_TOAST_STATE: Mutex<Option<ToastActiveState>> = Mutex::new(None);
 static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     elapsed_s: 0.0,
     next_try_s: UPDATE_HINT_INITIAL_DELAY_S,
@@ -480,7 +543,8 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
     mx >= x && mx <= x + w && my >= y && my <= y + h
 }
 
-/// Draws a horizontal rule that fades smoothly from left to right.
+/// Draws a horizontal rule that fades smoothly from left to right using ABI 1.10
+/// `draw_rect_gradient` when available, with a multi-slice fallback on older hosts.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_fading_rule(
     draw: &ViseDrawApi,
@@ -493,10 +557,30 @@ unsafe fn draw_fading_rule(
     b: f32,
     max_alpha: f32,
 ) {
-    const SEGMENTS: usize = 24;
-    let seg_w = w / (SEGMENTS as f32);
     let sy = y.round();
     let sh = h.max(1.0).round();
+    if unsafe {
+        try_draw_gradient(
+            draw,
+            x.round(),
+            sy,
+            w.round(),
+            sh,
+            r,
+            g,
+            b,
+            max_alpha,
+            r,
+            g,
+            b,
+            0.0,
+            VISE_GRADIENT_HORIZONTAL,
+        )
+    } {
+        return;
+    }
+    const SEGMENTS: usize = 24;
+    let seg_w = w / (SEGMENTS as f32);
     for i in 0..SEGMENTS {
         let t = (i as f32 + 0.5) / (SEGMENTS as f32);
         let a = max_alpha * (1.0 - t) * (1.0 - t * 0.35);
@@ -821,83 +905,135 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     }
 }
 
-unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
-    if draw.is_null() {
-        return;
-    }
-    let draw = unsafe { &*draw };
-    unsafe { draw_and_update_modal(draw) };
-
-    if !update_check::has_pending() {
-        return;
-    }
-    let Some(notice) = update_check::peek_pending() else {
-        return;
-    };
-    let (elapsed_s, slot) = {
-        let mut guard = TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let st = guard.get_or_insert_with(ToastActiveState::acquire);
-        (st.started.elapsed().as_secs_f32(), st.slot)
-    };
-    if elapsed_s >= TOAST_TOTAL_S {
-        update_check::clear_pending();
-        *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    }
+unsafe fn draw_toast_card(
+    d: &ViseDrawApi,
+    notice: &update_check::UpdateNotice,
+    elapsed_s: f32,
+    slot: u32,
+    accent: (f32, f32, f32),
+) {
     let alpha = toast_alpha(elapsed_s);
     if alpha <= 0.001 {
         return;
     }
 
-    let vw = draw.viewport_width;
-    let vh = draw.viewport_height;
+    let vw = d.viewport_width;
+    let vh = d.viewport_height;
     if vw < 320.0 || vh < 240.0 {
         return;
     }
-    let scale = (vh / 1080.0).clamp(0.75, 1.5);
-    let box_w = (440.0 * scale).min(vw * 0.42);
-    let box_h = 84.0 * scale;
-    let x = (28.0 * scale).round();
-    let y = ((vh - box_h) * 0.5 + (slot as f32) * (box_h + 12.0 * scale)).round();
-    let pad = 16.0 * scale;
 
-    let line1 = format!(
-        "v{} available (current: v{})",
-        notice.latest, notice.current
+    let s = (vh / 1080.0).clamp(0.75, 2.0);
+    let title = notice.hint_title();
+    let (line1, line2) = notice.toast_lines();
+    let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
+        .then(update_check::vise_requesters_line);
+    let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
+    let timer_text = format!("(hiding alert in {remaining_s}s)");
+
+    let title_px = 19.5 * s;
+    let timer_px = 14.5 * s;
+    let body_px = 17.0 * s;
+    let sub_px = 15.0 * s;
+
+    let measure_px = |text: &str, px: f32, font: i32, fallback_scale: f32| -> (f32, f32) {
+        let (mut w, mut h) = (0.0f32, 0.0f32);
+        let min_size =
+            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+        if (d.size as usize) >= min_size {
+            if let Some(f) = d.measure_text_px {
+                unsafe { f(d.ctx, view_of(text), px, font, &mut w, &mut h) };
+                return (w.max(0.0), h.max(px));
+            }
+        }
+        unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &mut w, &mut h) };
+        (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
+    };
+
+    let (tw, th) = measure_px(title, title_px, VISE_FONT_BOLD, 1.08 * s);
+    let (tmw, _) = measure_px(
+        "(hiding alert in 30s)",
+        timer_px,
+        VISE_FONT_REGULAR,
+        0.84 * s,
     );
-    let line2 = "github.com/0xAuro/NativeQuit/releases";
+    let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
+    let (l2w, l2h) = measure_px(line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
+    let (l3w, l3h) = match line3.as_deref() {
+        Some(text) => measure_px(text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
+        None => (0.0, 0.0),
+    };
+
+    let accent_w = 4.0 * s;
+    let pad_x = 18.0 * s;
+    let pad_y = 12.0 * s;
+    let gap = 5.0 * s;
+    let header_w = tw + 24.0 * s + tmw;
+    let text_w = header_w.max(l1w).max(l2w).max(l3w);
+    let card_w = (accent_w + pad_x * 2.0 + text_w).min(vw * 0.62);
+    let extra_h = if line3.is_some() {
+        gap * 0.7 + l3h
+    } else {
+        0.0
+    };
+    let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
+
+    // Slot 0 = VISE warning (top, 4 lines), slots 1..4 = mod updates stacked cleanly below.
+    let vise_extra = if slot > 0 { 24.0 * s } else { 0.0 };
+    let x = 28.0 * s;
+    let y = (vh * 0.34 + vise_extra + (slot as f32) * (card_h + 12.0 * s)).max(24.0 * s);
+    let rounding = 8.0 * s;
 
     unsafe {
-        (draw.draw_rect)(
-            draw.ctx,
+        // Dark translucent backdrop (identical to NativeFirstPerson)
+        (d.draw_rect)(
+            d.ctx,
             x,
             y,
-            box_w.round(),
-            box_h.round(),
-            0.05,
-            0.06,
+            card_w,
+            card_h,
+            0.07,
             0.08,
+            0.11,
             0.88 * alpha,
-            6.0 * scale,
+            rounding,
         );
-        (draw.draw_rect)(
-            draw.ctx,
+        // Subtle border
+        (d.draw_rect_outline)(
+            d.ctx,
             x,
             y,
-            (4.0 * scale).round(),
-            box_h.round(),
-            0.86,
-            0.24,
-            0.26,
-            0.96 * alpha,
-            2.0 * scale,
+            card_w,
+            card_h,
+            1.0,
+            1.0,
+            1.0,
+            0.14 * alpha,
+            rounding,
+            1.0 * s,
         );
+        // Left accent bar
+        (d.draw_rect)(
+            d.ctx,
+            x,
+            y,
+            accent_w,
+            card_h,
+            accent.0,
+            accent.1,
+            accent.2,
+            0.95 * alpha,
+            2.0 * s,
+        );
+
+        let tx = x + accent_w + pad_x;
+        let mut ty = y + pad_y;
         draw_crisp_text(
-            draw,
-            x + pad + 4.0 * scale,
-            y + 10.0 * scale,
-            static_view("NativeQuit Update"),
-            16.5 * scale,
+            d,
+            tx,
+            ty,
+            view_of(title),
+            19.5 * s,
             VISE_FONT_BOLD,
             0.98,
             0.98,
@@ -906,31 +1042,122 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
         draw_crisp_text(
-            draw,
-            x + pad + 4.0 * scale,
-            y + 34.0 * scale,
-            view_of(&line1),
-            14.5 * scale,
-            VISE_FONT_REGULAR,
-            0.88,
-            0.91,
-            0.95,
-            0.95 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
-        draw_crisp_text(
-            draw,
-            x + pad + 4.0 * scale,
-            y + 56.0 * scale,
-            view_of(line2),
-            13.0 * scale,
+            d,
+            x + card_w - pad_x,
+            ty + 2.0 * s,
+            view_of(&timer_text),
+            14.5 * s,
             VISE_FONT_REGULAR,
             0.66,
-            0.72,
-            0.82,
+            0.73,
+            0.84,
             0.90 * alpha,
+            VISE_TEXT_ALIGN_RIGHT,
+        );
+        ty += th + gap;
+        draw_crisp_text(
+            d,
+            tx,
+            ty,
+            view_of(&line1),
+            17.0 * s,
+            VISE_FONT_REGULAR,
+            0.86,
+            0.89,
+            0.94,
+            alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
+        ty += l1h + gap * 0.7;
+        draw_crisp_text(
+            d,
+            tx,
+            ty,
+            view_of(line2),
+            15.0 * s,
+            VISE_FONT_REGULAR,
+            0.66,
+            0.73,
+            0.84,
+            0.92 * alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+        if let Some(ref text) = line3 {
+            ty += l2h + gap * 0.7;
+            draw_crisp_text(
+                d,
+                tx,
+                ty,
+                view_of(text),
+                13.5 * s,
+                VISE_FONT_REGULAR,
+                0.88,
+                0.76,
+                0.52,
+                0.88 * alpha,
+                VISE_TEXT_ALIGN_LEFT,
+            );
+        }
+    }
+}
+
+unsafe fn tick_and_draw_toast(
+    d: &ViseDrawApi,
+    notice: Option<update_check::UpdateNotice>,
+    state: &Mutex<Option<ToastActiveState>>,
+    clear: fn(),
+    start_slot: u32,
+    end_slot: u32,
+    accent: (f32, f32, f32),
+) {
+    let Some(notice) = notice else {
+        return;
+    };
+    let (elapsed_s, slot) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(|| ToastActiveState::acquire_in(start_slot, end_slot));
+        (st.started.elapsed().as_secs_f32(), st.slot)
+    };
+    if elapsed_s >= TOAST_TOTAL_S {
+        clear();
+        *state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    unsafe { draw_toast_card(d, &notice, elapsed_s, slot, accent) };
+}
+
+unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
+    if draw.is_null() {
+        return;
+    }
+    let draw = unsafe { &*draw };
+    unsafe { draw_and_update_modal(draw) };
+
+    if update_check::has_pending_vise() {
+        unsafe {
+            tick_and_draw_toast(
+                draw,
+                update_check::peek_pending_vise(),
+                &VISE_TOAST_STATE,
+                update_check::clear_pending_vise,
+                0,
+                1,
+                (0.96, 0.68, 0.22),
+            );
+        }
+    }
+    if update_check::has_pending_mod() {
+        unsafe {
+            tick_and_draw_toast(
+                draw,
+                update_check::peek_pending_mod(),
+                &TOAST_STATE,
+                update_check::clear_pending_mod,
+                1,
+                5,
+                (0.55, 0.36, 0.96),
+            );
+        }
     }
 }
 
@@ -1043,6 +1270,9 @@ fn ensure_pause_entry_registered() {
         on_select: on_pause_select,
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_GAME,
+        icon_key: 0,
     };
     let mut handle = ViseHandle {
         id: 0,
