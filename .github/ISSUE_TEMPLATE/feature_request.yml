@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Good candidates are offline quality-of-life improvements for exiting GTA VI cleanly from the Pause Menu or configuring the quit prompt.
+        Good candidates are offline quality-of-life improvements for exiting cleanly from the Pause Menu or configuring the quit prompt.
   - type: textarea
     id: idea
     attributes:
