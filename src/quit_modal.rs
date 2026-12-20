@@ -528,15 +528,21 @@ impl MouseTracker {
     }
 
     pub fn poll(&mut self) -> Option<MouseSnapshot> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut win_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
+        if win_pid != unsafe { GetCurrentProcessId() } {
+            return None;
+        }
         let mut pt = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut pt) } == 0 {
             return None;
         }
-        let hwnd = unsafe { GetForegroundWindow() };
-        if !hwnd.is_null() {
-            unsafe {
-                ScreenToClient(hwnd, &mut pt);
-            }
+        unsafe {
+            ScreenToClient(hwnd, &mut pt);
         }
         let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
         Some(self.update(pt.x as f32, pt.y as f32, down))
@@ -588,7 +594,7 @@ pub fn request_clean_exit() {
     let _ = std::thread::Builder::new()
         .name("nq-exit-fallback".into())
         .spawn(|| {
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(500));
             log::line("NativeQuit: host still running after WM_CLOSE; calling ExitProcess(0)");
             unsafe {
                 ExitProcess(0);

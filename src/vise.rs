@@ -40,8 +40,10 @@ const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
 const VISE_GRADIENT_HORIZONTAL: i32 = 0;
 const VISE_PAUSE_ICON_STOCK: u32 = 2;
-/// Stock Pause Menu "Game" icon index (ABI 1.9).
+/// Stock Pause Menu "Game" icon index (ABI 1.9 fallback).
 const VISE_PAUSE_ICON_GAME: u32 = 1;
+/// Stock Pause Menu "Quit" door/exit icon index (preferred when supported by VISE).
+const VISE_PAUSE_ICON_QUIT: u32 = 6;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 30.0;
@@ -58,6 +60,9 @@ const PAUSE_TICK_STALE_MS: u64 = 120;
 /// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
 /// cannot immediately re-trigger `on_pause_select`.
 const REOPEN_COOLDOWN_MS: u64 = 350;
+/// Debounce after opening the modal so the key press that opened it cannot immediately
+/// confirm or dismiss via `on_key`.
+const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 15;
 
@@ -297,10 +302,12 @@ static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
 static TICK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_OPENED_MS: AtomicU64 = AtomicU64::new(0);
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
@@ -482,6 +489,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingIn(Instant::now());
+    LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
     MODAL_OPEN.store(true, Ordering::Release);
 
@@ -515,6 +523,10 @@ unsafe extern "C" fn on_pause_command(
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, _modifiers: u32) {
     if down == 0 || !MODAL_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    let opened_ms = LAST_OPENED_MS.load(Ordering::Acquire);
+    if opened_ms != 0 && monotonic_ms().saturating_sub(opened_ms) < KEY_OPEN_DEBOUNCE_MS {
         return;
     }
     if let Some(action) = quit_modal::action_from_vk(vk_code) {
@@ -1249,6 +1261,9 @@ fn maybe_show_update_hint(dt: f64) {
 }
 
 fn ensure_pause_entry_registered() {
+    if PAUSE_ENTRY_DONE.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1257,13 +1272,15 @@ fn ensure_pause_entry_registered() {
         return;
     };
     if session.pause_entry.is_some() {
+        PAUSE_ENTRY_DONE.store(true, Ordering::Release);
         return;
     }
     let host_ptr_raw = session.host as *const ViseHostHeader;
     let Some(reg_pause) = host_ptr::<ViseRegisterPauseEntryFn>(host_ptr_raw, 184) else {
+        PAUSE_ENTRY_DONE.store(true, Ordering::Release);
         return;
     };
-    let desc = VisePauseEntryDesc {
+    let mut desc = VisePauseEntryDesc {
         size: std::mem::size_of::<VisePauseEntryDesc>() as u32,
         flags: 0,
         label: static_view("Quit Game"),
@@ -1271,14 +1288,20 @@ fn ensure_pause_entry_registered() {
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
         icon_kind: VISE_PAUSE_ICON_STOCK,
-        icon_index: VISE_PAUSE_ICON_GAME,
+        icon_index: VISE_PAUSE_ICON_QUIT,
         icon_key: 0,
     };
     let mut handle = ViseHandle {
         id: 0,
         generation: 0,
     };
-    let st = unsafe { reg_pause((*host_ptr_raw).ctx, &desc, &mut handle) };
+    let mut st = unsafe { reg_pause((*host_ptr_raw).ctx, &desc, &mut handle) };
+    if st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED {
+        // Older VISE hosts (ABI 1.9 / v0.9.1) only accept stock icon indices 0..5.
+        desc.icon_index = VISE_PAUSE_ICON_GAME;
+        st = unsafe { reg_pause((*host_ptr_raw).ctx, &desc, &mut handle) };
+    }
+    PAUSE_ENTRY_DONE.store(true, Ordering::Release);
     if st == VISE_OK {
         session.pause_entry = Some(handle);
         emit_log(
@@ -1405,8 +1428,10 @@ pub extern "C" fn vise_plugin_shutdown() {
     HUD_ACTIVE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
+    PAUSE_ENTRY_DONE.store(false, Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let session = SESSION
         .get()
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());

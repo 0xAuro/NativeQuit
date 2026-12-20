@@ -9,7 +9,7 @@ mod vise;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
 pub use vise::{vise_plugin_init, vise_plugin_shutdown};
@@ -18,7 +18,6 @@ const DLL_PROCESS_ATTACH: u32 = 1;
 
 static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static RUNTIME_INIT: Once = Once::new();
-static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 fn ini_path_beside_module(module: usize) -> PathBuf {
     let mut buf = [0u16; 1024];
@@ -47,7 +46,6 @@ pub(crate) fn ensure_runtime_init() {
         if config::check_updates_enabled() {
             update_check::start_background_check();
         }
-        INITIALIZED.store(true, Ordering::Release);
     });
 }
 
