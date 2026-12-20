@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [0.2.3] - 2026-12-20
 
+### Added
+- Embedded [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0, adapted via `@thyaguster` MIT) rendered via VISE ABI 1.10 canvases (`create_canvas`/`update_canvas`/`draw_canvas`), auto-adapting to Xbox, PlayStation, Nintendo Switch, and Keyboard/Mouse.
+- Localized full-screen dim overlay with pulsing centered `EXITING...` text across all 12 supported languages when confirming quit (and with `skip_confirmation = true`) so closing feels immediate and clear.
+
+### Changed
+- Updated the Quit Game confirmation bottom sheet to match native proportions (`48px` title, `24px` body, `23px` bold `YES`/`NO` prompts, `36px` dynamic button icons) with direct accept/cancel (`A`/`Cross`/`B`/`Enter` quits, `B`/`Circle`/`A`/`Esc` cancels).
+- Moved listing images from `docs/portwatch/` into `assets/` and removed `.portwatch`.
+
+### Fixed
 - The confirmation panel now answers DualSense, DualSense Edge and DualShock 4 controllers on hosts that load SDL3 but keep PlayStation pads out of it (VODKA reads them from HID itself). They are read straight from HID, over USB or Bluetooth, opened shared and only while the panel is open: `winmm` lists them but, over Bluetooth, stops following them once the host switches the pad to its full input report. Before, only the keyboard and mouse worked there.
 - The `winmm` fallback for other controllers is used whenever neither SDL3 nor XInput lists a connected controller, not only when SDL3 is missing.
 
