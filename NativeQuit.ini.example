@@ -7,3 +7,10 @@ warn_outdated_vise = true
 
 ; Skip the confirmation modal and quit immediately when selecting "Quit Game" in the Pause Menu.
 skip_confirmation = false
+
+; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
+; "auto" follows the game's own language setting; or pin one of:
+; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.
+; Followed live: the game is asked for its language every 10 s, and the Pause Menu
+; entry is replaced with a newly registered one when that language changes.
+language = auto

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Localized UI in all twelve languages the game ships (English, French, German, Italian, Spanish, Portuguese, Polish, Russian, Korean, Japanese, Chinese, Turkish): Pause Menu entry, confirmation panel, startup alert cards, and their countdown line.
+- Automatic language detection through `LOCALIZATION::GET_CURRENT_LANGUAGE`, re-read every 10 s so a language change is followed as soon as the game itself reports one — including the Pause Menu entry, which is replaced with a freshly labelled one when the language changes (the game draws that label and keeps it for as long as the entry exists); `language = auto` in `NativeQuit.ini` (or a pinned `en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr`) overrides it, hot-reloaded while playing.
+
+### Changed
+
+- Pause Menu registration now waits for the first language read (up to ~2.5 s) so the entry label is registered in the right language; the game renders that label, and the entry cannot be re-labelled after registration.
+- Language detection runs in a VISE script fiber (`register_script`, ABI 1.4) paced by `script_wait`, because the host documents native invocation as valid only on the active script thread; the plugin tick path stays as a fallback for hosts without the "fibers" capability.
+- Alert hint bodies are clamped to VISE's documented 255-byte limit on a character boundary, with tests asserting every translated body stays inside the budget.
+
+### Fixed
+
+- Quitting left the game running without a window: `WM_CLOSE` is now posted to the game's own window instead of every visible window of the process, and when the title does not finish unloading within 4 s after its window is gone, the process is ended with `TerminateProcess`. The previous `ExitProcess(0)` fallback could block in the process-detach handlers of the loaded overlays and leak the process with its textures and buffers still resident.
+- A language problem is now reported once in `NativeQuit.log` (status code, return count, or the unrecognised language id) instead of silently falling back to English.
+- `joaat` now matches the RAGE hash the game actually returns from `LOCALIZATION::GET_CURRENT_LANGUAGE` (a shift-based hash, not the FNV-style one), so a language reported as a code hash resolves; anchored by the `joaat("ru") == 0xCF079985` value captured from a Russian client.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added

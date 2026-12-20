@@ -1,18 +1,21 @@
 //! State machine, gamepad/mouse/keyboard input, and clean exit logic for the Quit Game modal.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
-use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentProcessId};
+use windows_sys::Win32::System::Threading::{
+    ExitProcess, GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, WM_CLOSE,
+    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_STYLE, WM_CLOSE,
+    WS_CAPTION, WS_CHILD,
 };
 
 use crate::log;
@@ -568,6 +571,15 @@ impl MouseTracker {
 }
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static GAME_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static GAME_WINDOW_AREA: AtomicI64 = AtomicI64::new(0);
+
+/// How long the game may keep its window open after `WM_CLOSE`.
+const EXIT_WINDOW_WAIT_MS: u64 = 10_000;
+/// How long the game may keep unloading after its window is gone. Past this the
+/// process is stuck (it holds its textures and buffers without showing anything),
+/// so it is ended instead of left behind.
+const EXIT_TEARDOWN_GRACE_MS: u64 = 4_000;
 
 unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
     let mut win_pid: u32 = 0;
@@ -580,24 +592,90 @@ unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BO
     1
 }
 
-/// Requests a graceful process exit via `WM_CLOSE` on the host's windows, falling back to
-/// `ExitProcess(0)` after 500 ms if the host does not close on its own.
+/// Remembers the largest titled window of this process: the game's own window.
+/// Closing every visible window instead also hits tool and overlay windows, which
+/// can leave the title running without anything on screen.
+unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOOL {
+    let mut win_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid != pid_param as u32 || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CHILD) != 0 || (style & WS_CAPTION) == 0 {
+            return 1;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+        let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+        if area > GAME_WINDOW_AREA.load(Ordering::Relaxed) {
+            GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
+            GAME_WINDOW.store(hwnd as isize, Ordering::Relaxed);
+        }
+    }
+    1
+}
+
+fn find_game_window() -> Option<HWND> {
+    GAME_WINDOW.store(0, Ordering::Relaxed);
+    GAME_WINDOW_AREA.store(0, Ordering::Relaxed);
+    let pid = unsafe { GetCurrentProcessId() };
+    unsafe { EnumWindows(Some(pick_game_window), pid as LPARAM) };
+    let hwnd = GAME_WINDOW.load(Ordering::Relaxed);
+    (hwnd != 0).then_some(hwnd as HWND)
+}
+
+/// Requests a graceful exit through `WM_CLOSE` on the game window and ends the
+/// process if the title does not finish unloading on its own.
 pub fn request_clean_exit() {
     if EXIT_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    log::line("NativeQuit: user confirmed quit; posting WM_CLOSE");
-    let pid = unsafe { GetCurrentProcessId() };
-    unsafe {
-        EnumWindows(Some(close_own_windows), pid as LPARAM);
+    let game_window = find_game_window();
+    match game_window {
+        Some(hwnd) => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
+        None => {
+            let pid = unsafe { GetCurrentProcessId() };
+            unsafe { EnumWindows(Some(close_own_windows), pid as LPARAM) };
+        }
     }
+    log::line("NativeQuit: user confirmed quit; posting WM_CLOSE to the game window");
+    // A window handle is not `Send`, so the watcher thread carries it as an integer.
+    let watched = game_window.map_or(0, |hwnd| hwnd as isize);
     let _ = std::thread::Builder::new()
         .name("nq-exit-fallback".into())
-        .spawn(|| {
-            std::thread::sleep(Duration::from_millis(500));
-            log::line("NativeQuit: host still running after WM_CLOSE; calling ExitProcess(0)");
-            unsafe {
-                ExitProcess(0);
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(EXIT_WINDOW_WAIT_MS);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+                let gone = if watched == 0 {
+                    true
+                } else {
+                    unsafe { IsWindow(watched as HWND) == 0 }
+                };
+                if gone {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(EXIT_TEARDOWN_GRACE_MS));
+            log::line("NativeQuit: the game did not finish unloading; ending the process");
+            // `ExitProcess` runs every loaded DLL's process-detach handler, and the
+            // title's own threads are usually still inside Direct3D at this point, so
+            // it can block there and leave a window-less process holding its memory.
+            // `TerminateProcess` does not call those handlers, so it always finishes.
+            let killed = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            if killed == 0 {
+                unsafe { ExitProcess(0) };
             }
         });
 }

@@ -2,7 +2,7 @@
 //! native-style confirmation modal, and optional startup update toast.
 
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -65,6 +65,10 @@ const REOPEN_COOLDOWN_MS: u64 = 350;
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 15;
+/// Host API slots of the ABI 1.4 script fiber entries inside `vise_host_api_v1`.
+const REGISTER_SCRIPT_OFF: usize = 128;
+const UNREGISTER_SCRIPT_OFF: usize = 136;
+const SCRIPT_WAIT_OFF: usize = 144;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -251,6 +255,11 @@ type ViseRegisterPauseEntryFn =
 type ViseUnregisterPauseEntryFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
 type ViseSetPausePageActiveFn = unsafe extern "C" fn(*mut c_void, ViseHandle, i32) -> i32;
 type ViseReturnToPauseEntryFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
+type ViseScriptFn = unsafe extern "C" fn(*mut c_void);
+type ViseRegisterScriptFn =
+    unsafe extern "C" fn(*mut c_void, ViseScriptFn, *mut c_void, *mut ViseHandle) -> i32;
+type ViseUnregisterScriptFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
+type ViseScriptWaitFn = unsafe extern "C" fn(*mut c_void, f64) -> i32;
 
 #[repr(C)]
 pub struct ViseHostHeader {
@@ -279,6 +288,7 @@ struct HostSession {
     hud: Option<ViseHandle>,
     key: Option<ViseHandle>,
     pause_entry: Option<ViseHandle>,
+    script: Option<ViseHandle>,
 }
 
 struct UpdateHintState {
@@ -852,7 +862,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             margin_x,
             panel_y + 38.0 * scale,
-            static_view("EXIT GAME?"),
+            static_view(crate::lang::strings().modal_title),
             42.0 * scale,
             VISE_FONT_BOLD,
             0.97,
@@ -881,7 +891,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             margin_x,
             panel_y + 122.0 * scale,
-            static_view("Any progress you haven't saved will be lost."),
+            static_view(crate::lang::strings().modal_body),
             21.0 * scale,
             VISE_FONT_REGULAR,
             0.86,
@@ -898,7 +908,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw_opt_y,
             opt_w,
             opt_h,
-            "YES",
+            crate::lang::strings().yes,
             render_selected == ModalButton::Quit,
             scale,
             alpha,
@@ -909,7 +919,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw_opt_y,
             opt_w,
             opt_h,
-            "NO",
+            crate::lang::strings().no,
             render_selected == ModalButton::Cancel,
             scale,
             alpha,
@@ -941,7 +951,11 @@ unsafe fn draw_toast_card(
     let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
         .then(update_check::vise_requesters_line);
     let remaining_s = (TOAST_TOTAL_S - elapsed_s).ceil().max(1.0) as u32;
-    let timer_text = format!("(hiding alert in {remaining_s}s)");
+    let seconds_text = remaining_s.to_string();
+    let timer_text = crate::lang::fill(
+        crate::lang::strings().toast_timer,
+        &[("{seconds}", seconds_text.as_str())],
+    );
 
     let title_px = 19.5 * s;
     let timer_px = 14.5 * s;
@@ -962,15 +976,10 @@ unsafe fn draw_toast_card(
         (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
     };
 
-    let (tw, th) = measure_px(title, title_px, VISE_FONT_BOLD, 1.08 * s);
-    let (tmw, _) = measure_px(
-        "(hiding alert in 30s)",
-        timer_px,
-        VISE_FONT_REGULAR,
-        0.84 * s,
-    );
+    let (tw, th) = measure_px(&title, title_px, VISE_FONT_BOLD, 1.08 * s);
+    let (tmw, _) = measure_px(&timer_text, timer_px, VISE_FONT_REGULAR, 0.84 * s);
     let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
-    let (l2w, l2h) = measure_px(line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
+    let (l2w, l2h) = measure_px(&line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
     let (l3w, l3h) = match line3.as_deref() {
         Some(text) => measure_px(text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
         None => (0.0, 0.0),
@@ -1044,7 +1053,7 @@ unsafe fn draw_toast_card(
             d,
             tx,
             ty,
-            view_of(title),
+            view_of(&title),
             19.5 * s,
             VISE_FONT_BOLD,
             0.98,
@@ -1085,7 +1094,7 @@ unsafe fn draw_toast_card(
             d,
             tx,
             ty,
-            view_of(line2),
+            view_of(&line2),
             15.0 * s,
             VISE_FONT_REGULAR,
             0.66,
@@ -1235,16 +1244,9 @@ fn maybe_show_update_hint(dt: f64) {
         update_check::clear_pending();
         return;
     };
+    let title = notice.hint_title();
     let body = notice.hint_body();
-    if unsafe {
-        show_hud_hint(
-            host,
-            invoke,
-            notice.hint_title(),
-            &body,
-            UPDATE_HINT_SECONDS,
-        )
-    } {
+    if unsafe { show_hud_hint(host, invoke, &title, &body, UPDATE_HINT_SECONDS) } {
         update_check::clear_pending();
         return;
     }
@@ -1258,30 +1260,36 @@ fn maybe_show_update_hint(dt: f64) {
     }
 }
 
-fn ensure_pause_entry_registered() {
+/// Registers the Pause Menu entry when the plugin has none. Reports whether an
+/// entry is registered when it returns, so a caller that just replaced the entry
+/// can tell a fresh registration from an attempt that was skipped.
+fn ensure_pause_entry_registered() -> bool {
+    // The flag also covers "we already tried and the host refused", so that a
+    // broken host is not poked once per tick. Callers that mean to register again
+    // clear it first.
     if PAUSE_ENTRY_DONE.load(Ordering::Acquire) {
-        return;
+        return true;
     }
     let mut guard = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Some(session) = guard.as_mut() else {
-        return;
+        return false;
     };
     if session.pause_entry.is_some() {
         PAUSE_ENTRY_DONE.store(true, Ordering::Release);
-        return;
+        return true;
     }
     let host_ptr_raw = session.host as *const ViseHostHeader;
     let Some(reg_pause) = host_ptr::<ViseRegisterPauseEntryFn>(host_ptr_raw, 184) else {
         PAUSE_ENTRY_DONE.store(true, Ordering::Release);
-        return;
+        return false;
     };
     let mut desc = VisePauseEntryDesc {
         size: std::mem::size_of::<VisePauseEntryDesc>() as u32,
         flags: 0,
-        label: static_view("Quit Game"),
+        label: static_view(crate::lang::strings().pause_label),
         on_select: on_pause_select,
         on_command: Some(on_pause_command),
         user: std::ptr::null_mut(),
@@ -1302,17 +1310,272 @@ fn ensure_pause_entry_registered() {
     PAUSE_ENTRY_DONE.store(true, Ordering::Release);
     if st == VISE_OK {
         session.pause_entry = Some(handle);
+        REGISTERED_LABEL_LANG.store(crate::lang::current().index(), Ordering::Release);
         emit_log(
             Some(session.host),
             VISE_LOG_INFO,
-            "NativeQuit: registered Pause Menu entry (Quit Game)",
+            &format!(
+                "NativeQuit: registered Pause Menu entry (\"{}\") in {}",
+                crate::lang::strings().pause_label,
+                crate::lang::current().code(),
+            ),
         );
+        true
     } else {
         emit_log(
             Some(session.host),
             VISE_LOG_WARN,
             &format!("NativeQuit: register_pause_entry returned {st}"),
         );
+        false
+    }
+}
+
+/// Replaces the Pause Menu entry after the language changed while playing. The
+/// game draws that label itself and keeps it for as long as the entry exists, so
+/// the only way to follow the game is to swap the entry. This is called from the
+/// script fiber, which only runs while the game is running its scripts, so the
+/// Pause Menu is not on screen reading the list at that moment.
+fn sync_pause_entry_label() {
+    let current = crate::lang::current().index();
+    let registered = REGISTERED_LABEL_LANG.load(Ordering::Acquire);
+    if registered == u8::MAX || registered == current {
+        return;
+    }
+    if QUITTING.load(Ordering::Acquire) || MODAL_OPEN.load(Ordering::Acquire) {
+        return;
+    }
+    let swapped = {
+        let mut guard = SESSION
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        let host = session.host as *const ViseHostHeader;
+        let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) else {
+            return;
+        };
+        let Some(entry) = session.pause_entry else {
+            return;
+        };
+        // Keep the entry that is on screen if the host refuses to remove it,
+        // rather than ending up with two entries in the list.
+        let status = unsafe { unreg((*host).ctx, entry) };
+        if status != VISE_OK {
+            if !PAUSE_SWAP_LOGGED.swap(true, Ordering::Relaxed) {
+                emit_log(
+                    Some(session.host),
+                    VISE_LOG_WARN,
+                    &format!(
+                        "NativeQuit: unregister_pause_entry returned {status}; the entry label stays as it is"
+                    ),
+                );
+            }
+            return;
+        }
+        session.pause_entry = None;
+        // Without clearing this, the registration below would be skipped as
+        // "already done" and the entry would simply vanish from the Pause Menu.
+        PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+        REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
+        true
+    };
+    if !swapped {
+        return;
+    }
+    let label = crate::lang::strings().pause_label;
+    let code = crate::lang::current().code();
+    if ensure_pause_entry_registered() {
+        emit_log(
+            None,
+            VISE_LOG_INFO,
+            &format!(
+                "NativeQuit: Pause Menu entry is now \"{label}\" ({code}) after a language change"
+            ),
+        );
+    } else if !PAUSE_SWAP_LOGGED.swap(true, Ordering::Relaxed) {
+        // The entry is gone from the list at this point; say so once instead of
+        // leaving the player wondering where Quit went.
+        emit_log(
+            None,
+            VISE_LOG_WARN,
+            "NativeQuit: removed the Pause Menu entry but the game did not take the new one; reloading the plugins restores it",
+        );
+    }
+}
+
+/// Re-reads the game language every 2 s until it is known, then every 10 s so a
+/// language change in the game settings reaches the confirmation panel and the
+/// Pause Menu entry.
+const LANGUAGE_POLL_FAST_MS: u64 = 2_000;
+const LANGUAGE_POLL_SLOW_MS: u64 = 10_000;
+/// Ticks to wait for the first language read before registering the Pause Menu
+/// entry anyway: the entry label cannot be re-labelled after registration.
+const LANGUAGE_WAIT_TICKS: u32 = 150;
+static LAST_LANG_POLL_MS: AtomicU64 = AtomicU64::new(0);
+/// Raw value the game reported on the previous poll, so a change is visible in the log.
+static LAST_RAW_LANG_ID: AtomicU32 = AtomicU32::new(0);
+static LANG_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Failed reads before the fiber complains: the game may not answer that native
+/// while it is still booting, and a later attempt usually succeeds.
+const LANGUAGE_LOG_AFTER_ATTEMPTS: u32 = 3;
+static SCRIPT_FIBER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Language of the entry label the game is drawing right now; `u8::MAX` while no
+/// entry is registered.
+static REGISTERED_LABEL_LANG: AtomicU8 = AtomicU8::new(u8::MAX);
+/// The refusal to replace a registered entry is only worth reporting once.
+static PAUSE_SWAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Reports a language detection problem once per session; the plugin keeps working
+/// in English (or in the pinned language) either way.
+fn log_lang_failure(detail: &str) {
+    if LANG_FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    emit_log(None, VISE_LOG_WARN, &format!("NativeQuit: {detail}"));
+}
+
+/// Reads `LOCALIZATION::GET_CURRENT_LANGUAGE` and remembers what the game reports.
+/// Returns `true` when a language was recognised.
+fn read_game_language(log_failure: bool) -> bool {
+    let (host_addr, invoke) = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
+            return false;
+        };
+        let Some(invoke) = session.invoke_native else {
+            if log_failure {
+                log_lang_failure("no native caller in the host, following NativeQuit.ini instead");
+            }
+            return false;
+        };
+        (session.host, invoke)
+    };
+    let host_raw = host_addr as *const ViseHostHeader;
+    let mut call = ViseNativeCtx {
+        size: std::mem::size_of::<ViseNativeCtx>() as u32,
+        arg_count: 0,
+        return_count: 0,
+        flags: 0,
+        args: [0; 32],
+        returns: [0; 4],
+    };
+    let status = unsafe {
+        invoke(
+            (*host_raw).ctx,
+            crate::lang::GET_CURRENT_LANGUAGE_HASH,
+            &mut call,
+        )
+    };
+    if status != VISE_OK || call.return_count < 1 {
+        if log_failure {
+            log_lang_failure(&format!(
+                "LOCALIZATION::GET_CURRENT_LANGUAGE failed (status {status}, {} return values)",
+                call.return_count
+            ));
+        }
+        return false;
+    }
+    let raw = call.returns[0] as u32;
+    let previous = LAST_RAW_LANG_ID.swap(raw, Ordering::Relaxed);
+    if previous != 0 && previous != raw {
+        // Recorded even when the new value is not understood: whether the game
+        // reports a language change at all is the first thing to know.
+        emit_log(
+            Some(host_addr),
+            VISE_LOG_INFO,
+            &format!(
+                "NativeQuit: the game now reports language id {raw} (0x{raw:08X}), was {previous} (0x{previous:08X})"
+            ),
+        );
+    }
+    let Some(lang) = crate::lang::from_native_id(raw) else {
+        if log_failure {
+            log_lang_failure(&format!(
+                "unrecognised game language id {raw} (0x{raw:08X}); the panel stays in English"
+            ));
+        }
+        return false;
+    };
+    if crate::lang::detected() == Some(lang) {
+        return true;
+    }
+    crate::lang::set_detected(lang);
+    emit_log(
+        Some(host_addr),
+        VISE_LOG_INFO,
+        &format!("NativeQuit: game language is {}", lang.code()),
+    );
+    true
+}
+
+/// VISE script fiber (`register_script`, ABI 1.4): the host documents native
+/// invocation as valid only on the active script thread, so the language is
+/// polled here rather than on the plugin tick.
+///
+/// The fiber shares the script tick thread with `on_tick`, and `script_wait`
+/// hands that thread back to the host. Nothing may be locked across that yield:
+/// `on_tick` resumes on the same thread and would block on a lock the parked
+/// fiber still holds, which freezes the game's script thread.
+unsafe extern "C" fn on_script(_user: *mut c_void) {
+    let mut attempts: u32 = 0;
+    while !SHUTTING_DOWN.load(Ordering::Relaxed) {
+        let known = read_game_language(attempts >= LANGUAGE_LOG_AFTER_ATTEMPTS);
+        config::reload_if_changed();
+        if known {
+            // The entry label is drawn by the game and cannot be re-labelled later,
+            // so register as soon as the language is known.
+            ensure_pause_entry_registered();
+        }
+        sync_pause_entry_label();
+        attempts += 1;
+        let wait_ms = if known {
+            LANGUAGE_POLL_SLOW_MS
+        } else {
+            LANGUAGE_POLL_FAST_MS
+        } as f64;
+        let host_addr = {
+            let guard = SESSION
+                .get()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            match guard.as_ref().and_then(|g| g.as_ref()) {
+                Some(session) => session.host,
+                None => break,
+            }
+        };
+        let host_raw = host_addr as *const ViseHostHeader;
+        let Some(script_wait) = host_ptr::<ViseScriptWaitFn>(host_raw, SCRIPT_WAIT_OFF) else {
+            break;
+        };
+        if script_wait((*host_raw).ctx, wait_ms) != VISE_OK {
+            break;
+        }
+    }
+    SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Tick-side bookkeeping shared with the fiber: picks up `language =` edits, and
+/// reads the language from the tick when the host offered no script fiber.
+fn maybe_sync_language() {
+    let now = monotonic_ms();
+    let last = LAST_LANG_POLL_MS.load(Ordering::Relaxed);
+    let interval = if crate::lang::detected().is_some() {
+        LANGUAGE_POLL_SLOW_MS
+    } else {
+        LANGUAGE_POLL_FAST_MS
+    };
+    if last != 0 && now.saturating_sub(last) < interval {
+        return;
+    }
+    LAST_LANG_POLL_MS.store(now, Ordering::Relaxed);
+    config::reload_if_changed();
+    if !SCRIPT_FIBER_ACTIVE.load(Ordering::Relaxed) {
+        read_game_language(true);
     }
 }
 
@@ -1324,7 +1587,10 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     if ticks >= REGISTER_DELAY_TICKS {
-        ensure_pause_entry_registered();
+        maybe_sync_language();
+        if crate::lang::detected().is_some() || ticks >= LANGUAGE_WAIT_TICKS {
+            ensure_pause_entry_registered();
+        }
     }
     maybe_show_update_hint(dt);
 }
@@ -1414,7 +1680,42 @@ pub unsafe extern "C" fn vise_plugin_init(
         hud: hud_handle,
         key: key_handle,
         pause_entry: None,
+        script: None,
     });
+
+    // The fiber reads the session, so it is only started once the session is in place.
+    SHUTTING_DOWN.store(false, Ordering::Release);
+    match host_ptr::<ViseRegisterScriptFn>(host, REGISTER_SCRIPT_OFF) {
+        None => emit_log(
+            Some(host as usize),
+            VISE_LOG_WARN,
+            "NativeQuit: the host exposes no script fiber, language polling runs on the plugin tick",
+        ),
+        Some(reg_script) => {
+            let mut s = ViseHandle {
+                id: 0,
+                generation: 0,
+            };
+            let st = unsafe { reg_script((*host).ctx, on_script, std::ptr::null_mut(), &mut s) };
+            if st == VISE_OK {
+                SCRIPT_FIBER_ACTIVE.store(true, Ordering::Release);
+                let mut guard = SESSION
+                    .get()
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                if let Some(session) = guard.as_mut().and_then(|g| g.as_mut()) {
+                    session.script = Some(s);
+                }
+            } else {
+                emit_log(
+                    Some(host as usize),
+                    VISE_LOG_WARN,
+                    &format!(
+                        "NativeQuit: register_script returned {st}, language polling runs on the plugin tick"
+                    ),
+                );
+            }
+        }
+    }
 
     emit_log(Some(host as usize), VISE_LOG_INFO, "NativeQuit: init OK");
     VISE_OK
@@ -1423,6 +1724,8 @@ pub unsafe extern "C" fn vise_plugin_init(
 /// VISE plugin shutdown entrypoint.
 #[no_mangle]
 pub extern "C" fn vise_plugin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
@@ -1435,6 +1738,11 @@ pub extern "C" fn vise_plugin_shutdown() {
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
     if let Some(s) = session {
         let host = s.host as *const ViseHostHeader;
+        if let Some(script) = s.script {
+            if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
+                let _ = unsafe { unreg((*host).ctx, script) };
+            }
+        }
         if let Some(entry) = s.pause_entry {
             if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
                 let _ = unsafe { unreg((*host).ctx, entry) };
