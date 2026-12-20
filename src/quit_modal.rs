@@ -14,8 +14,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_STYLE, WM_CLOSE,
-    WS_CAPTION, WS_CHILD,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
+    WM_CLOSE, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 use crate::log;
@@ -665,9 +665,9 @@ unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BO
     1
 }
 
-/// Remembers the largest titled window of this process: the game's own window.
-/// Closing every visible window instead also hits tool and overlay windows, which
-/// can leave the title running without anything on screen.
+/// Remembers the largest visible top-level window of this process: the game's
+/// own window (both windowed and borderless fullscreen). Tool and child windows
+/// are skipped so we do not target helper or overlay windows instead of the title.
 unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOOL {
     let mut win_pid: u32 = 0;
     unsafe {
@@ -676,7 +676,8 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOO
             return 1;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_CHILD) != 0 || (style & WS_CAPTION) == 0 {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (style & WS_CHILD) != 0 || (ex_style & WS_EX_TOOLWINDOW) != 0 {
             return 1;
         }
         let mut rect = RECT {
@@ -688,7 +689,12 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOO
         if GetWindowRect(hwnd, &mut rect) == 0 {
             return 1;
         }
-        let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
+        let width = i64::from(rect.right - rect.left);
+        let height = i64::from(rect.bottom - rect.top);
+        if width < 320 || height < 200 {
+            return 1;
+        }
+        let area = width * height;
         if area > GAME_WINDOW_AREA.load(Ordering::Relaxed) {
             GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
             GAME_WINDOW.store(hwnd as isize, Ordering::Relaxed);
@@ -734,7 +740,8 @@ pub fn request_clean_exit() {
                 let gone = if watched == 0 {
                     true
                 } else {
-                    unsafe { IsWindow(watched as HWND) == 0 }
+                    let hwnd = watched as HWND;
+                    unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 }
                 };
                 if gone {
                     break;
