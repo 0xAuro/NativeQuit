@@ -1,7 +1,7 @@
 //! State machine, gamepad/mouse/keyboard input, and clean exit logic for the Quit Game modal.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -87,14 +87,12 @@ impl QuitModalState {
 
     pub fn apply(&mut self, action: ModalAction) {
         match action {
-            // Visual layout: YES (Quit) is on the left, NO (Cancel) is on the right.
+            // Direct native confirmation: Accept (A/Cross/B/Enter) quits, Cancel (B/Circle/A/Esc) closes.
             ModalAction::Left => self.selected = ModalButton::Quit,
             ModalAction::Right => self.selected = ModalButton::Cancel,
             ModalAction::Confirm => {
-                self.pending_outcome = match self.selected {
-                    ModalButton::Cancel => ModalOutcome::Close,
-                    ModalButton::Quit => ModalOutcome::Quit,
-                };
+                self.selected = ModalButton::Quit;
+                self.pending_outcome = ModalOutcome::Quit;
             }
             ModalAction::Cancel => {
                 self.selected = ModalButton::Cancel;
@@ -321,6 +319,54 @@ fn sample_winmm_mask() -> u16 {
     mask
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GamepadKind {
+    Xbox = 0,
+    PlayStation = 1,
+    Nintendo = 2,
+}
+
+impl GamepadKind {
+    pub fn from_sdl_type(sdl_type: i32) -> Self {
+        match sdl_type {
+            4 | 5 | 6 => Self::PlayStation,
+            7 | 8 | 9 | 10 => Self::Nintendo,
+            _ => Self::Xbox,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PlayStation,
+            2 => Self::Nintendo,
+            _ => Self::Xbox,
+        }
+    }
+}
+
+static LAST_GAMEPAD_KIND: AtomicU8 = AtomicU8::new(0);
+
+pub fn last_gamepad_kind() -> GamepadKind {
+    GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(Ordering::Relaxed))
+}
+
+pub fn any_gamepad_connected() -> bool {
+    if sample_sdl3_mask().1 {
+        return true;
+    }
+    let _ = crate::sony_hid::buttons();
+    if crate::sony_hid::is_connected() {
+        LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
+        return true;
+    }
+    if sample_xinput_mask().1 {
+        LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 struct Sdl3GamepadApi {
     get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
     get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
@@ -328,6 +374,7 @@ struct Sdl3GamepadApi {
     close_gamepad: unsafe extern "C" fn(*mut c_void),
     get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
     get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
+    get_type: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
     free: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -344,6 +391,12 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
             }};
         }
+        let get_type = GetProcAddress(h, c"SDL_GetGamepadType".as_ptr().cast()).map(|p| {
+            std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                unsafe extern "C" fn(*mut c_void) -> i32,
+            >(p)
+        });
         Some(Sdl3GamepadApi {
             get_gamepads: sym!(
                 "SDL_GetGamepads",
@@ -363,6 +416,7 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
                 "SDL_GetGamepadAxis",
                 unsafe extern "C" fn(*mut c_void, i32) -> i16
             ),
+            get_type,
             free: sym!("SDL_free", unsafe extern "C" fn(*mut c_void)),
         })
     })
@@ -386,7 +440,7 @@ fn sample_sdl3_mask() -> (u16, bool) {
     }
     let mut mask = 0u16;
     let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
-    for &id in slice {
+    for (idx, &id) in slice.iter().enumerate() {
         let existing = unsafe { (sdl.get_gamepad_from_id)(id) };
         let (pad, owned) = if !existing.is_null() {
             (existing, false)
@@ -398,22 +452,30 @@ fn sample_sdl3_mask() -> (u16, bool) {
             (opened, true)
         };
         unsafe {
+            let mut pad_mask = 0u16;
             if (sdl.get_button)(pad, SDL_BUTTON_DPAD_LEFT)
                 || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) < -STICK_DEADZONE
             {
-                mask |= XINPUT_DPAD_LEFT;
+                pad_mask |= XINPUT_DPAD_LEFT;
             }
             if (sdl.get_button)(pad, SDL_BUTTON_DPAD_RIGHT)
                 || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) > STICK_DEADZONE
             {
-                mask |= XINPUT_DPAD_RIGHT;
+                pad_mask |= XINPUT_DPAD_RIGHT;
             }
             if (sdl.get_button)(pad, SDL_BUTTON_SOUTH) {
-                mask |= XINPUT_A;
+                pad_mask |= XINPUT_A;
             }
             if (sdl.get_button)(pad, SDL_BUTTON_EAST) {
-                mask |= XINPUT_B;
+                pad_mask |= XINPUT_B;
             }
+            if let Some(get_type) = sdl.get_type {
+                if pad_mask != 0 || idx == 0 {
+                    let kind = GamepadKind::from_sdl_type(get_type(pad));
+                    LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
+                }
+            }
+            mask |= pad_mask;
             if owned {
                 (sdl.close_gamepad)(pad);
             }
@@ -449,10 +511,17 @@ fn sample_combined_mask() -> u16 {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     let (xi_mask, xi_connected) = sample_xinput_mask();
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
-    let mut mask = sdl_mask | xi_mask | crate::sony_hid::buttons();
-    // Only fall back to winmm (DirectInput/HID) when neither SDL3 nor XInput has a controller connected,
+    let sony_mask = crate::sony_hid::buttons();
+    let sony_connected = crate::sony_hid::is_connected();
+    if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
+        LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
+    } else if xi_mask != 0 && sdl_mask == 0 {
+        LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
+    }
+    let mut mask = sdl_mask | xi_mask | sony_mask;
+    // Only fall back to winmm (DirectInput/HID) when neither SDL3, XInput, nor Sony HID sees a controller,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
-    if !sdl_connected && !xi_connected {
+    if !sdl_connected && !xi_connected && !sony_connected {
         mask |= sample_winmm_mask();
     }
     mask
@@ -697,25 +766,14 @@ mod tests {
         st.open();
         assert_eq!(st.selected, ModalButton::Cancel);
 
-        // Default is NO (Cancel): Confirm closes safely.
-        st.apply(ModalAction::Confirm);
-        assert_eq!(st.take_outcome(), ModalOutcome::Close);
-
-        st.open();
-        st.apply(ModalAction::Left);
-        assert_eq!(st.selected, ModalButton::Quit);
+        // Confirm (A/Cross/B/Enter) immediately quits.
         st.apply(ModalAction::Confirm);
         assert_eq!(st.take_outcome(), ModalOutcome::Quit);
 
+        // Cancel (B/Circle/A/Esc) immediately closes without quitting.
         st.open();
         st.apply(ModalAction::Left);
-        st.apply(ModalAction::Right);
-        assert_eq!(st.selected, ModalButton::Cancel);
-        st.apply(ModalAction::Confirm);
-        assert_eq!(st.take_outcome(), ModalOutcome::Close);
-
-        st.open();
-        st.apply(ModalAction::Left);
+        assert_eq!(st.selected, ModalButton::Quit);
         st.apply(ModalAction::Cancel);
         assert_eq!(st.take_outcome(), ModalOutcome::Close);
     }

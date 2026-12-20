@@ -63,7 +63,7 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 ## How to use
 
 - Open the in-game **Pause Menu** and select **Quit Game**.
-- Choose **NO** (default) or **YES** using gamepad (`D-Pad` / stick, `A` confirm, `B` cancel), mouse (hover, click, or click outside to cancel), or keyboard (`Left`/`Right`, `Enter`, `Esc`).
+- Confirm **YES** or **NO** using gamepad (`A`/`Cross`/`B` to quit, `B`/`Circle`/`A` to cancel — icons auto-adapt to Xbox, PlayStation, Nintendo Switch, and keyboard/mouse), mouse (hover, click, or click outside to cancel), or keyboard (`Enter` to quit, `Esc` to cancel).
 - Confirming sends `WM_CLOSE` to the game window; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
@@ -77,6 +77,10 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 ## Releases
 
 See [CHANGELOG.md](CHANGELOG.md).
+
+## Credits
+
+- Button prompt icons: [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0 Public Domain), adapted via [@thyaguster](https://github.com/thyaguster) (MIT).
 
 ## License
 

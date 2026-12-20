@@ -18,6 +18,7 @@ extern "system" {
     ) -> HANDLE;
 }
 
+use crate::button_icons::{self, IconId};
 use crate::config;
 use crate::log;
 use crate::quit_modal::{
@@ -129,8 +130,58 @@ struct ViseDrawApi {
     >,
     measure_text_px:
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
-    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, draw_rect_gradient) + 8.
+    // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+    #[allow(dead_code)]
+    push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
+    #[allow(dead_code)]
+    pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
+    create_canvas: Option<button_icons::CreateCanvasFn>,
+    update_canvas: Option<button_icons::UpdateCanvasFn>,
+    draw_canvas: Option<button_icons::DrawCanvasFn>,
+    destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+static INPUT_IS_GAMEPAD: AtomicBool = AtomicBool::new(false);
+static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
+
+fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
+    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
+    (draw.size as usize) >= min_size
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_draw_icon(
+    d: &ViseDrawApi,
+    id: IconId,
+    x: f32,
+    y: f32,
+    size: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> bool {
+    if !has_abi_110_canvas(d) {
+        return false;
+    }
+    unsafe {
+        button_icons::draw_icon(
+            d.ctx,
+            d.create_canvas,
+            d.update_canvas,
+            d.draw_canvas,
+            d.destroy_canvas,
+            id,
+            x,
+            y,
+            size,
+            r,
+            g,
+            b,
+            a,
+        )
+    }
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
@@ -305,6 +356,7 @@ enum ModalAnim {
         started: Instant,
         selected: ModalButton,
     },
+    Exiting(Instant),
 }
 
 static SESSION: std::sync::OnceLock<Mutex<Option<HostSession>>> = std::sync::OnceLock::new();
@@ -482,6 +534,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     }
     if config::skip_confirmation_enabled() {
         QUITTING.store(true, Ordering::Release);
+        MODAL_OPEN.store(false, Ordering::Release);
+        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting(Instant::now());
+        MODAL_VISIBLE.store(true, Ordering::Release);
         quit_modal::request_clean_exit();
         return 1;
     }
@@ -498,6 +553,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
+    if !INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel) {
+        INPUT_IS_GAMEPAD.store(quit_modal::any_gamepad_connected(), Ordering::Release);
+    }
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingIn(Instant::now());
     LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
@@ -535,6 +593,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, _modifi
     if down == 0 || !MODAL_OPEN.load(Ordering::Acquire) {
         return;
     }
+    INPUT_IS_GAMEPAD.store(false, Ordering::Release);
     let opened_ms = LAST_OPENED_MS.load(Ordering::Acquire);
     if opened_ms != 0 && monotonic_ms().saturating_sub(opened_ms) < KEY_OPEN_DEBOUNCE_MS {
         return;
@@ -618,17 +677,20 @@ unsafe fn draw_fading_rule(
     }
 }
 
-/// Draws a clean text-only bottom-sheet option (`YES` / `NO`) with no button/keycap icons.
-/// The selected option gets a crisp bright highlight pill; unselected options stay subtle.
+/// Draws a native bottom-sheet confirmation prompt (`LABEL [ICON]`) using real embedded
+/// Kenney/@thyaguster button icons (falling back to a crisp badge on VISE < ABI 1.10).
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_text_option(
+unsafe fn draw_modal_prompt(
     draw: &ViseDrawApi,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     label: &'static str,
-    selected: bool,
+    icon: IconId,
+    fallback_key: &'static str,
+    is_circle: bool,
+    hovered: bool,
     scale: f32,
     alpha: f32,
 ) {
@@ -637,22 +699,7 @@ unsafe fn draw_text_option(
     let rw = w.round();
     let rh = h.round();
 
-    if selected {
-        unsafe {
-            (draw.draw_rect)(
-                draw.ctx,
-                rx,
-                ry,
-                rw,
-                rh,
-                0.96,
-                0.96,
-                0.99,
-                0.96 * alpha,
-                2.0 * scale,
-            );
-        }
-    } else {
+    if hovered {
         unsafe {
             (draw.draw_rect)(
                 draw.ctx,
@@ -663,45 +710,75 @@ unsafe fn draw_text_option(
                 1.0,
                 1.0,
                 1.0,
-                0.07 * alpha,
-                2.0 * scale,
-            );
-            (draw.draw_rect_outline)(
-                draw.ctx,
-                rx,
-                ry,
-                rw,
-                rh,
-                1.0,
-                1.0,
-                1.0,
-                0.20 * alpha,
-                2.0 * scale,
-                1.0,
+                0.12 * alpha,
+                4.0 * scale,
             );
         }
     }
 
-    let label_size = 18.0 * scale;
-    let (tr, tg, tb, ta) = if selected {
-        (0.09, 0.08, 0.14, alpha)
-    } else {
-        (0.88, 0.88, 0.93, 0.82 * alpha)
-    };
+    let icon_sz = (36.0 * scale).round();
+    let icon_x = (rx + rw - icon_sz - 10.0 * scale).round();
+    let icon_y = (ry + (rh - icon_sz) * 0.5).round();
+    let label_size = 23.0 * scale;
+    let label_x = icon_x - 10.0 * scale;
+    let label_y = ry + (rh - label_size) * 0.5 - 1.0 * scale;
+
     unsafe {
         draw_crisp_text(
             draw,
-            rx + rw * 0.5,
-            ry + (rh - label_size) * 0.5 - 1.0 * scale,
+            label_x,
+            label_y,
             static_view(label),
             label_size,
             VISE_FONT_BOLD,
-            tr,
-            tg,
-            tb,
-            ta,
-            VISE_TEXT_ALIGN_CENTER,
+            0.98,
+            0.97,
+            1.0,
+            (if hovered { 1.0 } else { 0.92 }) * alpha,
+            VISE_TEXT_ALIGN_RIGHT,
         );
+        if !try_draw_icon(
+            draw,
+            icon,
+            icon_x,
+            icon_y,
+            icon_sz,
+            0.98,
+            0.97,
+            1.0,
+            (if hovered { 1.0 } else { 0.96 }) * alpha,
+        ) {
+            let cap_h = (28.0 * scale).round();
+            let cap_w = if is_circle { cap_h } else { (52.0 * scale).round() };
+            let cap_x = (rx + rw - cap_w - 8.0 * scale).round();
+            let cap_y = (ry + (rh - cap_h) * 0.5).round();
+            let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
+            if is_circle {
+                (draw.draw_rect)(
+                    draw.ctx, cap_x, cap_y, cap_w, cap_h, 0.98, 0.97, 1.0, 0.96 * alpha, radius,
+                );
+            } else {
+                (draw.draw_rect_outline)(
+                    draw.ctx, cap_x, cap_y, cap_w, cap_h, 0.96, 0.95, 0.99, 0.85 * alpha, radius,
+                    (1.5 * scale).max(1.0),
+                );
+            }
+            let (kr, kg, kb) = if is_circle { (0.10, 0.08, 0.14) } else { (0.96, 0.96, 0.99) };
+            let ksz = 15.0 * scale;
+            draw_crisp_text(
+                draw,
+                cap_x + cap_w * 0.5,
+                cap_y + (cap_h - ksz) * 0.5 - 0.5 * scale,
+                static_view(fallback_key),
+                ksz,
+                VISE_FONT_BOLD,
+                kr,
+                kg,
+                kb,
+                alpha,
+                VISE_TEXT_ALIGN_CENTER,
+            );
+        }
     }
 }
 
@@ -723,15 +800,17 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let panel_h = vh - base_panel_y;
     let margin_x = 67.0 * scale;
 
-    // Bottom-right clean text options: [ YES ]  [ NO ] (default: NO)
-    let opt_h = 40.0 * scale;
-    let opt_y = vh - 68.0 * scale;
-    let opt_w = 104.0 * scale;
-    let opt_gap = 14.0 * scale;
+    // Bottom-right native prompts: YES [A]   NO [B] (auto-adapts to Xbox / PlayStation / Nintendo / Keyboard)
+    let opt_h = 48.0 * scale;
+    let opt_y = vh - 76.0 * scale;
+    let opt_w = 132.0 * scale;
+    let opt_gap = 12.0 * scale;
     let no_x = vw - margin_x - opt_w;
     let yes_x = no_x - opt_gap - opt_w;
 
     let mut selected = ModalButton::Cancel;
+    let mut hover_yes = false;
+    let mut hover_no = false;
     let mut trigger_quit = false;
     let mut trigger_close = false;
 
@@ -743,26 +822,28 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             .unwrap_or_else(|e| e.into_inner())
             .poll();
 
+        if !pad_actions.is_empty() {
+            INPUT_IS_GAMEPAD.store(true, Ordering::Release);
+        }
+        if !key_actions.is_empty() {
+            INPUT_IS_GAMEPAD.store(false, Ordering::Release);
+        }
+
         let mut st = MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         for act in pad_actions.into_iter().chain(key_actions) {
             st.apply(act);
         }
         if let Some(m) = mouse {
-            let over_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
-            let over_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
-            let above_sheet = m.y < base_panel_y;
             if m.moved || m.clicked {
-                if over_yes {
-                    st.selected = ModalButton::Quit;
-                } else if over_no {
-                    st.selected = ModalButton::Cancel;
-                }
+                INPUT_IS_GAMEPAD.store(false, Ordering::Release);
             }
+            hover_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
+            hover_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
+            let above_sheet = m.y < base_panel_y;
             if m.clicked {
-                if over_yes {
-                    st.selected = ModalButton::Quit;
+                if hover_yes {
                     st.apply(quit_modal::ModalAction::Confirm);
-                } else if over_no || above_sheet {
+                } else if hover_no || above_sheet {
                     st.apply(quit_modal::ModalAction::Cancel);
                 }
             }
@@ -778,16 +859,13 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     if trigger_quit {
         QUITTING.store(true, Ordering::Release);
         MODAL_OPEN.store(false, Ordering::Release);
-        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingOut {
-            started: Instant::now(),
-            selected: ModalButton::Quit,
-        };
+        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting(Instant::now());
         quit_modal::request_clean_exit();
     } else if trigger_close {
         start_modal_close(selected);
     }
 
-    let (alpha, slide_y, render_selected) = {
+    let (alpha, slide_y, render_selected, exiting_elapsed) = {
         let mut anim = MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
         match *anim {
             ModalAnim::Hidden => {
@@ -796,7 +874,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             }
             ModalAnim::FadingIn(started) => {
                 let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
-                (p, (1.0 - p) * 26.0 * scale, selected)
+                (p, (1.0 - p) * 26.0 * scale, selected, None)
             }
             ModalAnim::FadingOut {
                 started,
@@ -813,8 +891,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     return;
                 }
                 let p = 1.0 - ease_out_cubic(t);
-                (p, (1.0 - p) * 20.0 * scale, snap)
+                (p, (1.0 - p) * 20.0 * scale, snap, None)
             }
+            ModalAnim::Exiting(started) => (
+                1.0,
+                0.0,
+                ModalButton::Quit,
+                Some(started.elapsed().as_secs_f32()),
+            ),
         }
     };
 
@@ -861,9 +945,9 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         draw_crisp_text(
             draw,
             margin_x,
-            panel_y + 38.0 * scale,
+            panel_y + 36.0 * scale,
             static_view(crate::lang::strings().modal_title),
-            42.0 * scale,
+            48.0 * scale,
             VISE_FONT_BOLD,
             0.97,
             0.97,
@@ -873,11 +957,11 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         );
 
         // Fading accent pink horizontal rule (#F06EA0 -> transparent)
-        let rule_w = (640.0 * scale).min(vw - margin_x * 2.0);
+        let rule_w = (680.0 * scale).min(vw - margin_x * 2.0);
         draw_fading_rule(
             draw,
             margin_x,
-            panel_y + 98.0 * scale,
+            panel_y + 104.0 * scale,
             rule_w,
             2.0 * scale,
             0.94,
@@ -890,9 +974,9 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         draw_crisp_text(
             draw,
             margin_x,
-            panel_y + 122.0 * scale,
+            panel_y + 132.0 * scale,
             static_view(crate::lang::strings().modal_body),
-            21.0 * scale,
+            24.0 * scale,
             VISE_FONT_REGULAR,
             0.86,
             0.86,
@@ -901,29 +985,77 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
 
-        // Bottom-right text-only options (highlight follows selected option, default: NO)
-        draw_text_option(
+        // Bottom-right native prompts with real auto-detected button icons
+        let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+        let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
+            match quit_modal::last_gamepad_kind() {
+                quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
+                quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
+                quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
+            }
+        } else {
+            (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+        };
+        let _ = render_selected;
+        draw_modal_prompt(
             draw,
             yes_x,
             draw_opt_y,
             opt_w,
             opt_h,
             crate::lang::strings().yes,
-            render_selected == ModalButton::Quit,
+            yes_icon,
+            yes_key,
+            is_pad,
+            hover_yes,
             scale,
             alpha,
         );
-        draw_text_option(
+        draw_modal_prompt(
             draw,
             no_x,
             draw_opt_y,
             opt_w,
             opt_h,
             crate::lang::strings().no,
-            render_selected == ModalButton::Cancel,
+            no_icon,
+            no_key,
+            is_pad,
+            hover_no,
             scale,
             alpha,
         );
+
+        if let Some(elapsed) = exiting_elapsed {
+            let dim_t = ease_out_cubic(elapsed / 0.22);
+            (draw.draw_rect)(
+                draw.ctx,
+                0.0,
+                0.0,
+                vw,
+                vh,
+                0.02,
+                0.02,
+                0.04,
+                0.82 * dim_t,
+                0.0,
+            );
+            let pulse = 0.86 + 0.14 * (elapsed * 3.2).cos();
+            let text_sz = 34.0 * scale;
+            draw_crisp_text(
+                draw,
+                vw * 0.5,
+                (vh - text_sz) * 0.5,
+                static_view(crate::lang::strings().exiting),
+                text_sz,
+                VISE_FONT_BOLD,
+                0.98,
+                0.97,
+                1.0,
+                dim_t * pulse,
+                VISE_TEXT_ALIGN_CENTER,
+            );
+        }
     }
 }
 

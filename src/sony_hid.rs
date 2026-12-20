@@ -29,6 +29,7 @@ const PAD_B: u16 = 0x2000;
 const IDLE: Duration = Duration::from_secs(1);
 
 static LATEST: AtomicU16 = AtomicU16::new(0);
+static CONNECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
@@ -45,6 +46,11 @@ pub fn buttons() -> u16 {
             .ok();
     }
     LATEST.load(Ordering::Acquire)
+}
+
+/// Whether a PlayStation HID pad is currently open.
+pub fn is_connected() -> bool {
+    CONNECTED.load(Ordering::Acquire)
 }
 
 /// Stops the reader and waits for it (plugin shutdown).
@@ -240,6 +246,7 @@ mod reader {
         while !STOP.load(Ordering::Acquire) {
             if !wanted() {
                 pads.clear();
+                CONNECTED.store(false, Ordering::Release);
                 LATEST.store(0, Ordering::Release);
                 next_scan = None;
                 std::thread::sleep(Duration::from_millis(50));
@@ -264,6 +271,7 @@ mod reader {
                 }
             }
             pads.retain_mut(Pad::drain);
+            CONNECTED.store(!pads.is_empty(), Ordering::Release);
             LATEST.store(
                 pads.iter().fold(0, |all, p| all | p.state),
                 Ordering::Release,
