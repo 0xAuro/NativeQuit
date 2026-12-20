@@ -369,9 +369,12 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
     .as_ref()
 }
 
-fn sample_sdl3_mask() -> u16 {
+/// The SDL3 pads, and whether SDL3 lists any. A host may load SDL3 and still keep pads out of it
+/// (VODKA reads PlayStation pads from HID itself and has SDL ignore them), so SDL3 being loaded does
+/// not mean it sees the controller.
+fn sample_sdl3_mask() -> (u16, bool) {
     let Some(sdl) = resolve_sdl3_api() else {
-        return 0;
+        return (0, false);
     };
     let mut count = 0i32;
     let ids = unsafe { (sdl.get_gamepads)(&mut count) };
@@ -379,7 +382,7 @@ fn sample_sdl3_mask() -> u16 {
         if !ids.is_null() {
             unsafe { (sdl.free)(ids as *mut c_void) };
         }
-        return 0;
+        return (0, false);
     }
     let mut mask = 0u16;
     let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
@@ -417,7 +420,7 @@ fn sample_sdl3_mask() -> u16 {
         }
     }
     unsafe { (sdl.free)(ids as *mut c_void) };
-    mask
+    (mask, true)
 }
 
 fn sample_xinput_mask() -> (u16, bool) {
@@ -443,12 +446,12 @@ fn sample_xinput_mask() -> (u16, bool) {
 }
 
 fn sample_combined_mask() -> u16 {
-    let sdl_mask = sample_sdl3_mask();
+    let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     let (xi_mask, xi_connected) = sample_xinput_mask();
     let mut mask = sdl_mask | xi_mask;
-    // Only fall back to winmm (DirectInput/HID) when neither SDL3 nor XInput is present/connected,
+    // Only fall back to winmm (DirectInput/HID) when neither SDL3 nor XInput has a controller connected,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
-    if resolve_sdl3_api().is_none() && !xi_connected {
+    if !sdl_connected && !xi_connected {
         mask |= sample_winmm_mask();
     }
     mask

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The confirmation panel now answers DualSense and DualShock 4 controllers on hosts that load SDL3 but keep PlayStation pads out of it (VODKA reads them from HID itself): the `winmm` fallback is used whenever neither SDL3 nor XInput lists a connected controller, not only when SDL3 is missing. Before, only the keyboard and mouse worked there.
+
 ## [0.2.2] - 2026-12-20
 
 ### Added
