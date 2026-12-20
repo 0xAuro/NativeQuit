@@ -749,21 +749,47 @@ unsafe fn draw_modal_prompt(
             (if hovered { 1.0 } else { 0.96 }) * alpha,
         ) {
             let cap_h = (28.0 * scale).round();
-            let cap_w = if is_circle { cap_h } else { (52.0 * scale).round() };
+            let cap_w = if is_circle {
+                cap_h
+            } else {
+                (52.0 * scale).round()
+            };
             let cap_x = (rx + rw - cap_w - 8.0 * scale).round();
             let cap_y = (ry + (rh - cap_h) * 0.5).round();
             let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
             if is_circle {
                 (draw.draw_rect)(
-                    draw.ctx, cap_x, cap_y, cap_w, cap_h, 0.98, 0.97, 1.0, 0.96 * alpha, radius,
+                    draw.ctx,
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    0.98,
+                    0.97,
+                    1.0,
+                    0.96 * alpha,
+                    radius,
                 );
             } else {
                 (draw.draw_rect_outline)(
-                    draw.ctx, cap_x, cap_y, cap_w, cap_h, 0.96, 0.95, 0.99, 0.85 * alpha, radius,
+                    draw.ctx,
+                    cap_x,
+                    cap_y,
+                    cap_w,
+                    cap_h,
+                    0.96,
+                    0.95,
+                    0.99,
+                    0.85 * alpha,
+                    radius,
                     (1.5 * scale).max(1.0),
                 );
             }
-            let (kr, kg, kb) = if is_circle { (0.10, 0.08, 0.14) } else { (0.96, 0.96, 0.99) };
+            let (kr, kg, kb) = if is_circle {
+                (0.10, 0.08, 0.14)
+            } else {
+                (0.96, 0.96, 0.99)
+            };
             let ksz = 15.0 * scale;
             draw_crisp_text(
                 draw,
@@ -989,7 +1015,9 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
         let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
             match quit_modal::last_gamepad_kind() {
-                quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
+                quit_modal::GamepadKind::PlayStation => {
+                    (IconId::PsCross, "X", IconId::PsCircle, "O")
+                }
                 quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
                 quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
             }
