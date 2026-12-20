@@ -1,9 +1,9 @@
-//! Static UI strings for every language GTA VI ships, plus language detection
+//! Static UI strings for every language the game ships, plus language detection
 //! through the game's own localization state.
 //!
-//! GTA VI exposes its current language through `LOCALIZATION::GET_CURRENT_LANGUAGE`,
+//! The game exposes its current language through `LOCALIZATION::GET_CURRENT_LANGUAGE`,
 //! which returns the joaat hash of the language code (`joaat("es")` for Spanish).
-//! GTA V-style small ids are accepted as well so older/other port builds still map
+//! Legacy small integer ids are accepted as well so older/other port builds still map
 //! onto the same table. The resolved language is stored in an atomic so the render
 //! path can pick strings every frame without locking.
 
@@ -162,7 +162,7 @@ const LANG_CODES: [(Lang, &[&str]); 12] = [
     (Lang::Tr, &["tr", "tr-tr", "tr_tr", "turkish"]),
 ];
 
-/// GTA V-style small language ids, kept as a fallback for hosts that return them.
+/// Legacy small language ids, kept as a fallback for hosts that return them.
 const GTA5_IDS: [Lang; 13] = [
     Lang::En,
     Lang::Fr,

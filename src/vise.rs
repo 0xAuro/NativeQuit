@@ -460,7 +460,7 @@ fn close_modal_now() {
 fn start_modal_close(selected: ModalButton) {
     // Keep MODAL_VISIBLE true and hold pause-page ownership until the 160ms fade-out
     // completes so the B/Esc press that closed the prompt is swallowed by `on_pause_command`
-    // and cannot leak through to exit GTA VI's Pause Menu.
+    // and cannot leak through to exit the Pause Menu.
     MODAL_OPEN.store(false, Ordering::Release);
     LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingOut {
@@ -718,7 +718,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let interactive = MODAL_OPEN.load(Ordering::Acquire);
     let scale = (vh / 1080.0).clamp(0.75, 1.65);
 
-    // GTA VI bottom-sheet confirmation geometry (matches native 1080p proportions)
+    // Native bottom-sheet confirmation geometry (matches native 1080p proportions)
     let base_panel_y = (vh * (757.0 / 1080.0)).round();
     let panel_h = vh - base_panel_y;
     let margin_x = 67.0 * scale;
@@ -872,7 +872,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
 
-        // Fading Vice City pink horizontal rule (#F06EA0 -> transparent)
+        // Fading accent pink horizontal rule (#F06EA0 -> transparent)
         let rule_w = (640.0 * scale).min(vw - margin_x * 2.0);
         draw_fading_rule(
             draw,

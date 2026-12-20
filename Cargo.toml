@@ -3,7 +3,7 @@ name = "native-quit"
 version = "0.2.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Standalone VISE plugin that adds a native Quit Game option and confirmation modal to the GTA VI pause menu."
+description = "Standalone VISE plugin that adds a native Quit Game option and confirmation modal to the pause menu."
 
 [lib]
 name = "NativeQuit"
