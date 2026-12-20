@@ -2,5 +2,8 @@
 ; Set to false to disable update checks.
 check_updates = true
 
+; Show an in-game warning on startup if the installed VISE version is below this release's minimum.
+warn_outdated_vise = true
+
 ; Skip the confirmation modal and quit immediately when selecting "Quit Game" in the Pause Menu.
 skip_confirmation = false
