@@ -63,9 +63,10 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 ## How to use
 
 - Open the in-game **Pause Menu** and select **Quit Game**.
-- Choose **Cancel** (default) or **Quit Game** using gamepad (`D-Pad` / stick, `A` confirm, `B` cancel), mouse (hover, click, or click outside to cancel), or keyboard (`Left`/`Right`, `Enter`, `Esc`).
+- Choose **NO** (default) or **YES** using gamepad (`D-Pad` / stick, `A` confirm, `B` cancel), mouse (hover, click, or click outside to cancel), or keyboard (`Left`/`Right`, `Enter`, `Esc`).
 - Confirming sends a clean `WM_CLOSE` to the host window (with an automatic `ExitProcess(0)` fallback).
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
+- Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).
 
 > Diagnostic output is written to `NativeQuit.log` next to the plugin.

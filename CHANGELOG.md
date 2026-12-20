@@ -17,7 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Unified startup alert toast style, purple accent, typography, and dynamic sizing with `NativeFirstPerson`.
-- Uses VISE ABI 1.9 stock Game icon on the Pause Menu entry and VISE ABI 1.10 GPU gradient (`draw_rect_gradient`) when available, with automatic fallback on older hosts.
+- Prefers the native VISE Pause Menu Quit icon (`VISE_PAUSE_ICON_STOCK` index `6`) when supported by the host, falling back to the stock Game icon (`1`) on older VISE releases, and uses VISE ABI 1.10 GPU gradient (`draw_rect_gradient`) when available.
+
+### Fixed
+
+- Ignored mouse clicks when the game window is not in the foreground (prevents Alt-Tab clicks from interacting with the confirmation modal).
+- Stopped retrying/logging `register_pause_entry` every tick on hosts where registration fails, and avoided per-tick session mutex locking once registered.
+- Added a 160 ms open-debounce to VISE `on_key` callbacks (matching keyboard/gamepad pollers), increased `WM_CLOSE` teardown grace period to 500 ms before `ExitProcess(0)`, and cleared VISE toast slot state on plugin shutdown.
 
 ## [0.1.2] - 2026-12-18
 
