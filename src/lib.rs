@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case)]
 
+mod button_icons;
 mod config;
 mod lang;
 mod log;
