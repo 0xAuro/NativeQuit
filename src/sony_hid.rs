@@ -289,6 +289,7 @@ mod reader {
             if set == INVALID_HANDLE_VALUE as isize {
                 return found;
             }
+            let start = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
             for index in 0.. {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
                 iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
@@ -305,7 +306,7 @@ mod reader {
                     &mut size,
                     std::ptr::null_mut(),
                 );
-                if size == 0 {
+                if (size as usize) <= start {
                     continue;
                 }
                 let mut storage = vec![0u64; (size as usize).div_ceil(8)];
@@ -322,7 +323,6 @@ mod reader {
                 {
                     continue;
                 }
-                let start = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
                 let len = (size as usize - start) / 2;
                 let path = std::slice::from_raw_parts((*detail).DevicePath.as_ptr(), len);
                 if let Some(pad) = open(path) {
