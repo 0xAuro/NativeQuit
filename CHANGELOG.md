@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-20
+
 ### Added
 
 - Localized UI in all twelve languages the game ships (English, French, German, Italian, Spanish, Portuguese, Polish, Russian, Korean, Japanese, Chinese, Turkish): Pause Menu entry, confirmation panel, startup alert cards, and their countdown line.
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Quitting left the game running without a window: `WM_CLOSE` is now posted to the game's own window instead of every visible window of the process, and when the title does not finish unloading within 4 s after its window is gone, the process is ended with `TerminateProcess`. The previous `ExitProcess(0)` fallback could block in the process-detach handlers of the loaded overlays and leak the process with its textures and buffers still resident.
+- Kept **Quit Game** registered at the bottom of the Pause Menu (below other plugins like Native First Person) by respecting `REGISTER_DELAY_TICKS` on the language fiber path as well.
 - A language problem is now reported once in `NativeQuit.log` (status code, return count, or the unrecognised language id) instead of silently falling back to English.
 - `joaat` now matches the RAGE hash the game actually returns from `LOCALIZATION::GET_CURRENT_LANGUAGE` (a shift-based hash, not the FNV-style one), so a language reported as a code hash resolves; anchored by the `joaat("ru") == 0xCF079985` value captured from a Russian client.
 

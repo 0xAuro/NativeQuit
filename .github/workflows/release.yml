@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag (e.g. v0.1.0); creates tag on main if missing"
         required: true
-        default: "v0.2.1"
+        default: "v0.2.2"
       force_reupload:
         description: "Re-upload assets if this tag already has a GitHub Release"
         type: boolean

@@ -64,7 +64,7 @@ const REOPEN_COOLDOWN_MS: u64 = 350;
 /// confirm or dismiss via `on_key`.
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
-const REGISTER_DELAY_TICKS: u32 = 15;
+const REGISTER_DELAY_TICKS: u32 = 30;
 /// Host API slots of the ABI 1.4 script fiber entries inside `vise_host_api_v1`.
 const REGISTER_SCRIPT_OFF: usize = 128;
 const UNREGISTER_SCRIPT_OFF: usize = 136;
@@ -1527,9 +1527,9 @@ unsafe extern "C" fn on_script(_user: *mut c_void) {
     while !SHUTTING_DOWN.load(Ordering::Relaxed) {
         let known = read_game_language(attempts >= LANGUAGE_LOG_AFTER_ATTEMPTS);
         config::reload_if_changed();
-        if known {
+        if known && TICK_COUNT.load(Ordering::Relaxed) >= REGISTER_DELAY_TICKS {
             // The entry label is drawn by the game and cannot be re-labelled later,
-            // so register as soon as the language is known.
+            // so register once the language is known and other plugins have registered.
             ensure_pause_entry_registered();
         }
         sync_pause_entry_label();
