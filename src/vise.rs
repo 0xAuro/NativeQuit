@@ -1725,6 +1725,7 @@ pub unsafe extern "C" fn vise_plugin_init(
 #[no_mangle]
 pub extern "C" fn vise_plugin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
+    crate::sony_hid::stop();
     SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);

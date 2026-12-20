@@ -448,7 +448,8 @@ fn sample_xinput_mask() -> (u16, bool) {
 fn sample_combined_mask() -> u16 {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     let (xi_mask, xi_connected) = sample_xinput_mask();
-    let mut mask = sdl_mask | xi_mask;
+    // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
+    let mut mask = sdl_mask | xi_mask | crate::sony_hid::buttons();
     // Only fall back to winmm (DirectInput/HID) when neither SDL3 nor XInput has a controller connected,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
     if !sdl_connected && !xi_connected {
