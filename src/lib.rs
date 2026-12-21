@@ -49,7 +49,7 @@ pub(crate) fn ensure_runtime_init() {
         config::init(ini);
         quit_modal::init_audio_restore(plugin_dir.as_deref());
         quit_modal::prewarm_input_backends();
-        feature_alert::init(plugin_dir.as_deref(), config::save_before_quit_enabled());
+        feature_alert::init(plugin_dir.as_deref());
         update_check::check_vise_version(plugin_dir.as_deref());
         if config::check_updates_enabled() {
             update_check::start_background_check();

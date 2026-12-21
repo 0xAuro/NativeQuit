@@ -1,8 +1,10 @@
 //! One-time in-game feature alerts tracked under `<plugins_dir>/NativeSeries/NativeQuit/seen_features.txt`.
 //!
 //! Keeps seen-feature state outside `NativeQuit.ini` so `.asi`-only upgrades still show
-//! one-time announcements without cluttering user config files.
+//! one-time announcements without cluttering user config files. To announce a new feature
+//! in a future release, append a single [`FeatureAnnouncement`] entry to [`FEATURES`].
 
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,10 +14,43 @@ use std::sync::Mutex;
 use crate::log;
 use crate::update_check::UpdateNotice;
 
+/// Declarative definition of a one-time feature announcement.
+#[derive(Clone, Copy)]
+pub struct FeatureAnnouncement {
+    /// Stable ID persisted to `seen_features.txt` once shown.
+    pub id: &'static str,
+    /// Returns `true` when this announcement applies to the current configuration.
+    pub is_applicable: fn() -> bool,
+    /// Returns `(title, line1, line2)` for the current UI language.
+    pub resolve_text: fn() -> (&'static str, &'static str, &'static str),
+}
+
 pub const FEATURE_SAVE_BEFORE_QUIT: &str = "save_before_quit";
 
+fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
+    let t = crate::lang::strings();
+    (
+        t.feature_alert_title,
+        t.feature_save_line1,
+        t.feature_save_line2,
+    )
+}
+
+/// Ordered registry of one-time feature announcements. Unseen applicable entries are queued
+/// FIFO on startup and shown one at a time.
+pub const FEATURES: &[FeatureAnnouncement] = &[FeatureAnnouncement {
+    id: FEATURE_SAVE_BEFORE_QUIT,
+    is_applicable: crate::config::save_before_quit_enabled,
+    resolve_text: save_before_quit_text,
+}];
+
+struct PendingQueue {
+    path: PathBuf,
+    entries: VecDeque<&'static FeatureAnnouncement>,
+}
+
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
-static PENDING: Mutex<Option<(&'static str, PathBuf)>> = Mutex::new(None);
+static PENDING: Mutex<Option<PendingQueue>> = Mutex::new(None);
 
 /// Returns `<plugin_dir>/NativeSeries/NativeQuit/seen_features.txt`.
 pub fn state_path(plugin_dir: &Path) -> PathBuf {
@@ -30,7 +65,10 @@ pub fn is_seen(path: &Path, feature_id: &str) -> bool {
     let Ok(contents) = fs::read_to_string(path) else {
         return false;
     };
-    contents.lines().any(|line| line.trim() == feature_id)
+    contents
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .any(|line| line.trim() == feature_id)
 }
 
 /// Persists `feature_id` into `path` (creating parent directories as needed).
@@ -46,22 +84,41 @@ pub fn record_seen(path: &Path, feature_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Queues the one-time `save_before_quit` feature alert if it has not been shown yet
-/// and `save_before_quit` is currently enabled.
-pub fn init(plugin_dir: Option<&Path>, save_before_quit_enabled: bool) {
-    if !save_before_quit_enabled {
-        return;
+fn collect_unseen(
+    path: &Path,
+    features: &'static [FeatureAnnouncement],
+) -> VecDeque<&'static FeatureAnnouncement> {
+    let mut queue = VecDeque::new();
+    for feat in features {
+        if !(feat.is_applicable)() {
+            continue;
+        }
+        if is_seen(path, feat.id) {
+            continue;
+        }
+        queue.push_back(feat);
     }
+    queue
+}
+
+/// Queues all unseen, applicable feature announcements from [`FEATURES`].
+pub fn init(plugin_dir: Option<&Path>) {
     let Some(dir) = plugin_dir else {
         return;
     };
     let path = state_path(dir);
-    if is_seen(&path, FEATURE_SAVE_BEFORE_QUIT) {
+    let entries = collect_unseen(&path, FEATURES);
+    if entries.is_empty() {
         return;
     }
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((FEATURE_SAVE_BEFORE_QUIT, path));
+    let ids: Vec<&str> = entries.iter().map(|f| f.id).collect();
+    log::line(&format!(
+        "NativeQuit: queued {} one-time feature alert(s): {}",
+        ids.len(),
+        ids.join(", ")
+    ));
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingQueue { path, entries });
     HAS_PENDING.store(true, Ordering::Release);
-    log::line("NativeQuit: queued one-time feature alert (save_before_quit)");
 }
 
 pub fn has_pending() -> bool {
@@ -73,16 +130,23 @@ pub fn peek_pending() -> Option<UpdateNotice> {
         return None;
     }
     let guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().map(|_| UpdateNotice::FeatureSaveBeforeQuit)
+    let feat = guard.as_ref()?.entries.front()?;
+    let (title, line1, line2) = (feat.resolve_text)();
+    Some(UpdateNotice::FeatureAlert {
+        title: title.to_string(),
+        line1: line1.to_string(),
+        line2: line2.to_string(),
+    })
 }
 
-/// Marks the currently pending feature alert as seen on disk once it starts displaying.
+/// Marks the front pending feature alert as seen on disk once it starts displaying.
 pub fn mark_shown() {
-    let entry = PENDING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(id, path)| (*id, path.clone()));
+    let entry = {
+        let guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|q| q.entries.front().map(|f| (f.id, q.path.clone())))
+    };
     if let Some((id, path)) = entry {
         if let Err(err) = record_seen(&path, id) {
             log::line(&format!(
@@ -92,9 +156,21 @@ pub fn mark_shown() {
     }
 }
 
+/// Pops the finished front alert so any remaining queued alerts can display next.
 pub fn clear_pending() {
-    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    HAS_PENDING.store(false, Ordering::Release);
+    let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let still_pending = if let Some(q) = guard.as_mut() {
+        let _ = q.entries.pop_front();
+        if q.entries.is_empty() {
+            *guard = None;
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    HAS_PENDING.store(still_pending, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -110,6 +186,40 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         dir
     }
+
+    fn always_on() -> bool {
+        true
+    }
+
+    fn always_off() -> bool {
+        false
+    }
+
+    fn sample_text_a() -> (&'static str, &'static str, &'static str) {
+        ("Title A", "Line A1", "Line A2")
+    }
+
+    fn sample_text_b() -> (&'static str, &'static str, &'static str) {
+        ("Title B", "Line B1", "Line B2")
+    }
+
+    static TEST_FEATURES: &[FeatureAnnouncement] = &[
+        FeatureAnnouncement {
+            id: "feat_a",
+            is_applicable: always_on,
+            resolve_text: sample_text_a,
+        },
+        FeatureAnnouncement {
+            id: "feat_disabled",
+            is_applicable: always_off,
+            resolve_text: sample_text_a,
+        },
+        FeatureAnnouncement {
+            id: "feat_b",
+            is_applicable: always_on,
+            resolve_text: sample_text_b,
+        },
+    ];
 
     #[test]
     fn state_path_uses_native_series_hierarchy() {
@@ -137,6 +247,23 @@ mod tests {
         assert!(is_seen(&path, FEATURE_SAVE_BEFORE_QUIT));
         let contents = fs::read_to_string(&path).unwrap();
         assert_eq!(contents.lines().count(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_unseen_preserves_fifo_order_and_skips_seen_or_inapplicable() {
+        let root = temp_dir("queue");
+        let path = state_path(&root);
+
+        let all = collect_unseen(&path, TEST_FEATURES);
+        let ids: Vec<&str> = all.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec!["feat_a", "feat_b"]);
+
+        record_seen(&path, "feat_a").unwrap();
+        let remaining = collect_unseen(&path, TEST_FEATURES);
+        let ids: Vec<&str> = remaining.iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec!["feat_b"]);
 
         let _ = fs::remove_dir_all(&root);
     }
