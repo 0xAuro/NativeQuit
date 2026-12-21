@@ -11,7 +11,10 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress
 use windows_sys::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VK_LBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
@@ -49,6 +52,8 @@ const SDL_AXIS_LEFTX: i32 = 0;
 pub enum ModalButton {
     Cancel,
     Quit,
+    /// Only offered next to a `Quit` that saves first.
+    QuitWithoutSaving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,41 +69,77 @@ pub enum ModalOutcome {
     None,
     Close,
     Quit,
+    QuitWithoutSaving,
 }
+
+/// The host's key events and the keyboard poller both report the same press.
+const SAME_MOVE_MS: u64 = 90;
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuitModalState {
     pub selected: ModalButton,
+    /// The panel offers save and quit, quit without saving, and cancel. Accept then takes
+    /// the selected choice. Otherwise it is a yes or no question.
+    pub choices: bool,
     pending_outcome: ModalOutcome,
+    last_move: Option<(ModalAction, u64)>,
 }
 
 impl QuitModalState {
     pub const fn new() -> Self {
         Self {
             selected: ModalButton::Cancel,
+            choices: false,
             pending_outcome: ModalOutcome::None,
+            last_move: None,
         }
     }
 
-    pub fn open(&mut self) {
-        self.selected = ModalButton::Cancel;
-        self.pending_outcome = ModalOutcome::None;
+    pub fn open(&mut self, choices: bool) {
+        *self = Self::new();
+        self.choices = choices;
+        if choices {
+            self.selected = ModalButton::Quit;
+        }
     }
 
-    pub fn apply(&mut self, action: ModalAction) {
+    pub fn apply(&mut self, action: ModalAction, now_ms: u64) {
         match action {
+            ModalAction::Left | ModalAction::Right if self.choices => self.step(action, now_ms),
             // Direct native confirmation: Accept (A/Cross/B/Enter) quits, Cancel (B/Circle/A/Esc) closes.
             ModalAction::Left => self.selected = ModalButton::Quit,
             ModalAction::Right => self.selected = ModalButton::Cancel,
-            ModalAction::Confirm => {
-                self.selected = ModalButton::Quit;
-                self.pending_outcome = ModalOutcome::Quit;
-            }
-            ModalAction::Cancel => {
-                self.selected = ModalButton::Cancel;
-                self.pending_outcome = ModalOutcome::Close;
+            ModalAction::Confirm if self.choices => self.choose(self.selected),
+            ModalAction::Confirm => self.choose(ModalButton::Quit),
+            ModalAction::Cancel => self.choose(ModalButton::Cancel),
+        }
+    }
+
+    /// Takes a choice directly, as a mouse click does.
+    pub fn choose(&mut self, button: ModalButton) {
+        self.selected = button;
+        self.pending_outcome = match button {
+            ModalButton::Cancel => ModalOutcome::Close,
+            ModalButton::Quit => ModalOutcome::Quit,
+            ModalButton::QuitWithoutSaving => ModalOutcome::QuitWithoutSaving,
+        };
+    }
+
+    /// On screen, from left to right: quit without saving, save and quit, cancel.
+    /// Directional input only switches between quit without saving and save and quit;
+    /// cancel is always triggered directly via Back/Esc or mouse click.
+    fn step(&mut self, action: ModalAction, now_ms: u64) {
+        if let Some((last, at)) = self.last_move {
+            if last == action && now_ms.saturating_sub(at) < SAME_MOVE_MS {
+                return;
             }
         }
+        self.last_move = Some((action, now_ms));
+        self.selected = match action {
+            ModalAction::Left => ModalButton::QuitWithoutSaving,
+            ModalAction::Right => ModalButton::Quit,
+            _ => self.selected,
+        };
     }
 
     pub fn take_outcome(&mut self) -> ModalOutcome {
@@ -351,22 +392,6 @@ pub fn last_gamepad_kind() -> GamepadKind {
     GamepadKind::from_u8(LAST_GAMEPAD_KIND.load(Ordering::Relaxed))
 }
 
-pub fn any_gamepad_connected() -> bool {
-    if sample_sdl3_mask().1 {
-        return true;
-    }
-    let _ = crate::sony_hid::buttons();
-    if crate::sony_hid::is_connected() {
-        LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
-        return true;
-    }
-    if sample_xinput_mask().1 {
-        LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
-        return true;
-    }
-    false
-}
-
 struct Sdl3GamepadApi {
     get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
     get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
@@ -507,7 +532,7 @@ fn sample_xinput_mask() -> (u16, bool) {
     (mask, any_connected)
 }
 
-fn sample_combined_mask() -> u16 {
+fn sample_combined_mask() -> (u16, bool) {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     let (xi_mask, xi_connected) = sample_xinput_mask();
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
@@ -519,12 +544,25 @@ fn sample_combined_mask() -> u16 {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     let mut mask = sdl_mask | xi_mask | sony_mask;
+    let any_connected = sdl_connected || xi_connected || sony_connected;
     // Only fall back to winmm (DirectInput/HID) when neither SDL3, XInput, nor Sony HID sees a controller,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
-    if !sdl_connected && !xi_connected && !sony_connected {
+    if !any_connected {
         mask |= sample_winmm_mask();
     }
-    mask
+    (mask, any_connected)
+}
+
+/// Pre-warms XInput, SDL3, and Sony HID handles off the render/UI thread at startup so the
+/// first time the user opens the Quit Game modal there is zero DLL-load or HID-enumeration hitch.
+pub fn prewarm_input_backends() {
+    let _ = std::thread::Builder::new()
+        .name("nq-input-prewarm".into())
+        .spawn(|| {
+            let _ = resolve_sdl3_api();
+            let _ = resolve_xinput_get_states();
+            let _ = crate::sony_hid::buttons();
+        });
 }
 
 pub struct GamepadPoller {
@@ -540,14 +578,17 @@ impl GamepadPoller {
         }
     }
 
-    pub fn reset_on_open(&mut self) {
-        self.prev_mask = sample_combined_mask() | XINPUT_A;
+    /// Snapshots current gamepad state on modal open and returns whether any gamepad is connected.
+    pub fn reset_on_open(&mut self) -> bool {
+        let (mask, connected) = sample_combined_mask();
+        self.prev_mask = mask | XINPUT_A;
         self.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(160));
+        connected
     }
 
     pub fn poll(&mut self) -> Vec<ModalAction> {
         let now = Instant::now();
-        let mask = sample_combined_mask();
+        let (mask, _) = sample_combined_mask();
         let suppress_confirm = self.suppress_confirm_until.is_some_and(|t| now < t);
         if !suppress_confirm {
             self.suppress_confirm_until = None;
@@ -640,6 +681,584 @@ impl MouseTracker {
             moved,
             clicked,
         }
+    }
+}
+
+const ESCAPE_SCAN_CODE: u16 = 0x01;
+const SDL_JOYSTICK_TYPE_GAMEPAD: u16 = 1;
+const SDL_GAMEPAD_BUTTON_START: i32 = 6;
+
+#[repr(C)]
+struct SdlVirtualJoystickDesc {
+    version: u32,
+    r#type: u16,
+    padding: u16,
+    vendor_id: u16,
+    product_id: u16,
+    naxes: u16,
+    nbuttons: u16,
+    nballs: u16,
+    nhats: u16,
+    ntouchpads: u16,
+    nsensors: u16,
+    padding2: [u16; 2],
+    button_mask: u32,
+    axis_mask: u32,
+    name: *const i8,
+    touchpads: *const c_void,
+    sensors: *const c_void,
+    userdata: *mut c_void,
+    update: Option<unsafe extern "C" fn(*mut c_void)>,
+    set_player_index: Option<unsafe extern "C" fn(*mut c_void, i32)>,
+    rumble: Option<unsafe extern "C" fn(*mut c_void, u16, u16) -> bool>,
+    rumble_triggers: Option<unsafe extern "C" fn(*mut c_void, u16, u16) -> bool>,
+    set_led: Option<unsafe extern "C" fn(*mut c_void, u8, u8, u8) -> bool>,
+    send_effect: Option<unsafe extern "C" fn(*mut c_void, *const c_void, i32) -> bool>,
+    set_sensors_enabled: Option<unsafe extern "C" fn(*mut c_void, bool) -> bool>,
+    cleanup: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+struct Sdl3VirtualPadApi {
+    attach: unsafe extern "C" fn(*const SdlVirtualJoystickDesc) -> u32,
+    detach: unsafe extern "C" fn(u32) -> bool,
+    open_joystick: unsafe extern "C" fn(u32) -> *mut c_void,
+    close_joystick: unsafe extern "C" fn(*mut c_void),
+    set_virtual_button: unsafe extern "C" fn(*mut c_void, i32, bool) -> bool,
+}
+
+fn resolve_sdl3_virtual_pad_api() -> Option<&'static Sdl3VirtualPadApi> {
+    static API: OnceLock<Option<Sdl3VirtualPadApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
+        if h.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($name:literal, $ty:ty) => {{
+                let p = GetProcAddress(h, concat!($name, "\0").as_ptr())?;
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+            }};
+        }
+        Some(Sdl3VirtualPadApi {
+            attach: sym!(
+                "SDL_AttachVirtualJoystick",
+                unsafe extern "C" fn(*const SdlVirtualJoystickDesc) -> u32
+            ),
+            detach: sym!(
+                "SDL_DetachVirtualJoystick",
+                unsafe extern "C" fn(u32) -> bool
+            ),
+            open_joystick: sym!("SDL_OpenJoystick", unsafe extern "C" fn(u32) -> *mut c_void),
+            close_joystick: sym!("SDL_CloseJoystick", unsafe extern "C" fn(*mut c_void)),
+            set_virtual_button: sym!(
+                "SDL_SetJoystickVirtualButton",
+                unsafe extern "C" fn(*mut c_void, i32, bool) -> bool
+            ),
+        })
+    })
+    .as_ref()
+}
+
+/// Pulses the Start/Menu button on a temporary SDL3 virtual gamepad so hosts that read
+/// gamepads via SDL3 (e.g. VODKA with controller-only players, where Esc is not mapped
+/// to Menu) cleanly close the Pause Menu in one press.
+fn press_sdl3_start() -> bool {
+    let Some(api) = resolve_sdl3_virtual_pad_api() else {
+        return false;
+    };
+    let desc = SdlVirtualJoystickDesc {
+        version: std::mem::size_of::<SdlVirtualJoystickDesc>() as u32,
+        r#type: SDL_JOYSTICK_TYPE_GAMEPAD,
+        padding: 0,
+        vendor_id: 0,
+        product_id: 0,
+        naxes: 6,
+        nbuttons: 15,
+        nballs: 0,
+        nhats: 0,
+        ntouchpads: 0,
+        nsensors: 0,
+        padding2: [0, 0],
+        button_mask: 0x7FFF,
+        axis_mask: 0x3F,
+        name: c"NativeQuit".as_ptr(),
+        touchpads: std::ptr::null(),
+        sensors: std::ptr::null(),
+        userdata: std::ptr::null_mut(),
+        update: None,
+        set_player_index: None,
+        rumble: None,
+        rumble_triggers: None,
+        set_led: None,
+        send_effect: None,
+        set_sensors_enabled: None,
+        cleanup: None,
+    };
+    let id = unsafe { (api.attach)(&desc) };
+    if id == 0 {
+        return false;
+    }
+    let joy = unsafe { (api.open_joystick)(id) };
+    if joy.is_null() {
+        let _ = unsafe { (api.detach)(id) };
+        return false;
+    }
+    let joy_addr = joy as usize;
+    let pulse = move || {
+        let joy_ptr = joy_addr as *mut c_void;
+        // Let the host's SDL polling loop open the virtual pad in its idle state first,
+        // so setting Start produces a clean rising edge.
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = unsafe { (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, true) };
+        std::thread::sleep(Duration::from_millis(90));
+        let _ = unsafe { (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, false) };
+        std::thread::sleep(Duration::from_millis(30));
+        unsafe { (api.close_joystick)(joy_ptr) };
+        let _ = unsafe { (api.detach)(id) };
+    };
+    if std::thread::Builder::new()
+        .name("nq-sdl-start".into())
+        .spawn(pulse)
+        .is_err()
+    {
+        pulse();
+    }
+    true
+}
+
+fn send_escape_key() -> bool {
+    let mut pid: u32 = 0;
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    if pid != unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE as u16,
+                wScan: ESCAPE_SCAN_CODE,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    // Held for a few frames: a press and release inside one frame can be missed by a title
+    // that samples the keyboard state.
+    let down = key(0);
+    let size = std::mem::size_of::<INPUT>() as i32;
+    if unsafe { SendInput(1, &down, size) } != 1 {
+        return false;
+    }
+    let release = move || {
+        std::thread::sleep(Duration::from_millis(60));
+        let up = key(KEYEVENTF_KEYUP);
+        unsafe { SendInput(1, &up, size) };
+    };
+    if std::thread::Builder::new()
+        .name("nq-esc-release".into())
+        .spawn(release)
+        .is_err()
+    {
+        release();
+    }
+    true
+}
+
+/// Closes the Pause Menu matching the player's active input device (`prefer_gamepad`),
+/// alternating between SDL3 virtual Start/Menu and keyboard Esc on retries so both
+/// controller-only and keyboard/mouse players (and switchers) are handled seamlessly.
+pub fn press_leave_pause(prefer_gamepad: bool, attempt: u32) -> bool {
+    let use_gamepad = if attempt.is_multiple_of(2) {
+        prefer_gamepad
+    } else {
+        !prefer_gamepad
+    };
+    let order: [fn() -> bool; 2] = if use_gamepad {
+        [press_sdl3_start, send_escape_key]
+    } else {
+        [send_escape_key, press_sdl3_start]
+    };
+    order[0]() || order[1]()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> i32;
+}
+
+static AUDIO_FADED_BY_US: AtomicBool = AtomicBool::new(false);
+static SAVED_AUDIO_VOL_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(f32::to_bits(1.0));
+static AUDIO_RESTORE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+unsafe fn com_method(obj: *mut c_void, slot: usize) -> Option<*const c_void> {
+    if obj.is_null() {
+        return None;
+    }
+    let vtable = *(obj as *const *const *const c_void);
+    if vtable.is_null() {
+        return None;
+    }
+    let method = *vtable.add(slot);
+    (!method.is_null()).then_some(method)
+}
+
+unsafe fn com_release(obj: *mut c_void) {
+    if let Some(m) = com_method(obj, 2) {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(m);
+        release(obj);
+    }
+}
+
+unsafe fn com_query_interface(obj: *mut c_void, iid: &Guid) -> *mut c_void {
+    let Some(m) = com_method(obj, 0) else {
+        return std::ptr::null_mut();
+    };
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+        std::mem::transmute(m);
+    let mut out = std::ptr::null_mut();
+    if qi(obj, iid, &mut out) >= 0 {
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+fn write_audio_restore_marker(vol: f32) {
+    if let Some(path) = AUDIO_RESTORE_PATH.get() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, format!("{vol:.4}\n"));
+    }
+}
+
+fn clear_audio_restore_marker() {
+    if let Some(path) = AUDIO_RESTORE_PATH.get() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Registers `<plugin_dir>/NativeSeries/NativeQuit/audio_restore.txt` and, if a previous
+/// Save & Quit exited before the Volume Mixer level was restored, restores it on a helper thread.
+pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
+    let Some(dir) = plugin_dir else {
+        return;
+    };
+    let path = dir
+        .join("NativeSeries")
+        .join("NativeQuit")
+        .join("audio_restore.txt");
+    let _ = AUDIO_RESTORE_PATH.set(path.clone());
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let target = raw
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.01)
+        .unwrap_or(1.0)
+        .clamp(0.05, 1.0);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::thread::Builder::new()
+        .name("nq-audio-restore".into())
+        .spawn(move || unsafe {
+            // Wait briefly for the game to create its WASAPI audio session on startup.
+            for _ in 0..20 {
+                if apply_process_audio_restore(target) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+}
+
+/// Smoothly fades this process's Windows WASAPI audio sessions down to 0% over ~180 ms
+/// (or restores the original volume if `fade_out == false`) on a helper thread.
+pub fn set_process_audio_faded(fade_out: bool) {
+    if fade_out {
+        if AUDIO_FADED_BY_US.swap(true, Ordering::AcqRel) {
+            return;
+        }
+    } else if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("nq-audio-fade".into())
+        .spawn(move || unsafe {
+            apply_process_audio_fade(fade_out);
+        });
+}
+
+/// Synchronously restores the pre-fade Volume Mixer level (called after the game window
+/// closes so Windows persists the user's real volume instead of 0%).
+fn restore_process_audio_sync() {
+    if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
+    unsafe {
+        let _ = apply_process_audio_restore(target);
+    }
+    clear_audio_restore_marker();
+}
+
+unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32)>, bool) {
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const E_RENDER: u32 = 0;
+    const E_CONSOLE: u32 = 0;
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xBCDE_0395,
+        d2: 0xE52F,
+        d3: 0x467C,
+        d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xA956_64D2,
+        d2: 0x9614,
+        d3: 0x4F35,
+        d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+    const IID_IAUDIO_SESSION_MANAGER2: Guid = Guid {
+        d1: 0x77AA_99A0,
+        d2: 0x1BD6,
+        d3: 0x484F,
+        d4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
+    };
+    const IID_IAUDIO_SESSION_CONTROL2: Guid = Guid {
+        d1: 0xBFB7_FF88,
+        d2: 0x7239,
+        d3: 0x4FC9,
+        d4: [0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D],
+    };
+    const IID_ISIMPLE_AUDIO_VOLUME: Guid = Guid {
+        d1: 0x87CE_5498,
+        d2: 0x68D6,
+        d3: 0x44E5,
+        d4: [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8],
+    };
+
+    let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+    let should_uninit = hr_init >= 0;
+
+    let mut volumes: Vec<(*mut c_void, f32)> = Vec::new();
+    let mut enumerator = std::ptr::null_mut();
+    if CoCreateInstance(
+        &CLSID_MM_DEVICE_ENUMERATOR,
+        std::ptr::null_mut(),
+        CLSCTX_ALL,
+        &IID_IMM_DEVICE_ENUMERATOR,
+        &mut enumerator,
+    ) >= 0
+        && !enumerator.is_null()
+    {
+        if let Some(m) = com_method(enumerator, 4) {
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(m);
+            let mut device = std::ptr::null_mut();
+            if get_default(enumerator, E_RENDER, E_CONSOLE, &mut device) >= 0 && !device.is_null() {
+                if let Some(m) = com_method(device, 3) {
+                    let activate: unsafe extern "system" fn(
+                        *mut c_void,
+                        *const Guid,
+                        u32,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> i32 = std::mem::transmute(m);
+                    let mut mgr = std::ptr::null_mut();
+                    if activate(
+                        device,
+                        &IID_IAUDIO_SESSION_MANAGER2,
+                        CLSCTX_ALL,
+                        std::ptr::null_mut(),
+                        &mut mgr,
+                    ) >= 0
+                        && !mgr.is_null()
+                    {
+                        if let Some(m) = com_method(mgr, 5) {
+                            let get_enum: unsafe extern "system" fn(
+                                *mut c_void,
+                                *mut *mut c_void,
+                            )
+                                -> i32 = std::mem::transmute(m);
+                            let mut session_enum = std::ptr::null_mut();
+                            if get_enum(mgr, &mut session_enum) >= 0 && !session_enum.is_null() {
+                                if let (Some(mc), Some(ms)) =
+                                    (com_method(session_enum, 3), com_method(session_enum, 4))
+                                {
+                                    let get_count: unsafe extern "system" fn(
+                                        *mut c_void,
+                                        *mut i32,
+                                    )
+                                        -> i32 = std::mem::transmute(mc);
+                                    let get_session: unsafe extern "system" fn(
+                                        *mut c_void,
+                                        i32,
+                                        *mut *mut c_void,
+                                    )
+                                        -> i32 = std::mem::transmute(ms);
+                                    let mut count = 0i32;
+                                    let self_pid = GetCurrentProcessId();
+                                    if get_count(session_enum, &mut count) >= 0 {
+                                        for idx in 0..count {
+                                            let mut ctrl = std::ptr::null_mut();
+                                            if get_session(session_enum, idx, &mut ctrl) < 0
+                                                || ctrl.is_null()
+                                            {
+                                                continue;
+                                            }
+                                            let ctrl2 = com_query_interface(
+                                                ctrl,
+                                                &IID_IAUDIO_SESSION_CONTROL2,
+                                            );
+                                            if !ctrl2.is_null() {
+                                                if let Some(mp) = com_method(ctrl2, 14) {
+                                                    let get_pid: unsafe extern "system" fn(
+                                                        *mut c_void,
+                                                        *mut u32,
+                                                    )
+                                                        -> i32 = std::mem::transmute(mp);
+                                                    let mut pid = 0u32;
+                                                    if get_pid(ctrl2, &mut pid) >= 0
+                                                        && pid == self_pid
+                                                    {
+                                                        let vol = com_query_interface(
+                                                            ctrl,
+                                                            &IID_ISIMPLE_AUDIO_VOLUME,
+                                                        );
+                                                        if !vol.is_null() {
+                                                            if let Some(mv) = com_method(vol, 4) {
+                                                                let get_vol: unsafe extern "system" fn(
+                                                                    *mut c_void,
+                                                                    *mut f32,
+                                                                ) -> i32 = std::mem::transmute(mv);
+                                                                let mut cur = 1.0f32;
+                                                                let _ = get_vol(vol, &mut cur);
+                                                                volumes.push((
+                                                                    vol,
+                                                                    cur.clamp(0.0, 1.0),
+                                                                ));
+                                                            } else {
+                                                                com_release(vol);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                com_release(ctrl2);
+                                            }
+                                            com_release(ctrl);
+                                        }
+                                    }
+                                }
+                                com_release(session_enum);
+                            }
+                        }
+                        com_release(mgr);
+                    }
+                }
+                com_release(device);
+            }
+        }
+        com_release(enumerator);
+    }
+
+    (volumes, should_uninit)
+}
+
+unsafe fn apply_process_audio_restore(target: f32) -> bool {
+    let (volumes, should_uninit) = collect_own_audio_volumes();
+    let found = !volumes.is_empty();
+    for (vol, _) in volumes {
+        if let (Some(mv), Some(mm)) = (com_method(vol, 3), com_method(vol, 5)) {
+            let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+                std::mem::transmute(mv);
+            let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+                std::mem::transmute(mm);
+            let _ = set_vol(vol, target.clamp(0.0, 1.0), std::ptr::null());
+            let _ = set_mute(vol, 0, std::ptr::null());
+        }
+        com_release(vol);
+    }
+    if should_uninit {
+        CoUninitialize();
+    }
+    found
+}
+
+unsafe fn apply_process_audio_fade(fade_out: bool) {
+    let (volumes, should_uninit) = collect_own_audio_volumes();
+    if !volumes.is_empty() {
+        if fade_out {
+            if let Some(&(_, first_vol)) = volumes.first() {
+                if first_vol > 0.01 {
+                    SAVED_AUDIO_VOL_BITS.store(first_vol.to_bits(), Ordering::Release);
+                    write_audio_restore_marker(first_vol);
+                }
+            }
+            const STEPS: u32 = 15;
+            for step in 1..=STEPS {
+                let frac = 1.0 - (step as f32 / STEPS as f32);
+                for &(vol, start) in &volumes {
+                    if let Some(mv) = com_method(vol, 3) {
+                        let set_vol: unsafe extern "system" fn(
+                            *mut c_void,
+                            f32,
+                            *const Guid,
+                        ) -> i32 = std::mem::transmute(mv);
+                        let _ = set_vol(vol, (start * frac).clamp(0.0, 1.0), std::ptr::null());
+                    }
+                }
+                if step < STEPS {
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+            }
+        } else {
+            let restore =
+                f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
+            for &(vol, _) in &volumes {
+                if let Some(mv) = com_method(vol, 3) {
+                    let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+                        std::mem::transmute(mv);
+                    let _ = set_vol(vol, restore, std::ptr::null());
+                }
+            }
+            clear_audio_restore_marker();
+        }
+        for (vol, _) in volumes {
+            com_release(vol);
+        }
+    }
+    if should_uninit {
+        CoUninitialize();
     }
 }
 
@@ -747,6 +1366,9 @@ pub fn request_clean_exit() {
                     break;
                 }
             }
+            // Restore the pre-fade Volume Mixer level once the window is gone so Windows
+            // persists the user's real volume instead of 0% for future launches.
+            restore_process_audio_sync();
             std::thread::sleep(Duration::from_millis(EXIT_TEARDOWN_GRACE_MS));
             log::line("NativeQuit: the game did not finish unloading; ending the process");
             // `ExitProcess` runs every loaded DLL's process-detach handler, and the
@@ -770,19 +1392,65 @@ mod tests {
     #[test]
     fn defaults_to_cancel_and_handles_navigation_and_confirm() {
         let mut st = QuitModalState::new();
-        st.open();
+        st.open(false);
         assert_eq!(st.selected, ModalButton::Cancel);
 
         // Confirm (A/Cross/B/Enter) immediately quits.
-        st.apply(ModalAction::Confirm);
+        st.apply(ModalAction::Confirm, 0);
         assert_eq!(st.take_outcome(), ModalOutcome::Quit);
 
         // Cancel (B/Circle/A/Esc) immediately closes without quitting.
-        st.open();
-        st.apply(ModalAction::Left);
+        st.open(false);
+        st.apply(ModalAction::Left, 0);
         assert_eq!(st.selected, ModalButton::Quit);
-        st.apply(ModalAction::Cancel);
+        st.apply(ModalAction::Cancel, 0);
         assert_eq!(st.take_outcome(), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn choices_save_by_default_and_need_a_move_to_quit_without_saving() {
+        let mut st = QuitModalState::new();
+        st.open(true);
+        st.apply(ModalAction::Confirm, 0);
+        assert_eq!(st.take_outcome(), ModalOutcome::Quit);
+
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        assert_eq!(st.take_outcome(), ModalOutcome::None);
+        st.apply(ModalAction::Confirm, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::QuitWithoutSaving);
+
+        // Right never moves focus onto Cancel; it stays on Save and quit.
+        st.open(true);
+        st.apply(ModalAction::Right, 1_000);
+        assert_eq!(st.selected, ModalButton::Quit);
+        st.apply(ModalAction::Confirm, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::Quit);
+
+        // Moving Left then Right returns to Save and quit.
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        assert_eq!(st.selected, ModalButton::QuitWithoutSaving);
+        st.apply(ModalAction::Right, 1_200);
+        assert_eq!(st.selected, ModalButton::Quit);
+
+        // Cancel closes whatever is selected.
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        st.apply(ModalAction::Cancel, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn one_press_reported_twice_moves_once() {
+        let mut st = QuitModalState::new();
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        st.apply(ModalAction::Left, 1_016);
+        assert_eq!(st.selected, ModalButton::QuitWithoutSaving);
+        st.apply(ModalAction::Right, 2_000);
+        st.apply(ModalAction::Right, 2_016);
+        assert_eq!(st.selected, ModalButton::Quit);
     }
 
     #[test]

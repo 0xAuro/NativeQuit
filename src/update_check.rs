@@ -38,6 +38,7 @@ pub enum UpdateNotice {
         target: String,
         required: bool,
     },
+    FeatureSaveBeforeQuit,
 }
 
 impl UpdateNotice {
@@ -51,6 +52,7 @@ impl UpdateNotice {
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => texts.vise_recommended_title.to_string(),
+            UpdateNotice::FeatureSaveBeforeQuit => texts.feature_alert_title.to_string(),
         }
     }
 
@@ -61,6 +63,7 @@ impl UpdateNotice {
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => (0.96, 0.68, 0.22),
+            UpdateNotice::FeatureSaveBeforeQuit => (0.22, 0.78, 0.88),
         }
     }
 
@@ -96,6 +99,10 @@ impl UpdateNotice {
                 ),
                 texts.vise_rec_line2.to_string(),
             ),
+            UpdateNotice::FeatureSaveBeforeQuit => (
+                texts.feature_save_line1.to_string(),
+                texts.feature_save_line2.to_string(),
+            ),
         }
     }
 
@@ -121,6 +128,10 @@ impl UpdateNotice {
             } => crate::lang::fill(
                 texts.vise_rec_hint,
                 &[("{installed}", installed), ("{target}", target)],
+            ),
+            UpdateNotice::FeatureSaveBeforeQuit => format!(
+                "{}. {}.",
+                texts.feature_save_line1, texts.feature_save_line2
             ),
         };
         crate::lang::clamp_bytes(&body, 255)
