@@ -461,4 +461,21 @@ language = en
             "unknown value falls back to following the game"
         );
     }
+
+    #[test]
+    fn malformed_booleans_fall_back_to_defaults_without_corrupting_siblings() {
+        let cfg = parse_config(
+            "check_updates = nope\nwarn_outdated_vise = 42\nskip_confirmation = maybe\nsave_before_quit = false\n",
+        );
+        assert_eq!(
+            cfg,
+            ParsedConfig {
+                check_updates: true,
+                warn_outdated_vise: true,
+                skip_confirmation: false,
+                save_before_quit: false,
+                language: None,
+            }
+        );
+    }
 }

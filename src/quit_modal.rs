@@ -1474,4 +1474,31 @@ mod tests {
         assert!(s3.moved);
         assert!(s3.clicked);
     }
+
+    #[test]
+    fn gamepad_kind_classifies_playstation_nintendo_and_xbox() {
+        use super::GamepadKind;
+        for ps in [4, 5, 6] {
+            assert_eq!(GamepadKind::from_sdl_type(ps), GamepadKind::PlayStation);
+        }
+        for nin in [7, 8, 9, 10] {
+            assert_eq!(GamepadKind::from_sdl_type(nin), GamepadKind::Nintendo);
+        }
+        for xb in [0, 1, 2, 3, 99] {
+            assert_eq!(GamepadKind::from_sdl_type(xb), GamepadKind::Xbox);
+        }
+        assert_eq!(
+            GamepadKind::from_u8(GamepadKind::Xbox as u8),
+            GamepadKind::Xbox
+        );
+        assert_eq!(
+            GamepadKind::from_u8(GamepadKind::PlayStation as u8),
+            GamepadKind::PlayStation
+        );
+        assert_eq!(
+            GamepadKind::from_u8(GamepadKind::Nintendo as u8),
+            GamepadKind::Nintendo
+        );
+        assert_eq!(GamepadKind::from_u8(255), GamepadKind::Xbox);
+    }
 }
