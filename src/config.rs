@@ -65,50 +65,101 @@ fn default_ini() -> String {
     out
 }
 
-/// Returns a new file body with any missing template sections appended (preserving all existing
-/// lines, comments, and values untouched), or `None` when every template key is already present.
-fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
-    let mut present = Vec::new();
-    for raw in existing.trim_start_matches('\u{FEFF}').lines() {
-        let line = raw.split([';', '#']).next().unwrap_or("").trim();
-        let Some((k, _)) = line.split_once('=') else {
-            continue;
-        };
-        present.push(k.trim().to_ascii_lowercase());
+fn key_on_line(raw: &str) -> Option<String> {
+    let line = raw.split([';', '#']).next().unwrap_or("").trim();
+    if line.is_empty() || line.starts_with('[') {
+        return None;
     }
+    let (k, _) = line.split_once('=')?;
+    let k = k.trim();
+    (!k.is_empty()).then(|| k.to_ascii_lowercase())
+}
 
-    let missing: Vec<(&'static str, &'static str)> = INI_TEMPLATE
-        .iter()
-        .copied()
-        .filter(|(key, _)| !present.iter().any(|p| p == key))
+/// Returns a new file body with any missing template sections inserted in canonical template
+/// order (preserving all existing lines, comments, and values untouched), or `None` when every
+/// template key is already present.
+fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
+    let has_bom = existing.starts_with('\u{FEFF}');
+    let body = existing.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
-    if missing.is_empty() {
+
+    if INI_TEMPLATE.iter().all(|(key, _)| {
+        lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*key))
+    }) {
         return None;
     }
 
-    let eol = if existing.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut out = existing.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(eol);
-    }
-    let mut added_keys = Vec::with_capacity(missing.len());
-    for (i, (key, block)) in missing.into_iter().enumerate() {
-        let needs_blank_line = if i == 0 {
-            !out.is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n")
-        } else {
-            true
-        };
-        if needs_blank_line {
-            out.push_str(eol);
+    let mut added_keys = Vec::new();
+    for (tmpl_idx, &(key, block)) in INI_TEMPLATE.iter().enumerate() {
+        if lines.iter().any(|l| key_on_line(l).as_deref() == Some(key)) {
+            continue;
         }
-        out.push_str(&block.replace('\n', eol));
-        out.push_str(eol);
+
+        // Place before the first later template key already present in the file.
+        let anchor_line = INI_TEMPLATE[tmpl_idx + 1..]
+            .iter()
+            .find_map(|(next_key, _)| {
+                lines
+                    .iter()
+                    .position(|l| key_on_line(l).as_deref() == Some(*next_key))
+            });
+
+        let block_lines: Vec<String> = block.lines().map(str::to_string).collect();
+
+        if let Some(mut insert_at) = anchor_line {
+            // Keep contiguous comment lines directly above the anchor key attached to it.
+            while insert_at > 0 {
+                let prev = lines[insert_at - 1].trim();
+                if prev.starts_with(';') || prev.starts_with('#') {
+                    insert_at -= 1;
+                } else {
+                    break;
+                }
+            }
+            // Collapse any blank lines immediately before `insert_at` so there is always at most
+            // one blank line separating the inserted block from what precedes it.
+            while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+                insert_at -= 1;
+                lines.remove(insert_at);
+            }
+            let mut to_insert = Vec::with_capacity(block_lines.len() + 2);
+            if insert_at > 0 {
+                to_insert.push(String::new());
+            }
+            to_insert.extend(block_lines);
+            to_insert.push(String::new());
+            lines.splice(insert_at..insert_at, to_insert);
+        } else {
+            // Belongs at the end: trim extra trailing blank lines so there is cleanly one blank
+            // line before the newly appended section.
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(block_lines);
+        }
         added_keys.push(key);
     }
+
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    out.push_str(&lines.join(eol));
+    out.push_str(eol);
     Some((out, added_keys))
 }
 
@@ -302,7 +353,20 @@ mod tests {
             added,
             vec!["warn_outdated_vise", "save_before_quit", "language"]
         );
-        assert!(updated.starts_with(old));
+        // Existing custom comment and values are preserved, and warn_outdated_vise is inserted
+        // in canonical order between check_updates and skip_confirmation.
+        let pos_check = updated.find("check_updates = false").unwrap();
+        let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
+        let pos_skip = updated.find("skip_confirmation = true").unwrap();
+        let pos_save = updated.find("save_before_quit = true").unwrap();
+        let pos_lang = updated.find("language = auto").unwrap();
+        assert!(updated.starts_with("; custom comment\ncheck_updates = false\n"));
+        assert!(
+            pos_check < pos_warn
+                && pos_warn < pos_skip
+                && pos_skip < pos_save
+                && pos_save < pos_lang
+        );
         let cfg = parse_config(&updated);
         assert!(!cfg.check_updates);
         assert!(cfg.skip_confirmation);
@@ -314,27 +378,46 @@ mod tests {
     }
 
     #[test]
-    fn append_missing_keys_handles_case_insensitivity_and_crlf() {
-        let old = "Check_Updates = false\r\nWARN_OUTDATED_VISE = false\r\nSkip_Confirmation = false\r\nSave_Before_Quit = false\r\n";
-        let (updated, added) = append_missing_keys(old).expect("language should be appended");
-        assert_eq!(added, vec!["language"]);
-        assert!(updated.starts_with(old));
-        assert!(updated.contains("language = auto\r\n"));
-        let cfg = parse_config(&updated);
-        assert!(!cfg.check_updates);
-        assert!(!cfg.warn_outdated_vise);
-        assert!(!cfg.save_before_quit);
+    fn inserts_missing_middle_key_in_exact_template_position() {
+        let without_warn = "\
+; Check GitHub Releases on startup and show a brief in-game toast if a newer version is out.
+; Set to false to disable update checks.
+check_updates = false
+
+; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.
+skip_confirmation = true
+
+; Offer \"Save and quit\" alongside \"Quit without saving\" in the confirmation panel.
+; Confirming \"Save and quit\" triggers the game's autosave and closes the game once it finishes.
+; Set to false to use the classic two-button YES/NO quit-without-saving prompt.
+save_before_quit = false
+
+; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
+; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,
+; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu
+; entry label is applied on the next game start.
+language = en
+";
+        let (updated, added) =
+            append_missing_keys(without_warn).expect("warn_outdated_vise should be inserted");
+        assert_eq!(added, vec!["warn_outdated_vise"]);
+        let expected = default_ini()
+            .replace("check_updates = true", "check_updates = false")
+            .replace("skip_confirmation = false", "skip_confirmation = true")
+            .replace("save_before_quit = true", "save_before_quit = false")
+            .replace("language = auto", "language = en");
+        assert_eq!(updated, expected);
     }
 
     #[test]
-    fn handles_utf8_bom_and_trailing_blank_line() {
-        let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\n\r\n";
+    fn handles_utf8_bom_and_trailing_blank_lines() {
+        let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\n\r\n\r\n";
         let (updated, added) = append_missing_keys(old).expect("only language should be appended");
         assert_eq!(added, vec!["language"]);
-        assert!(updated.starts_with(old));
+        assert!(updated.starts_with("\u{FEFF}check_updates = false\r\n"));
         assert!(
             !updated.contains("\r\n\r\n\r\n"),
-            "should not insert an extra blank line when one is already present"
+            "extra trailing blank lines should be collapsed to one blank line"
         );
         let cfg = parse_config(&updated);
         assert!(!cfg.check_updates);
