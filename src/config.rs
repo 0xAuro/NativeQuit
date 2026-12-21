@@ -77,8 +77,34 @@ fn key_on_line(raw: &str) -> Option<String> {
 
 /// Returns a new file body with any missing template sections inserted in canonical template
 /// order (preserving all existing lines, comments, and values untouched), or `None` when every
-/// template key is already present.
-fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
+/// Explicitly retired keys pruned automatically from outdated `NativeQuit.ini` files.
+/// Unknown/custom user keys not listed here are never removed.
+const DEPRECATED_KEYS: &[&str] = &[];
+
+struct IniSync {
+    text: String,
+    added: Vec<&'static str>,
+    removed: Vec<&'static str>,
+}
+
+fn is_section_divider_comment(trimmed: &str) -> bool {
+    trimmed.starts_with("; ---") || trimmed.starts_with("# ---")
+}
+
+fn collapse_duplicate_blank_lines(lines: &mut Vec<String>) {
+    let mut prev_blank = false;
+    lines.retain(|line| {
+        let blank = line.trim().is_empty();
+        let keep = !(blank && prev_blank);
+        prev_blank = blank;
+        keep
+    });
+}
+
+/// Returns a new file body with any missing template keys inserted in canonical template order
+/// and explicitly deprecated keys pruned (preserving all existing lines, comments, and values
+/// untouched), or `None` when already up to date.
+fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<IniSync> {
     let has_bom = existing.starts_with('\u{FEFF}');
     let body = existing.trim_start_matches('\u{FEFF}');
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
@@ -88,12 +114,50 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
 
-    if INI_TEMPLATE.iter().all(|(key, _)| {
-        lines
+    let any_missing = INI_TEMPLATE.iter().any(|(key, _)| {
+        !lines
             .iter()
             .any(|l| key_on_line(l).as_deref() == Some(*key))
-    }) {
+    });
+    let any_deprecated = deprecated_keys.iter().any(|dep| {
+        lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*dep))
+    });
+    if !any_missing && !any_deprecated {
         return None;
+    }
+
+    let mut removed = Vec::new();
+    for &dep in deprecated_keys {
+        let mut removed_this = false;
+        while let Some(pos) = lines
+            .iter()
+            .position(|l| key_on_line(l).as_deref() == Some(dep))
+        {
+            let mut start = pos;
+            while start > 0 {
+                let prev = lines[start - 1].trim();
+                if (prev.starts_with(';') || prev.starts_with('#'))
+                    && !is_section_divider_comment(prev)
+                {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start == 0 && start < pos {
+                start = pos;
+            }
+            lines.drain(start..=pos);
+            removed_this = true;
+        }
+        if removed_this {
+            removed.push(dep);
+        }
+    }
+    if !removed.is_empty() {
+        collapse_duplicate_blank_lines(&mut lines);
     }
 
     let mut added_keys = Vec::new();
@@ -160,7 +224,17 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
     }
     out.push_str(&lines.join(eol));
     out.push_str(eol);
-    Some((out, added_keys))
+    Some(IniSync {
+        text: out,
+        added: added_keys,
+        removed,
+    })
+}
+
+#[cfg(test)]
+fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
+    let synced = sync_ini_keys(existing, DEPRECATED_KEYS)?;
+    Some((synced.text, synced.added))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,12 +320,20 @@ pub fn init(path: PathBuf) {
     if !path.exists() {
         let _ = std::fs::write(&path, default_ini());
     } else if let Ok(existing) = std::fs::read_to_string(&path) {
-        if let Some((updated, added)) = append_missing_keys(&existing) {
-            if std::fs::write(&path, updated).is_ok() {
-                crate::log::line(&format!(
-                    "NativeQuit: appended missing NativeQuit.ini setting(s): {}",
-                    added.join(", ")
-                ));
+        if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
+            if std::fs::write(&path, synced.text).is_ok() {
+                if !synced.added.is_empty() {
+                    crate::log::line(&format!(
+                        "NativeQuit: appended missing NativeQuit.ini setting(s): {}",
+                        synced.added.join(", ")
+                    ));
+                }
+                if !synced.removed.is_empty() {
+                    crate::log::line(&format!(
+                        "NativeQuit: pruned deprecated NativeQuit.ini setting(s): {}",
+                        synced.removed.join(", ")
+                    ));
+                }
             }
         }
     }
@@ -477,5 +559,24 @@ language = en
                 language: None,
             }
         );
+    }
+
+    #[test]
+    fn sync_ini_keys_prunes_explicitly_deprecated_keys_and_preserves_custom_lines() {
+        use super::sync_ini_keys;
+
+        let mut old = default_ini();
+        old.push_str(
+            "\n; --- Legacy ---\n; Retired toggle comment\nold_toggle = true\n\n; Keep my note\ncustom_note = hello\n",
+        );
+        let synced = sync_ini_keys(&old, &["old_toggle"]).expect("deprecated key should be pruned");
+        assert!(synced.added.is_empty());
+        assert_eq!(synced.removed, vec!["old_toggle"]);
+        assert!(!synced.text.contains("old_toggle"));
+        assert!(!synced.text.contains("Retired toggle comment"));
+        assert!(synced.text.contains("; --- Legacy ---"));
+        assert!(synced.text.contains("custom_note = hello"));
+        assert!(!synced.text.contains("\n\n\n"));
+        assert!(sync_ini_keys(&synced.text, &["old_toggle"]).is_none());
     }
 }
