@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4](https://github.com/0xAuro/NativeQuit/compare/v0.2.3...v0.2.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* detect hidden and borderless game windows on quit ([#23](https://github.com/0xAuro/NativeQuit/issues/23)) ([7cee6d1](https://github.com/0xAuro/NativeQuit/commit/7cee6d1150747a9c5d089493dd1f4d669722cd6f))
+
 ## [0.2.3] - 2026-12-20
 
 ### Added
