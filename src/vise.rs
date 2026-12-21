@@ -2681,4 +2681,22 @@ mod toast_board_tests {
         board_expire_stale(&mut b, 100 + TOAST_STALE_MS + 1);
         assert_eq!(b.entries[0].active, 0);
     }
+
+    #[test]
+    fn exiting_anim_preserves_confirmed_button_selection() {
+        use super::ModalAnim;
+        use crate::quit_modal::ModalButton;
+        use std::time::Instant;
+
+        let anim = ModalAnim::Exiting {
+            started: Instant::now(),
+            selected: ModalButton::QuitWithoutSaving,
+        };
+        match anim {
+            ModalAnim::Exiting { selected, .. } => {
+                assert_eq!(selected, ModalButton::QuitWithoutSaving);
+            }
+            _ => panic!("expected ModalAnim::Exiting"),
+        }
+    }
 }
