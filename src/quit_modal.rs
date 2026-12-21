@@ -52,6 +52,8 @@ const SDL_AXIS_LEFTX: i32 = 0;
 pub enum ModalButton {
     Cancel,
     Quit,
+    /// Only offered next to a `Quit` that saves first.
+    QuitWithoutSaving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,41 +69,76 @@ pub enum ModalOutcome {
     None,
     Close,
     Quit,
+    QuitWithoutSaving,
 }
+
+/// The host's key events and the keyboard poller both report the same press.
+const SAME_MOVE_MS: u64 = 90;
 
 #[derive(Clone, Copy, Debug)]
 pub struct QuitModalState {
     pub selected: ModalButton,
+    /// The panel offers save and quit, quit without saving, and cancel. Accept then takes
+    /// the selected choice. Otherwise it is a yes or no question.
+    pub choices: bool,
     pending_outcome: ModalOutcome,
+    last_move: Option<(ModalAction, u64)>,
 }
 
 impl QuitModalState {
     pub const fn new() -> Self {
         Self {
             selected: ModalButton::Cancel,
+            choices: false,
             pending_outcome: ModalOutcome::None,
+            last_move: None,
         }
     }
 
-    pub fn open(&mut self) {
-        self.selected = ModalButton::Cancel;
-        self.pending_outcome = ModalOutcome::None;
+    pub fn open(&mut self, choices: bool) {
+        *self = Self::new();
+        self.choices = choices;
+        if choices {
+            self.selected = ModalButton::Quit;
+        }
     }
 
-    pub fn apply(&mut self, action: ModalAction) {
+    pub fn apply(&mut self, action: ModalAction, now_ms: u64) {
         match action {
+            ModalAction::Left | ModalAction::Right if self.choices => self.step(action, now_ms),
             // Direct native confirmation: Accept (A/Cross/B/Enter) quits, Cancel (B/Circle/A/Esc) closes.
             ModalAction::Left => self.selected = ModalButton::Quit,
             ModalAction::Right => self.selected = ModalButton::Cancel,
-            ModalAction::Confirm => {
-                self.selected = ModalButton::Quit;
-                self.pending_outcome = ModalOutcome::Quit;
-            }
-            ModalAction::Cancel => {
-                self.selected = ModalButton::Cancel;
-                self.pending_outcome = ModalOutcome::Close;
+            ModalAction::Confirm if self.choices => self.choose(self.selected),
+            ModalAction::Confirm => self.choose(ModalButton::Quit),
+            ModalAction::Cancel => self.choose(ModalButton::Cancel),
+        }
+    }
+
+    /// Takes a choice directly, as a mouse click does.
+    pub fn choose(&mut self, button: ModalButton) {
+        self.selected = button;
+        self.pending_outcome = match button {
+            ModalButton::Cancel => ModalOutcome::Close,
+            ModalButton::Quit => ModalOutcome::Quit,
+            ModalButton::QuitWithoutSaving => ModalOutcome::QuitWithoutSaving,
+        };
+    }
+
+    /// On screen, from left to right: quit without saving, save and quit, cancel.
+    fn step(&mut self, action: ModalAction, now_ms: u64) {
+        if let Some((last, at)) = self.last_move {
+            if last == action && now_ms.saturating_sub(at) < SAME_MOVE_MS {
+                return;
             }
         }
+        self.last_move = Some((action, now_ms));
+        self.selected = match (action, self.selected) {
+            (ModalAction::Left, ModalButton::Cancel) => ModalButton::Quit,
+            (ModalAction::Left, _) => ModalButton::QuitWithoutSaving,
+            (_, ModalButton::QuitWithoutSaving) => ModalButton::Quit,
+            _ => ModalButton::Cancel,
+        };
     }
 
     pub fn take_outcome(&mut self) -> ModalOutcome {
@@ -821,19 +858,58 @@ mod tests {
     #[test]
     fn defaults_to_cancel_and_handles_navigation_and_confirm() {
         let mut st = QuitModalState::new();
-        st.open();
+        st.open(false);
         assert_eq!(st.selected, ModalButton::Cancel);
 
         // Confirm (A/Cross/B/Enter) immediately quits.
-        st.apply(ModalAction::Confirm);
+        st.apply(ModalAction::Confirm, 0);
         assert_eq!(st.take_outcome(), ModalOutcome::Quit);
 
         // Cancel (B/Circle/A/Esc) immediately closes without quitting.
-        st.open();
-        st.apply(ModalAction::Left);
+        st.open(false);
+        st.apply(ModalAction::Left, 0);
         assert_eq!(st.selected, ModalButton::Quit);
-        st.apply(ModalAction::Cancel);
+        st.apply(ModalAction::Cancel, 0);
         assert_eq!(st.take_outcome(), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn choices_save_by_default_and_need_a_move_to_quit_without_saving() {
+        let mut st = QuitModalState::new();
+        st.open(true);
+        st.apply(ModalAction::Confirm, 0);
+        assert_eq!(st.take_outcome(), ModalOutcome::Quit);
+
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        assert_eq!(st.take_outcome(), ModalOutcome::None);
+        st.apply(ModalAction::Confirm, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::QuitWithoutSaving);
+
+        st.open(true);
+        st.apply(ModalAction::Right, 1_000);
+        st.apply(ModalAction::Confirm, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+
+        // Cancel closes whatever is selected.
+        st.open(true);
+        st.apply(ModalAction::Left, 1_000);
+        st.apply(ModalAction::Cancel, 1_010);
+        assert_eq!(st.take_outcome(), ModalOutcome::Close);
+    }
+
+    #[test]
+    fn one_press_reported_twice_moves_once() {
+        let mut st = QuitModalState::new();
+        st.open(true);
+        st.apply(ModalAction::Right, 1_000);
+        assert_eq!(st.selected, ModalButton::Cancel);
+        st.apply(ModalAction::Left, 2_000);
+        st.apply(ModalAction::Left, 2_016);
+        assert_eq!(st.selected, ModalButton::Quit);
+        st.apply(ModalAction::Left, 2_200);
+        st.apply(ModalAction::Left, 2_400);
+        assert_eq!(st.selected, ModalButton::QuitWithoutSaving);
     }
 
     #[test]

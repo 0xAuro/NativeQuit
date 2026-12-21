@@ -38,6 +38,7 @@ const VISE_LOG_WARN: i32 = 3;
 const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
+const VISE_KEY_MOD_REPEAT: u32 = 1 << 3;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
 const VISE_GRADIENT_HORIZONTAL: i32 = 0;
@@ -697,7 +698,10 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         quit_modal::request_clean_exit();
         return 1;
     }
-    MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner()).open();
+    MODAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open(saves);
     PAD_POLLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -747,8 +751,8 @@ unsafe extern "C" fn on_pause_command(
     }
 }
 
-unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, _modifiers: u32) {
-    if down == 0 || !MODAL_OPEN.load(Ordering::Acquire) {
+unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
+    if down == 0 || modifiers & VISE_KEY_MOD_REPEAT != 0 || !MODAL_OPEN.load(Ordering::Acquire) {
         return;
     }
     INPUT_IS_GAMEPAD.store(false, Ordering::Release);
@@ -760,7 +764,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, _modifi
         MODAL_STATE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .apply(action);
+            .apply(action, monotonic_ms());
     }
 }
 
@@ -835,6 +839,64 @@ unsafe fn draw_fading_rule(
     }
 }
 
+struct Choice {
+    button: ModalButton,
+    label: &'static str,
+    x: f32,
+    w: f32,
+}
+
+/// Places the three choices from left to right, ending at `right`. Each keeps room for a
+/// button icon, so nothing moves when the selection does.
+unsafe fn layout_choices(draw: &ViseDrawApi, right: f32, scale: f32) -> [Choice; 3] {
+    let strings = crate::lang::strings();
+    let mut end = right;
+    let mut place = |button, label: &'static str| {
+        let w = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * scale) } + 72.0 * scale;
+        let x = end - w;
+        end = x - 12.0 * scale;
+        Choice {
+            button,
+            label,
+            x,
+            w,
+        }
+    };
+    let cancel = place(ModalButton::Cancel, strings.cancel);
+    let save = place(ModalButton::Quit, strings.save_and_quit);
+    let plain = place(ModalButton::QuitWithoutSaving, strings.quit_without_saving);
+    [plain, save, cancel]
+}
+
+unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f32) -> f32 {
+    let (mut w, mut h) = (0.0f32, 0.0f32);
+    let min_size =
+        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    let sized = if (draw.size as usize) >= min_size {
+        draw.measure_text_px
+    } else {
+        None
+    };
+    unsafe {
+        match sized {
+            Some(f) => f(
+                draw.ctx,
+                static_view(label),
+                size_px.round(),
+                VISE_FONT_BOLD,
+                &mut w,
+                &mut h,
+            ),
+            None => {
+                (draw.measure_text)(draw.ctx, static_view(label), size_px / 16.0, &mut w, &mut h)
+            }
+        }
+    }
+    w
+}
+
+const PROMPT_LABEL_PX: f32 = 23.0;
+
 /// Draws a native bottom-sheet confirmation prompt (`LABEL [ICON]`) using real embedded
 /// Kenney/@thyaguster button icons (falling back to a crisp badge on VISE < ABI 1.10).
 #[allow(clippy::too_many_arguments)]
@@ -845,7 +907,7 @@ unsafe fn draw_modal_prompt(
     w: f32,
     h: f32,
     label: &'static str,
-    icon: IconId,
+    icon: Option<IconId>,
     fallback_key: &'static str,
     is_circle: bool,
     hovered: bool,
@@ -877,7 +939,7 @@ unsafe fn draw_modal_prompt(
     let icon_sz = (36.0 * scale).round();
     let icon_x = (rx + rw - icon_sz - 10.0 * scale).round();
     let icon_y = (ry + (rh - icon_sz) * 0.5).round();
-    let label_size = 23.0 * scale;
+    let label_size = PROMPT_LABEL_PX * scale;
     let label_x = icon_x - 10.0 * scale;
     let label_y = ry + (rh - label_size) * 0.5 - 1.0 * scale;
 
@@ -895,6 +957,9 @@ unsafe fn draw_modal_prompt(
             (if hovered { 1.0 } else { 0.92 }) * alpha,
             VISE_TEXT_ALIGN_RIGHT,
         );
+        let Some(icon) = icon else {
+            return;
+        };
         if !try_draw_icon(
             draw,
             icon,
@@ -992,6 +1057,16 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let no_x = vw - margin_x - opt_w;
     let yes_x = no_x - opt_gap - opt_w;
 
+    let offers_choices = MODAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .choices;
+    let choices = if offers_choices {
+        Vec::from(unsafe { layout_choices(draw, vw - margin_x, scale) })
+    } else {
+        Vec::new()
+    };
+
     let mut selected = ModalButton::Cancel;
     let mut hover_yes = false;
     let mut hover_no = false;
@@ -1014,21 +1089,35 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         }
 
         let mut st = MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = monotonic_ms();
         for act in pad_actions.into_iter().chain(key_actions) {
-            st.apply(act);
+            st.apply(act, now);
         }
         if let Some(m) = mouse {
             if m.moved || m.clicked {
                 INPUT_IS_GAMEPAD.store(false, Ordering::Release);
             }
-            hover_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
-            hover_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
             let above_sheet = m.y < base_panel_y;
-            if m.clicked {
+            let hovered = choices
+                .iter()
+                .find(|c| hit(m.x, m.y, c.x, opt_y, c.w, opt_h))
+                .map(|c| c.button);
+            if st.choices {
+                match hovered {
+                    Some(button) if m.clicked => st.choose(button),
+                    Some(button) if m.moved => st.selected = button,
+                    None if m.clicked && above_sheet => st.choose(ModalButton::Cancel),
+                    _ => {}
+                }
+            } else {
+                hover_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
+                hover_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
+            }
+            if m.clicked && !st.choices {
                 if hover_yes {
-                    st.apply(quit_modal::ModalAction::Confirm);
+                    st.choose(ModalButton::Quit);
                 } else if hover_no || above_sheet {
-                    st.apply(quit_modal::ModalAction::Cancel);
+                    st.choose(ModalButton::Cancel);
                 }
             }
         }
@@ -1037,6 +1126,10 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             ModalOutcome::None => {}
             ModalOutcome::Close => trigger_close = true,
             ModalOutcome::Quit => trigger_quit = true,
+            ModalOutcome::QuitWithoutSaving => {
+                MODAL_SAVES.store(false, Ordering::Release);
+                trigger_quit = true;
+            }
         }
     }
 
@@ -1106,12 +1199,19 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         None if exiting_elapsed.is_some() && saves => 1.0,
         None => 0.38 * alpha,
     };
+    // With `save_before_quit` the panel already says what happens: it stays as it is until the
+    // window closes, without the large closing message.
+    let quiet_exit = exiting_elapsed.is_some() && config::save_before_quit_enabled();
     let strings = crate::lang::strings();
     let body = match saving_elapsed {
         Some(_) if save_notice == Notice::ClosePauseMenu => strings.save_close_pause,
         Some(_) => strings.saving,
-        None if exiting_elapsed.is_some() && saves => "",
-        None if saves => strings.save_body,
+        None if exiting_elapsed.is_some() && saves => strings.saving,
+        None if offers_choices && exiting_elapsed.is_none() => match render_selected {
+            ModalButton::Quit => strings.save_body,
+            ModalButton::QuitWithoutSaving => strings.modal_body,
+            ModalButton::Cancel => "",
+        },
         None => strings.modal_body,
     };
 
@@ -1195,7 +1295,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
 
-        if saving_elapsed.is_none() && !(exiting_elapsed.is_some() && saves) {
+        if saving_elapsed.is_none() && !quiet_exit {
             // Bottom-right native prompts with real auto-detected button icons
             let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
             let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
@@ -1211,38 +1311,67 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             } else {
                 (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
             };
-            let _ = render_selected;
-            draw_modal_prompt(
-                draw,
-                yes_x,
-                draw_opt_y,
-                opt_w,
-                opt_h,
-                crate::lang::strings().yes,
-                yes_icon,
-                yes_key,
-                is_pad,
-                hover_yes,
-                scale,
-                alpha,
-            );
-            draw_modal_prompt(
-                draw,
-                no_x,
-                draw_opt_y,
-                opt_w,
-                opt_h,
-                crate::lang::strings().no,
-                no_icon,
-                no_key,
-                is_pad,
-                hover_no,
-                scale,
-                alpha,
-            );
+            for c in &choices {
+                let focused = c.button == render_selected;
+                if focused {
+                    (draw.draw_rect)(
+                        draw.ctx,
+                        c.x.round(),
+                        (draw_opt_y + opt_h).round(),
+                        c.w.round(),
+                        (3.0 * scale).round(),
+                        0.94,
+                        0.43,
+                        0.63,
+                        alpha,
+                        0.0,
+                    );
+                }
+                let (icon, key) = if c.button == ModalButton::Cancel {
+                    (Some(no_icon), no_key)
+                } else if focused {
+                    (Some(yes_icon), yes_key)
+                } else {
+                    (None, "")
+                };
+                draw_modal_prompt(
+                    draw, c.x, draw_opt_y, c.w, opt_h, c.label, icon, key, is_pad, focused, scale,
+                    alpha,
+                );
+            }
+            if !offers_choices {
+                draw_modal_prompt(
+                    draw,
+                    yes_x,
+                    draw_opt_y,
+                    opt_w,
+                    opt_h,
+                    crate::lang::strings().yes,
+                    Some(yes_icon),
+                    yes_key,
+                    is_pad,
+                    hover_yes,
+                    scale,
+                    alpha,
+                );
+                draw_modal_prompt(
+                    draw,
+                    no_x,
+                    draw_opt_y,
+                    opt_w,
+                    opt_h,
+                    crate::lang::strings().no,
+                    Some(no_icon),
+                    no_key,
+                    is_pad,
+                    hover_no,
+                    scale,
+                    alpha,
+                );
+            }
         }
 
-        if let Some(elapsed) = exiting_elapsed {
+        if let Some(elapsed) = exiting_elapsed.filter(|_| !quiet_exit) {
             let dim_t = ease_out_cubic(elapsed / 0.22);
             (draw.draw_rect)(
                 draw.ctx,
