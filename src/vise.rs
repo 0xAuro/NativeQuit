@@ -357,6 +357,8 @@ enum ModalAnim {
         started: Instant,
         selected: ModalButton,
     },
+    /// The panel stays up, without its prompts, while `save_flow` runs behind it.
+    Saving(Instant),
     Exiting(Instant),
 }
 
@@ -525,10 +527,13 @@ fn start_modal_close(selected: ModalButton) {
     };
 }
 
-/// Hides the panel, hands the pause page back, and starts the save sequence.
+/// Keeps the panel on screen, hands the pause page back so the Pause Menu can close behind
+/// it, and starts the save sequence.
 fn start_save_then_quit() {
-    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
-    close_modal_now();
+    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Saving(Instant::now());
+    MODAL_OPEN.store(false, Ordering::Release);
+    MODAL_VISIBLE.store(true, Ordering::Release);
+    release_pause_page_to_host();
     log::line("NativeQuit: saving before quitting");
     SAVE_FLOW
         .lock()
@@ -558,6 +563,14 @@ fn call_native(hash: u64) -> Option<u64> {
     };
     let status = unsafe { invoke((*host).ctx, hash, &mut call) };
     (status == VISE_OK && call.return_count >= 1).then_some(call.returns[0])
+}
+
+/// The panel is only showing the progress of a save: it takes no input.
+fn is_saving_panel() -> bool {
+    matches!(
+        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()),
+        ModalAnim::Saving(_)
+    )
 }
 
 fn log_save_notice(before: Notice, after: Notice) {
@@ -590,7 +603,7 @@ fn tick_save_flow() {
 }
 
 /// Frame side of the save sequence: leaves the Pause Menu, quits when the save is written,
-/// and draws what is going on.
+/// and says so when the game could not be saved. The panel shows the progress.
 unsafe fn draw_and_update_save(draw: &ViseDrawApi) {
     let (action, notice) = {
         let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -615,20 +628,21 @@ unsafe fn draw_and_update_save(draw: &ViseDrawApi) {
             return;
         }
     }
-    let strings = crate::lang::strings();
-    let (text, size) = match notice {
-        Notice::None => return,
-        Notice::Saving => (strings.saving, 30.0),
-        Notice::ClosePauseMenu => (strings.save_close_pause, 26.0),
-        Notice::Failed => (strings.save_failed, 22.0),
-    };
+    if notice != Notice::Failed {
+        return;
+    }
+    if is_saving_panel() {
+        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+        MODAL_VISIBLE.store(false, Ordering::Release);
+    }
+    let text = crate::lang::strings().save_failed;
     let vw = draw.viewport_width;
     let vh = draw.viewport_height;
     if vw < 320.0 || vh < 240.0 {
         return;
     }
     let scale = (vh / 1080.0).clamp(0.75, 1.65);
-    let size = size * scale;
+    let size = 22.0 * scale;
     let band_h = (size + 36.0 * scale).round();
     let band_y = (vh * 0.80).round();
     unsafe {
@@ -725,7 +739,8 @@ unsafe extern "C" fn on_pause_command(
     _entry: ViseHandle,
     _cmd: *const VisePauseCommand,
 ) -> i32 {
-    if MODAL_VISIBLE.load(Ordering::Acquire) {
+    // While saving, the Esc press that closes the Pause Menu has to reach the game.
+    if MODAL_VISIBLE.load(Ordering::Acquire) && !is_saving_panel() {
         1
     } else {
         0
@@ -1027,9 +1042,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
     if trigger_quit && MODAL_SAVES.load(Ordering::Acquire) {
         start_save_then_quit();
-        return;
-    }
-    if trigger_quit {
+    } else if trigger_quit {
         QUITTING.store(true, Ordering::Release);
         MODAL_OPEN.store(false, Ordering::Release);
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting(Instant::now());
@@ -1038,6 +1051,9 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         start_modal_close(selected);
     }
 
+    let saves = MODAL_SAVES.load(Ordering::Acquire);
+    let save_notice = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner()).notice();
+    let mut saving_elapsed = None;
     let (alpha, slide_y, render_selected, exiting_elapsed) = {
         let mut anim = MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
         match *anim {
@@ -1066,6 +1082,10 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 let p = 1.0 - ease_out_cubic(t);
                 (p, (1.0 - p) * 20.0 * scale, snap, None)
             }
+            ModalAnim::Saving(started) => {
+                saving_elapsed = Some(started.elapsed().as_secs_f32());
+                (1.0, 0.0, ModalButton::Quit, None)
+            }
             ModalAnim::Exiting(started) => (
                 1.0,
                 0.0,
@@ -1077,6 +1097,23 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
     let panel_y = (base_panel_y + slide_y).round();
     let draw_opt_y = opt_y + slide_y;
+
+    // The game runs for a moment while it saves. Cover it before the Pause Menu closes, so
+    // only the panel is seen, but leave the menu visible if the player has to close it.
+    let scrim_alpha = match saving_elapsed {
+        Some(_) if save_notice == Notice::ClosePauseMenu => 0.38,
+        Some(elapsed) => 0.38 + 0.62 * ease_out_cubic(elapsed / 0.22),
+        None if exiting_elapsed.is_some() && saves => 1.0,
+        None => 0.38 * alpha,
+    };
+    let strings = crate::lang::strings();
+    let body = match saving_elapsed {
+        Some(_) if save_notice == Notice::ClosePauseMenu => strings.save_close_pause,
+        Some(_) => strings.saving,
+        None if exiting_elapsed.is_some() && saves => "",
+        None if saves => strings.save_body,
+        None => strings.modal_body,
+    };
 
     unsafe {
         // Subtle dim scrim above the bottom sheet so the Pause Menu remains visible behind it.
@@ -1090,7 +1127,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 0.03,
                 0.03,
                 0.06,
-                0.38 * alpha,
+                scrim_alpha,
                 0.0,
             );
         }
@@ -1148,11 +1185,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             margin_x,
             panel_y + 132.0 * scale,
-            static_view(if MODAL_SAVES.load(Ordering::Acquire) {
-                crate::lang::strings().save_body
-            } else {
-                crate::lang::strings().modal_body
-            }),
+            static_view(body),
             24.0 * scale,
             VISE_FONT_REGULAR,
             0.86,
@@ -1162,48 +1195,52 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             VISE_TEXT_ALIGN_LEFT,
         );
 
-        // Bottom-right native prompts with real auto-detected button icons
-        let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-        let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
-            match quit_modal::last_gamepad_kind() {
-                quit_modal::GamepadKind::PlayStation => {
-                    (IconId::PsCross, "X", IconId::PsCircle, "O")
+        if saving_elapsed.is_none() && !(exiting_elapsed.is_some() && saves) {
+            // Bottom-right native prompts with real auto-detected button icons
+            let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+            let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
+                match quit_modal::last_gamepad_kind() {
+                    quit_modal::GamepadKind::PlayStation => {
+                        (IconId::PsCross, "X", IconId::PsCircle, "O")
+                    }
+                    quit_modal::GamepadKind::Nintendo => {
+                        (IconId::SwitchB, "B", IconId::SwitchA, "A")
+                    }
+                    quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
                 }
-                quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
-                quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
-            }
-        } else {
-            (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
-        };
-        let _ = render_selected;
-        draw_modal_prompt(
-            draw,
-            yes_x,
-            draw_opt_y,
-            opt_w,
-            opt_h,
-            crate::lang::strings().yes,
-            yes_icon,
-            yes_key,
-            is_pad,
-            hover_yes,
-            scale,
-            alpha,
-        );
-        draw_modal_prompt(
-            draw,
-            no_x,
-            draw_opt_y,
-            opt_w,
-            opt_h,
-            crate::lang::strings().no,
-            no_icon,
-            no_key,
-            is_pad,
-            hover_no,
-            scale,
-            alpha,
-        );
+            } else {
+                (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+            };
+            let _ = render_selected;
+            draw_modal_prompt(
+                draw,
+                yes_x,
+                draw_opt_y,
+                opt_w,
+                opt_h,
+                crate::lang::strings().yes,
+                yes_icon,
+                yes_key,
+                is_pad,
+                hover_yes,
+                scale,
+                alpha,
+            );
+            draw_modal_prompt(
+                draw,
+                no_x,
+                draw_opt_y,
+                opt_w,
+                opt_h,
+                crate::lang::strings().no,
+                no_icon,
+                no_key,
+                is_pad,
+                hover_no,
+                scale,
+                alpha,
+            );
+        }
 
         if let Some(elapsed) = exiting_elapsed {
             let dim_t = ease_out_cubic(elapsed / 0.22);
@@ -1896,7 +1933,10 @@ fn maybe_sync_language() {
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
     tick_save_flow();
-    if MODAL_VISIBLE.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) {
+    if MODAL_VISIBLE.load(Ordering::Acquire)
+        && !QUITTING.load(Ordering::Acquire)
+        && !is_saving_panel()
+    {
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
         close_modal_now();
     }
