@@ -38,7 +38,11 @@ pub enum UpdateNotice {
         target: String,
         required: bool,
     },
-    FeatureSaveBeforeQuit,
+    FeatureAlert {
+        title: String,
+        line1: String,
+        line2: String,
+    },
 }
 
 impl UpdateNotice {
@@ -52,7 +56,7 @@ impl UpdateNotice {
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => texts.vise_recommended_title.to_string(),
-            UpdateNotice::FeatureSaveBeforeQuit => texts.feature_alert_title.to_string(),
+            UpdateNotice::FeatureAlert { title, .. } => title.clone(),
         }
     }
 
@@ -63,7 +67,7 @@ impl UpdateNotice {
             UpdateNotice::OutdatedVise {
                 required: false, ..
             } => (0.96, 0.68, 0.22),
-            UpdateNotice::FeatureSaveBeforeQuit => (0.22, 0.78, 0.88),
+            UpdateNotice::FeatureAlert { .. } => (0.22, 0.78, 0.88),
         }
     }
 
@@ -99,10 +103,7 @@ impl UpdateNotice {
                 ),
                 texts.vise_rec_line2.to_string(),
             ),
-            UpdateNotice::FeatureSaveBeforeQuit => (
-                texts.feature_save_line1.to_string(),
-                texts.feature_save_line2.to_string(),
-            ),
+            UpdateNotice::FeatureAlert { line1, line2, .. } => (line1.clone(), line2.clone()),
         }
     }
 
@@ -129,10 +130,7 @@ impl UpdateNotice {
                 texts.vise_rec_hint,
                 &[("{installed}", installed), ("{target}", target)],
             ),
-            UpdateNotice::FeatureSaveBeforeQuit => format!(
-                "{}. {}.",
-                texts.feature_save_line1, texts.feature_save_line2
-            ),
+            UpdateNotice::FeatureAlert { line1, line2, .. } => format!("{line1}. {line2}."),
         };
         crate::lang::clamp_bytes(&body, 255)
     }
