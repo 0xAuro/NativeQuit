@@ -69,7 +69,7 @@ fn default_ini() -> String {
 /// lines, comments, and values untouched), or `None` when every template key is already present.
 fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
     let mut present = Vec::new();
-    for raw in existing.lines() {
+    for raw in existing.trim_start_matches('\u{FEFF}').lines() {
         let line = raw.split([';', '#']).next().unwrap_or("").trim();
         let Some((k, _)) = line.split_once('=') else {
             continue;
@@ -96,8 +96,13 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
         out.push_str(eol);
     }
     let mut added_keys = Vec::with_capacity(missing.len());
-    for (key, block) in missing {
-        if !out.is_empty() {
+    for (i, (key, block)) in missing.into_iter().enumerate() {
+        let needs_blank_line = if i == 0 {
+            !out.is_empty() && !out.ends_with("\n\n") && !out.ends_with("\r\n\r\n")
+        } else {
+            true
+        };
+        if needs_blank_line {
             out.push_str(eol);
         }
         out.push_str(&block.replace('\n', eol));
@@ -143,7 +148,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         save_before_quit: true,
         language: None,
     };
-    for raw in text.lines() {
+    for raw in text.trim_start_matches('\u{FEFF}').lines() {
         let line = raw.split([';', '#']).next().unwrap_or("").trim();
         let Some((k, v)) = line.split_once('=') else {
             continue;
@@ -319,6 +324,23 @@ mod tests {
         assert!(!cfg.check_updates);
         assert!(!cfg.warn_outdated_vise);
         assert!(!cfg.save_before_quit);
+    }
+
+    #[test]
+    fn handles_utf8_bom_and_trailing_blank_line() {
+        let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\n\r\n";
+        let (updated, added) = append_missing_keys(old).expect("only language should be appended");
+        assert_eq!(added, vec!["language"]);
+        assert!(updated.starts_with(old));
+        assert!(
+            !updated.contains("\r\n\r\n\r\n"),
+            "should not insert an extra blank line when one is already present"
+        );
+        let cfg = parse_config(&updated);
+        assert!(!cfg.check_updates);
+        assert!(!cfg.warn_outdated_vise);
+        assert!(!cfg.save_before_quit);
+        assert!(append_missing_keys(&updated).is_none());
     }
 
     #[test]
