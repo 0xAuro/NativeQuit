@@ -90,7 +90,13 @@ pub fn record_seen(path: &Path, feature_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let needs_leading_nl = fs::read(path)
+        .ok()
+        .is_some_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    if needs_leading_nl {
+        file.write_all(b"\n")?;
+    }
     writeln!(file, "{feature_id}")?;
     Ok(())
 }
@@ -129,24 +135,24 @@ fn prepare_queue(
     // `seen_features.txt` is the sole source of truth for new vs returning users.
     // On first startup when it does not exist yet, create it immediately (even if empty) and
     // silently seed all current features unless marked `bypass_fresh_baseline`.
-    if !path.exists() {
+    let mut queue = if !path.exists() {
         ensure_state_file_exists(path);
-        let mut queue = VecDeque::new();
+        let mut q = VecDeque::new();
         for feat in features {
             if feat.bypass_fresh_baseline {
                 if (feat.is_applicable)() {
-                    queue.push_back(feat);
+                    q.push_back(feat);
                 }
             } else {
                 let _ = record_seen(path, feat.id);
             }
         }
-        return queue;
-    }
+        q
+    } else {
+        collect_unseen(path, features)
+    };
 
-    let mut queue = collect_unseen(path, features);
-    // For returning users who skipped multiple releases, keep only the latest MAX_UNSEEN_ALERTS
-    // and silently retire older unseen entries.
+    // Keep at most MAX_UNSEEN_ALERTS and silently retire any older unseen entries.
     while queue.len() > MAX_UNSEEN_ALERTS {
         if let Some(older) = queue.pop_front() {
             let _ = record_seen(path, older.id);
@@ -305,6 +311,13 @@ mod tests {
         assert!(is_seen(&path, FEATURE_SAVE_BEFORE_QUIT));
         let contents = fs::read_to_string(&path).unwrap();
         assert_eq!(contents.lines().count(), 2);
+
+        // Appending to a hand-edited file without a trailing newline must start on a new line.
+        let no_nl = root.join("no_nl.txt");
+        fs::write(&no_nl, "manual_entry").unwrap();
+        record_seen(&no_nl, "next_entry").unwrap();
+        assert!(is_seen(&no_nl, "manual_entry"));
+        assert!(is_seen(&no_nl, "next_entry"));
 
         let _ = fs::remove_dir_all(&root);
     }
