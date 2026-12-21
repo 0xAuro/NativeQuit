@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/0xAuro/NativeQuit/compare/v0.2.4...v0.3.0) (2026-12-21)
+
+
+### Features
+
+* add fresh-install silent baseline and max unseen feature alert cap ([#39](https://github.com/0xAuro/NativeQuit/issues/39)) ([1f77e6f](https://github.com/0xAuro/NativeQuit/commit/1f77e6f79f78a270fb0f9da0f26f857c61b56c69))
+* append missing template keys to outdated NativeQuit.ini ([#35](https://github.com/0xAuro/NativeQuit/issues/35)) ([110c259](https://github.com/0xAuro/NativeQuit/commit/110c25931f1ecdb9775e90d2d879daf3ea097f5b))
+* save before quitting by default ([#33](https://github.com/0xAuro/NativeQuit/issues/33)) ([3ba2c61](https://github.com/0xAuro/NativeQuit/commit/3ba2c610eac117e62b0b1c385cef07d8addc0bb0))
+
+
+### Bug Fixes
+
+* cap cross-mod toasts at 4 slots and defer overflow ([#37](https://github.com/0xAuro/NativeQuit/issues/37)) ([d642fa1](https://github.com/0xAuro/NativeQuit/commit/d642fa1427e69beb9ddde70ea9d2743feba792f7))
+* insert missing INI keys in template order and trim extra blank lines ([#38](https://github.com/0xAuro/NativeQuit/issues/38)) ([0cd3538](https://github.com/0xAuro/NativeQuit/commit/0cd3538d96db37cfca206105ffc6e546f35d395c))
+
 ## [0.2.4](https://github.com/0xAuro/NativeQuit/compare/v0.2.3...v0.2.4) (2026-12-21)
 
 
