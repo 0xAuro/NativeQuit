@@ -19,27 +19,93 @@ struct WatchedIni {
 
 static WATCH: Mutex<Option<WatchedIni>> = Mutex::new(None);
 
-const DEFAULT_INI: &str = "\
-; Check GitHub Releases on startup and show a brief in-game toast if a newer version is out.\n\
+const INI_TEMPLATE: &[(&str, &str)] = &[
+    (
+        "check_updates",
+        "; Check GitHub Releases on startup and show a brief in-game toast if a newer version is out.\n\
 ; Set to false to disable update checks.\n\
-check_updates = true\n\
-\n\
-; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
-warn_outdated_vise = true\n\
-\n\
-; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.\n\
-skip_confirmation = false\n\
-\n\
-; Offer \"Save and quit\" alongside \"Quit without saving\" in the confirmation panel.\n\
+check_updates = true",
+    ),
+    (
+        "warn_outdated_vise",
+        "; Show an in-game warning on startup if the installed VISE version is below this release's minimum.\n\
+warn_outdated_vise = true",
+    ),
+    (
+        "skip_confirmation",
+        "; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.\n\
+skip_confirmation = false",
+    ),
+    (
+        "save_before_quit",
+        "; Offer \"Save and quit\" alongside \"Quit without saving\" in the confirmation panel.\n\
 ; Confirming \"Save and quit\" triggers the game's autosave and closes the game once it finishes.\n\
 ; Set to false to use the classic two-button YES/NO quit-without-saving prompt.\n\
-save_before_quit = true\n\
-\n\
-; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
+save_before_quit = true",
+    ),
+    (
+        "language",
+        "; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
 ; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,\n\
 ; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu\n\
 ; entry label is applied on the next game start.\n\
-language = auto\n";
+language = auto",
+    ),
+];
+
+fn default_ini() -> String {
+    let mut out = String::new();
+    for (i, (_, block)) in INI_TEMPLATE.iter().enumerate() {
+        if i > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(block);
+    }
+    out.push('\n');
+    out
+}
+
+/// Returns a new file body with any missing template sections appended (preserving all existing
+/// lines, comments, and values untouched), or `None` when every template key is already present.
+fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
+    let mut present = Vec::new();
+    for raw in existing.lines() {
+        let line = raw.split([';', '#']).next().unwrap_or("").trim();
+        let Some((k, _)) = line.split_once('=') else {
+            continue;
+        };
+        present.push(k.trim().to_ascii_lowercase());
+    }
+
+    let missing: Vec<(&'static str, &'static str)> = INI_TEMPLATE
+        .iter()
+        .copied()
+        .filter(|(key, _)| !present.iter().any(|p| p == key))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    let mut added_keys = Vec::with_capacity(missing.len());
+    for (key, block) in missing {
+        if !out.is_empty() {
+            out.push_str(eol);
+        }
+        out.push_str(&block.replace('\n', eol));
+        out.push_str(eol);
+        added_keys.push(key);
+    }
+    Some((out, added_keys))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedConfig {
@@ -122,7 +188,16 @@ fn load_file(path: &Path) {
 
 pub fn init(path: PathBuf) {
     if !path.exists() {
-        let _ = std::fs::write(&path, DEFAULT_INI);
+        let _ = std::fs::write(&path, default_ini());
+    } else if let Ok(existing) = std::fs::read_to_string(&path) {
+        if let Some((updated, added)) = append_missing_keys(&existing) {
+            if std::fs::write(&path, updated).is_ok() {
+                crate::log::line(&format!(
+                    "NativeQuit: appended missing NativeQuit.ini setting(s): {}",
+                    added.join(", ")
+                ));
+            }
+        }
     }
     load_file(&path);
     let mtime = file_mtime(&path);
@@ -168,7 +243,7 @@ pub fn save_before_quit_enabled() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_config, ParsedConfig};
+    use super::{append_missing_keys, default_ini, parse_config, ParsedConfig};
     use crate::lang::Lang;
 
     #[test]
@@ -212,6 +287,50 @@ mod tests {
                 language: None,
             }
         );
+    }
+
+    #[test]
+    fn append_missing_keys_preserves_existing_values_and_comments() {
+        let old = "; custom comment\ncheck_updates = false\nskip_confirmation = true\n";
+        let (updated, added) = append_missing_keys(old).expect("missing keys should be appended");
+        assert_eq!(
+            added,
+            vec!["warn_outdated_vise", "save_before_quit", "language"]
+        );
+        assert!(updated.starts_with(old));
+        let cfg = parse_config(&updated);
+        assert!(!cfg.check_updates);
+        assert!(cfg.skip_confirmation);
+        assert!(cfg.warn_outdated_vise);
+        assert!(cfg.save_before_quit);
+        assert_eq!(cfg.language, None);
+        // Running a second time is a no-op.
+        assert!(append_missing_keys(&updated).is_none());
+    }
+
+    #[test]
+    fn append_missing_keys_handles_case_insensitivity_and_crlf() {
+        let old = "Check_Updates = false\r\nWARN_OUTDATED_VISE = false\r\nSkip_Confirmation = false\r\nSave_Before_Quit = false\r\n";
+        let (updated, added) = append_missing_keys(old).expect("language should be appended");
+        assert_eq!(added, vec!["language"]);
+        assert!(updated.starts_with(old));
+        assert!(updated.contains("language = auto\r\n"));
+        let cfg = parse_config(&updated);
+        assert!(!cfg.check_updates);
+        assert!(!cfg.warn_outdated_vise);
+        assert!(!cfg.save_before_quit);
+    }
+
+    #[test]
+    fn default_ini_contains_every_template_key_and_is_up_to_date() {
+        let ini = default_ini();
+        assert!(append_missing_keys(&ini).is_none());
+        let cfg = parse_config(&ini);
+        assert!(cfg.check_updates);
+        assert!(cfg.warn_outdated_vise);
+        assert!(!cfg.skip_confirmation);
+        assert!(cfg.save_before_quit);
+        assert_eq!(cfg.language, None);
     }
 
     #[test]
