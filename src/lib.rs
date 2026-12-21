@@ -6,6 +6,7 @@ mod config;
 mod lang;
 mod log;
 mod quit_modal;
+mod save_flow;
 mod sony_hid;
 mod update_check;
 mod vise;

@@ -10,6 +10,7 @@ use std::time::SystemTime;
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
 static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
+static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(false);
 
 struct WatchedIni {
     path: PathBuf,
@@ -29,6 +30,11 @@ warn_outdated_vise = true\n\
 ; Skip the confirmation modal and quit immediately when selecting \"Quit Game\" in the Pause Menu.\n\
 skip_confirmation = false\n\
 \n\
+; Save the game first, then quit. Confirming leaves the Pause Menu, makes the game write its\n\
+; autosave, and closes the game once that save is written. If the game refuses to save (during\n\
+; a mission, for example) it stays open; choosing \"Quit Game\" again then quits without saving.\n\
+save_before_quit = false\n\
+\n\
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
 ; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,\n\
 ; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu\n\
@@ -40,6 +46,7 @@ struct ParsedConfig {
     check_updates: bool,
     warn_outdated_vise: bool,
     skip_confirmation: bool,
+    save_before_quit: bool,
     language: Option<Lang>,
 }
 
@@ -67,6 +74,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         check_updates: true,
         warn_outdated_vise: true,
         skip_confirmation: false,
+        save_before_quit: false,
         language: None,
     };
     for raw in text.lines() {
@@ -87,6 +95,10 @@ fn parse_config(text: &str) -> ParsedConfig {
             if let Some(b) = parse_bool(v) {
                 cfg.skip_confirmation = b;
             }
+        } else if key.eq_ignore_ascii_case("save_before_quit") {
+            if let Some(b) = parse_bool(v) {
+                cfg.save_before_quit = b;
+            }
         } else if key.eq_ignore_ascii_case("language") {
             cfg.language = Lang::parse(v);
         }
@@ -104,6 +116,7 @@ fn load_file(path: &Path) {
     CHECK_UPDATES.store(cfg.check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
+    SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
     crate::lang::set_pinned(cfg.language);
 }
 
@@ -148,10 +161,22 @@ pub fn skip_confirmation_enabled() -> bool {
     SKIP_CONFIRMATION.load(Ordering::Relaxed)
 }
 
+pub fn save_before_quit_enabled() -> bool {
+    refresh_if_changed();
+    SAVE_BEFORE_QUIT.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_config, ParsedConfig};
     use crate::lang::Lang;
+
+    #[test]
+    fn save_before_quit_is_off_unless_asked_for() {
+        assert!(!parse_config("").save_before_quit);
+        assert!(!parse_config("save_before_quit = maybe").save_before_quit);
+        assert!(parse_config("save_before_quit = true ; keep my progress").save_before_quit);
+    }
 
     #[test]
     fn parses_check_updates_and_skip_confirmation_with_defaults() {
@@ -161,6 +186,7 @@ mod tests {
                 check_updates: true,
                 warn_outdated_vise: true,
                 skip_confirmation: false,
+                save_before_quit: false,
                 language: None,
             }
         );
@@ -170,6 +196,7 @@ mod tests {
                 check_updates: false,
                 warn_outdated_vise: true,
                 skip_confirmation: true,
+                save_before_quit: false,
                 language: None,
             }
         );
@@ -181,6 +208,7 @@ mod tests {
                 check_updates: false,
                 warn_outdated_vise: false,
                 skip_confirmation: false,
+                save_before_quit: false,
                 language: None,
             }
         );

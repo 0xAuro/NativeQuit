@@ -24,6 +24,7 @@ use crate::log;
 use crate::quit_modal::{
     self, GamepadPoller, KeyboardPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
 };
+use crate::save_flow::{FrameAction, Notice, SaveFlow, REQUEST_SAVE_HASH, SAVE_WRITE_COUNT_HASH};
 use crate::update_check;
 
 const VISE_ABI_MAJOR: u16 = 1;
@@ -370,6 +371,9 @@ static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_OPENED_MS: AtomicU64 = AtomicU64::new(0);
+static SAVE_FLOW: Mutex<SaveFlow> = Mutex::new(SaveFlow::new());
+/// The panel on screen saves before it quits.
+static MODAL_SAVES: AtomicBool = AtomicBool::new(false);
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
@@ -521,6 +525,132 @@ fn start_modal_close(selected: ModalButton) {
     };
 }
 
+/// Hides the panel, hands the pause page back, and starts the save sequence.
+fn start_save_then_quit() {
+    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+    close_modal_now();
+    log::line("NativeQuit: saving before quitting");
+    SAVE_FLOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .start(monotonic_ms());
+}
+
+/// Calls a native without arguments and returns its first result. Script thread only.
+fn call_native(hash: u64) -> Option<u64> {
+    let (host, invoke) = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let session = guard.as_ref().and_then(|g| g.as_ref())?;
+        (
+            session.host as *const ViseHostHeader,
+            session.invoke_native?,
+        )
+    };
+    let mut call = ViseNativeCtx {
+        size: std::mem::size_of::<ViseNativeCtx>() as u32,
+        arg_count: 0,
+        return_count: 0,
+        flags: 0,
+        args: [0; 32],
+        returns: [0; 4],
+    };
+    let status = unsafe { invoke((*host).ctx, hash, &mut call) };
+    (status == VISE_OK && call.return_count >= 1).then_some(call.returns[0])
+}
+
+fn log_save_notice(before: Notice, after: Notice) {
+    if before != after && after == Notice::Failed {
+        log::line("NativeQuit: the save could not be confirmed, the game stays open");
+    }
+}
+
+/// Script-thread side of the save sequence.
+fn tick_save_flow() {
+    let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
+    if !flow.is_busy() {
+        return;
+    }
+    let before = flow.notice();
+    flow.on_script_tick(
+        monotonic_ms(),
+        || call_native(SAVE_WRITE_COUNT_HASH),
+        || {
+            let accepted = call_native(REQUEST_SAVE_HASH).is_some_and(|r| r as u32 != 0);
+            log::line(if accepted {
+                "NativeQuit: save requested"
+            } else {
+                "NativeQuit: the game refused the save request"
+            });
+            accepted
+        },
+    );
+    log_save_notice(before, flow.notice());
+}
+
+/// Frame side of the save sequence: leaves the Pause Menu, quits when the save is written,
+/// and draws what is going on.
+unsafe fn draw_and_update_save(draw: &ViseDrawApi) {
+    let (action, notice) = {
+        let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
+        let before = flow.notice();
+        let action = flow.on_frame(monotonic_ms(), is_gameplay_paused());
+        let after = flow.notice();
+        log_save_notice(before, after);
+        (action, after)
+    };
+    match action {
+        FrameAction::None => {}
+        FrameAction::LeavePause => {
+            quit_modal::press_escape();
+        }
+        FrameAction::Quit => {
+            log::line("NativeQuit: save written");
+            QUITTING.store(true, Ordering::Release);
+            *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) =
+                ModalAnim::Exiting(Instant::now());
+            MODAL_VISIBLE.store(true, Ordering::Release);
+            quit_modal::request_clean_exit();
+            return;
+        }
+    }
+    let strings = crate::lang::strings();
+    let (text, size) = match notice {
+        Notice::None => return,
+        Notice::Saving => (strings.saving, 30.0),
+        Notice::ClosePauseMenu => (strings.save_close_pause, 26.0),
+        Notice::Failed => (strings.save_failed, 22.0),
+    };
+    let vw = draw.viewport_width;
+    let vh = draw.viewport_height;
+    if vw < 320.0 || vh < 240.0 {
+        return;
+    }
+    let scale = (vh / 1080.0).clamp(0.75, 1.65);
+    let size = size * scale;
+    let band_h = (size + 36.0 * scale).round();
+    let band_y = (vh * 0.80).round();
+    unsafe {
+        (draw.draw_rect)(
+            draw.ctx, 0.0, band_y, vw, band_h, 0.122, 0.122, 0.176, 0.94, 0.0,
+        );
+        draw_crisp_text(
+            draw,
+            vw * 0.5,
+            band_y + (band_h - size) * 0.5,
+            static_view(text),
+            size,
+            VISE_FONT_BOLD,
+            0.98,
+            0.97,
+            1.0,
+            1.0,
+            VISE_TEXT_ALIGN_CENTER,
+        );
+    }
+}
+
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
     if QUITTING.load(Ordering::Acquire) {
         return 1;
@@ -532,7 +662,20 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     if !is_gameplay_paused() {
         return 0;
     }
+    let saves = {
+        let enabled = config::save_before_quit_enabled();
+        let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
+        if flow.is_busy() {
+            return 1;
+        }
+        flow.take_mode(enabled)
+    };
+    MODAL_SAVES.store(saves, Ordering::Release);
     if config::skip_confirmation_enabled() {
+        if saves {
+            start_save_then_quit();
+            return 1;
+        }
         QUITTING.store(true, Ordering::Release);
         MODAL_OPEN.store(false, Ordering::Release);
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting(Instant::now());
@@ -882,6 +1025,10 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         }
     }
 
+    if trigger_quit && MODAL_SAVES.load(Ordering::Acquire) {
+        start_save_then_quit();
+        return;
+    }
     if trigger_quit {
         QUITTING.store(true, Ordering::Release);
         MODAL_OPEN.store(false, Ordering::Release);
@@ -1001,7 +1148,11 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             margin_x,
             panel_y + 132.0 * scale,
-            static_view(crate::lang::strings().modal_body),
+            static_view(if MODAL_SAVES.load(Ordering::Acquire) {
+                crate::lang::strings().save_body
+            } else {
+                crate::lang::strings().modal_body
+            }),
             24.0 * scale,
             VISE_FONT_REGULAR,
             0.86,
@@ -1312,7 +1463,10 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         return;
     }
     let draw = unsafe { &*draw };
-    unsafe { draw_and_update_modal(draw) };
+    unsafe {
+        draw_and_update_modal(draw);
+        draw_and_update_save(draw);
+    }
 
     if update_check::has_pending_vise() {
         unsafe {
@@ -1741,7 +1895,8 @@ fn maybe_sync_language() {
 
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
-    if MODAL_VISIBLE.load(Ordering::Acquire) {
+    tick_save_flow();
+    if MODAL_VISIBLE.load(Ordering::Acquire) && !QUITTING.load(Ordering::Acquire) {
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
         close_modal_now();
     }
@@ -1892,6 +2047,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     MODAL_VISIBLE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+    *SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner()) = SaveFlow::new();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let session = SESSION

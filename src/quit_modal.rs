@@ -11,7 +11,10 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress
 use windows_sys::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VK_LBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
@@ -641,6 +644,54 @@ impl MouseTracker {
             clicked,
         }
     }
+}
+
+const ESCAPE_SCAN_CODE: u16 = 0x01;
+
+/// Presses Esc once to close the Pause Menu. Does nothing when another program is in the
+/// foreground, which would receive the key instead.
+pub fn press_escape() -> bool {
+    let mut pid: u32 = 0;
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return false;
+    }
+    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+    if pid != unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_ESCAPE as u16,
+                wScan: ESCAPE_SCAN_CODE,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    // Held for a few frames: a press and release inside one frame can be missed by a title
+    // that samples the keyboard state.
+    let down = key(0);
+    let size = std::mem::size_of::<INPUT>() as i32;
+    if unsafe { SendInput(1, &down, size) } != 1 {
+        return false;
+    }
+    let release = move || {
+        std::thread::sleep(Duration::from_millis(60));
+        let up = key(KEYEVENTF_KEYUP);
+        unsafe { SendInput(1, &up, size) };
+    };
+    if std::thread::Builder::new()
+        .name("nq-esc-release".into())
+        .spawn(release)
+        .is_err()
+    {
+        release();
+    }
+    true
 }
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
