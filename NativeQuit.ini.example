@@ -8,6 +8,11 @@ warn_outdated_vise = true
 ; Skip the confirmation modal and quit immediately when selecting "Quit Game" in the Pause Menu.
 skip_confirmation = false
 
+; Offer "Save and quit" alongside "Quit without saving" in the confirmation panel.
+; Confirming "Save and quit" triggers the game's autosave and closes the game once it finishes.
+; Set to false to use the classic two-button YES/NO quit-without-saving prompt.
+save_before_quit = true
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; "auto" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.
