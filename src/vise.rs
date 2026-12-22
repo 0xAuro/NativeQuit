@@ -1383,6 +1383,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             ModalOutcome::Close => trigger_close = true,
             ModalOutcome::Quit => trigger_quit = true,
             ModalOutcome::QuitWithoutSaving => {
+                log::line("NativeQuit: quit without saving chosen");
                 MODAL_SAVES.store(false, Ordering::Release);
                 trigger_quit = true;
             }
@@ -1450,9 +1451,10 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
     let strings = crate::lang::strings();
 
-    // Once a choice is confirmed the same panel stays until the window closes: the prompts
-    // give way to a busy indicator, and everything above the panel turns black before the
-    // Pause Menu leaves, so the moment the game runs to write its save is not seen.
+    // "Save and quit" keeps the same panel until the window closes: a busy indicator replaces
+    // the prompts, and everything above the panel turns black before the Pause Menu leaves,
+    // so the moment the game runs to write its save is not seen. A plain quit has nothing to
+    // report: the whole screen turns black.
     let closing_elapsed = saving_elapsed.or(exiting_elapsed);
     let after_save = exiting_elapsed.is_some() && saves;
     let busy_t = match closing_elapsed {
@@ -1465,18 +1467,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     let panel_y = (base_panel_y + slide_y).round();
     let draw_opt_y = opt_y + slide_y;
     let scrim_alpha = 0.38 * alpha + 0.62 * busy_t;
-    // The question is answered once the panel is closing: name the choice instead.
+    // The question is answered once the save starts: name the choice instead.
     let title = if saving_elapsed.is_some() || after_save {
         strings.save_and_quit
-    } else if exiting_elapsed.is_some() && offers_choices {
-        strings.quit_without_saving
     } else {
         strings.modal_title
     };
     let body = if saving_elapsed.is_some() || after_save {
         strings.saving
-    } else if exiting_elapsed.is_some() {
-        strings.exiting
     } else if offers_choices {
         match render_selected {
             ModalButton::Quit => strings.save_body,
@@ -1651,7 +1649,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             );
         }
 
-        if closing_elapsed.is_some() {
+        if saving_elapsed.is_some() || after_save {
             // One clock for saving and closing, so the ring does not jump in between.
             let turn_ms = (BUSY_RING_TURN_S * 1000.0) as u64;
             draw_busy_ring(
@@ -1662,6 +1660,8 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 (monotonic_ms() % turn_ms) as f32 / 1000.0,
                 busy_t,
             );
+        } else if exiting_elapsed.is_some() {
+            (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
         }
     }
 }
@@ -1673,7 +1673,7 @@ fn busy_dot_alpha(index: usize, elapsed_s: f32) -> f32 {
     0.14 + 0.86 * (1.0 - behind).powi(2)
 }
 
-/// Small rotating ring in the prompt corner of the panel while the game saves and closes.
+/// Small rotating ring in the prompt corner of the panel while the game saves, then closes.
 unsafe fn draw_busy_ring(
     draw: &ViseDrawApi,
     cx: f32,
