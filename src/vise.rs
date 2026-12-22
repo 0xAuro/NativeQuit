@@ -2630,6 +2630,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     *FEATURE_TOAST_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    busy_ring::reset();
     let session = SESSION
         .get()
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());

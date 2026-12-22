@@ -20,8 +20,19 @@ const BAND_ALPHA: f32 = 0.80;
 const OUTLINE_ALPHA: f32 = 0.95;
 const OUTLINE_SHADE: f32 = 34.0;
 
-/// Canvas id and side in pixels; an id of 0 means the host could not create it.
-static CANVAS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+struct RingCache {
+    id: u32,
+    side: u32,
+    rgba: Vec<u8>,
+}
+
+/// Canvas id, side in pixels, and reused RGBA scratch buffer; an id of 0 means the host could not create it.
+static CANVAS: Mutex<Option<RingCache>> = Mutex::new(None);
+
+/// Clears the cached canvas handle and scratch buffer on plugin shutdown.
+pub fn reset() {
+    *CANVAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// Shade (0..=255) and opacity (0..=1) at a point relative to the centre, in base units.
 /// `texel` is the size of one pixel in those units, over which edges are smoothed.
@@ -50,11 +61,15 @@ fn sample(x: f32, y: f32, head_deg: f32, texel: f32) -> (f32, f32) {
     (shade, alpha * cover(OUTLINE) * tail)
 }
 
-fn render(side: u32, turn: f32) -> Vec<u8> {
+fn render_into(side: u32, turn: f32, rgba: &mut Vec<u8>) {
     let texel = BASE_SIZE / side as f32;
     let head_deg = turn * 360.0;
     let at = |i: u32| (i as f32 + 0.5) * texel - BASE_SIZE * 0.5;
-    let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+    rgba.clear();
+    let needed = (side * side * 4) as usize;
+    if rgba.capacity() < needed {
+        rgba.reserve(needed - rgba.capacity());
+    }
     for row in 0..side {
         for col in 0..side {
             let (shade, alpha) = sample(at(col), at(row), head_deg, texel);
@@ -62,7 +77,6 @@ fn render(side: u32, turn: f32) -> Vec<u8> {
             rgba.extend_from_slice(&[shade, shade, shade, (alpha * 255.0).round() as u8]);
         }
     }
-    rgba
 }
 
 /// Draws the ring in the square at `x`, `y`. Hosts without canvases show no ring.
@@ -84,22 +98,37 @@ pub unsafe fn draw(
         return;
     };
     let size = size.round().max(1.0);
-    let (id, side) = *CANVAS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(|| {
-            let side = size as u32;
-            (unsafe { create_fn(ctx, side, side) }, side)
-        });
-    if id == 0 {
+    let mut guard = CANVAS.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(|| {
+        let side = size as u32;
+        let id = unsafe { create_fn(ctx, side, side) };
+        let rgba = if id != 0 {
+            Vec::with_capacity((side * side * 4) as usize)
+        } else {
+            Vec::new()
+        };
+        RingCache { id, side, rgba }
+    });
+    if cache.id == 0 {
         return;
     }
-    let rgba = render(side, (now_ms % TURN_MS) as f32 / TURN_MS as f32);
+    render_into(
+        cache.side,
+        (now_ms % TURN_MS) as f32 / TURN_MS as f32,
+        &mut cache.rgba,
+    );
     unsafe {
-        if update_fn(ctx, id, rgba.as_ptr(), rgba.len(), side * 4) != 0 {
+        if update_fn(
+            ctx,
+            cache.id,
+            cache.rgba.as_ptr(),
+            cache.rgba.len(),
+            cache.side * 4,
+        ) != 0
+        {
             draw_fn(
                 ctx,
-                id,
+                cache.id,
                 x.round(),
                 y.round(),
                 size,
@@ -116,6 +145,12 @@ pub unsafe fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(side: u32, turn: f32) -> Vec<u8> {
+        let mut rgba = Vec::new();
+        render_into(side, turn, &mut rgba);
+        rgba
+    }
 
     fn on_band(deg: f32, head_deg: f32) -> (f32, f32) {
         let (sin, cos) = deg.to_radians().sin_cos();
