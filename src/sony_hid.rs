@@ -1,8 +1,8 @@
 //! PlayStation pads (DualShock 4, DualSense, DualSense Edge) read straight from HID, over USB or
 //! Bluetooth.
 //!
-//! XInput never lists these pads, and a host may keep them out of SDL3 (VODKA reads them from HID
-//! itself and has SDL ignore them). `winmm` lists them but cannot follow them over Bluetooth once
+//! XInput never lists these pads, and a host may keep them out of SDL3 (reading them from HID
+//! itself and having SDL ignore them). `winmm` lists them but cannot follow them over Bluetooth once
 //! the host has switched the pad to its full input report (0x31 on the DualSense, 0x11 on the
 //! DualShock 4, needed for rumble, light bar and adaptive triggers): the HID descriptor only maps
 //! the short report, so `winmm` keeps returning the stick centred and no button down.

@@ -449,7 +449,7 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
 }
 
 /// The SDL3 pads, and whether SDL3 lists any. A host may load SDL3 and still keep pads out of it
-/// (VODKA reads PlayStation pads from HID itself and has SDL ignore them), so SDL3 being loaded does
+/// (reading PlayStation pads from HID itself and having SDL ignore them), so SDL3 being loaded does
 /// not mean it sees the controller.
 fn sample_sdl3_mask() -> (u16, bool) {
     let Some(sdl) = resolve_sdl3_api() else {
@@ -760,7 +760,7 @@ fn resolve_sdl3_virtual_pad_api() -> Option<&'static Sdl3VirtualPadApi> {
 }
 
 /// Pulses the Start/Menu button on a temporary SDL3 virtual gamepad so hosts that read
-/// gamepads via SDL3 (e.g. VODKA with controller-only players, where Esc is not mapped
+/// gamepads via SDL3 (e.g. controller-only players where Esc is not mapped
 /// to Menu) cleanly close the Pause Menu in one press.
 fn press_sdl3_start() -> bool {
     let Some(api) = resolve_sdl3_virtual_pad_api() else {
