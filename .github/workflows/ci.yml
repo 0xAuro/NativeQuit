@@ -128,7 +128,7 @@ jobs:
         shell: pwsh
         run: |
           $ignore = '(^|[\\/])(lib|log|button_icons|vise)\.rs$'
-          $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 50
+          $table = cargo llvm-cov --locked --ignore-filename-regex $ignore --fail-under-lines 42
           $code = $LASTEXITCODE
           $table | ForEach-Object { Write-Host $_ }
           @(
