@@ -245,11 +245,9 @@ struct XInputState {
 
 type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
-fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
-    static FNS: OnceLock<Vec<XInputGetStateFn>> = OnceLock::new();
-    FNS.get_or_init(|| unsafe {
-        let mut out = Vec::new();
-        let mut seen_ptrs = Vec::new();
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
         for dll in [
             b"xinput1_4.dll\0".as_slice(),
             b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
@@ -262,18 +260,14 @@ fn resolve_xinput_get_states() -> &'static [XInputGetStateFn] {
             }
             if !h.is_null() {
                 if let Some(p) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
-                    let addr = p as usize;
-                    if !seen_ptrs.contains(&addr) {
-                        seen_ptrs.push(addr);
-                        out.push(std::mem::transmute::<
-                            unsafe extern "system" fn() -> isize,
-                            XInputGetStateFn,
-                        >(p));
-                    }
+                    return Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        XInputGetStateFn,
+                    >(p));
                 }
             }
         }
-        out
+        None
     })
 }
 
@@ -510,23 +504,49 @@ fn sample_sdl3_mask() -> (u16, bool) {
     (mask, true)
 }
 
+const XINPUT_EMPTY_RETRY_MS: i64 = 2_000;
+static XINPUT_NEXT_PROBE_MS: [AtomicI64; 4] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+static XINPUT_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn xinput_now_ms() -> i64 {
+    XINPUT_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+fn should_probe_xinput_slot(now_ms: i64, next_probe_ms: i64) -> bool {
+    next_probe_ms == 0 || now_ms >= next_probe_ms
+}
+
 fn sample_xinput_mask() -> (u16, bool) {
+    let Some(get_state) = resolve_xinput_get_state() else {
+        return (0, false);
+    };
+    let now_ms = xinput_now_ms();
     let mut mask = 0u16;
     let mut any_connected = false;
-    for &get_state in resolve_xinput_get_states() {
-        for idx in 0..4u32 {
-            let mut st = XInputState::default();
-            if unsafe { get_state(idx, &mut st) } != 0 {
-                continue;
-            }
-            any_connected = true;
-            let g = st.gamepad;
-            mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
-            if g.thumb_lx < -STICK_DEADZONE {
-                mask |= XINPUT_DPAD_LEFT;
-            } else if g.thumb_lx > STICK_DEADZONE {
-                mask |= XINPUT_DPAD_RIGHT;
-            }
+    for idx in 0..4u32 {
+        let next = XINPUT_NEXT_PROBE_MS[idx as usize].load(Ordering::Relaxed);
+        if !should_probe_xinput_slot(now_ms, next) {
+            continue;
+        }
+        let mut st = XInputState::default();
+        if unsafe { get_state(idx, &mut st) } != 0 {
+            XINPUT_NEXT_PROBE_MS[idx as usize]
+                .store(now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS), Ordering::Relaxed);
+            continue;
+        }
+        XINPUT_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
+        any_connected = true;
+        let g = st.gamepad;
+        mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
+        if g.thumb_lx < -STICK_DEADZONE {
+            mask |= XINPUT_DPAD_LEFT;
+        } else if g.thumb_lx > STICK_DEADZONE {
+            mask |= XINPUT_DPAD_RIGHT;
         }
     }
     (mask, any_connected)
@@ -534,7 +554,13 @@ fn sample_xinput_mask() -> (u16, bool) {
 
 fn sample_combined_mask() -> (u16, bool) {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
-    let (xi_mask, xi_connected) = sample_xinput_mask();
+    // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
+    // stall 30-67 ms each on Windows and cause a noticeable hitch when opening the modal.
+    let (xi_mask, xi_connected) = if sdl_connected {
+        (0, false)
+    } else {
+        sample_xinput_mask()
+    };
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
     let sony_mask = crate::sony_hid::buttons();
     let sony_connected = crate::sony_hid::is_connected();
@@ -560,7 +586,8 @@ pub fn prewarm_input_backends() {
         .name("nq-input-prewarm".into())
         .spawn(|| {
             let _ = resolve_sdl3_api();
-            let _ = resolve_xinput_get_states();
+            let _ = resolve_xinput_get_state();
+            let _ = sample_xinput_mask();
             let _ = crate::sony_hid::buttons();
         });
 }
@@ -1590,5 +1617,16 @@ mod tests {
         assert_eq!(startup_audio_restore_target(None, &[0.005, 0.0]), Some(1.0));
         // No marker, user has a normal non-zero volume -> leave untouched.
         assert_eq!(startup_audio_restore_target(None, &[0.4]), None);
+    }
+
+    #[test]
+    fn xinput_empty_slot_cooldown_gates_reprobes() {
+        use super::should_probe_xinput_slot;
+        assert!(should_probe_xinput_slot(0, 0));
+        assert!(should_probe_xinput_slot(500, 0));
+        assert!(!should_probe_xinput_slot(500, 2_500));
+        assert!(!should_probe_xinput_slot(2_499, 2_500));
+        assert!(should_probe_xinput_slot(2_500, 2_500));
+        assert!(should_probe_xinput_slot(3_000, 2_500));
     }
 }
