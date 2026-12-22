@@ -70,6 +70,8 @@ const VISE_PAUSE_ICON_STOCK: u32 = 2;
 const VISE_PAUSE_ICON_GAME: u32 = 1;
 /// Stock Pause Menu "Quit" door/exit icon index (preferred when supported by VISE).
 const VISE_PAUSE_ICON_QUIT: u32 = 6;
+/// Pause Menu entry flag requesting a top-level row instead of the VISE Plugins list.
+const VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL: u32 = 1 << 0;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 15.0;
@@ -2145,6 +2147,30 @@ fn maybe_show_update_hint(dt: f64) {
     }
 }
 
+fn register_pause_entry_with_fallback(
+    desc: &mut VisePauseEntryDesc,
+    mut register: impl FnMut(&VisePauseEntryDesc) -> i32,
+) -> i32 {
+    const FALLBACKS: [(u32, u32); 3] = [
+        // Prefer a top-level row with the stock Quit icon on VISE hosts that support both.
+        (VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL, VISE_PAUSE_ICON_QUIT),
+        // Older VISE hosts (pre-TOP_LEVEL flag) reject non-zero flags with INVALID_ARG.
+        (0, VISE_PAUSE_ICON_QUIT),
+        // ABI 1.9 / v0.9.1 hosts only accept stock icon indices 0..5.
+        (0, VISE_PAUSE_ICON_GAME),
+    ];
+    let mut st = VISE_ERR_INVALID_ARG;
+    for (flags, icon_index) in FALLBACKS {
+        desc.flags = flags;
+        desc.icon_index = icon_index;
+        st = register(desc);
+        if st != VISE_ERR_INVALID_ARG && st != VISE_ERR_NOT_SUPPORTED {
+            break;
+        }
+    }
+    st
+}
+
 /// Registers the Pause Menu entry when the plugin has none. Reports whether an
 /// entry is registered when it returns, so a caller that just replaced the entry
 /// can tell a fresh registration from an attempt that was skipped.
@@ -2186,12 +2212,9 @@ fn ensure_pause_entry_registered() -> bool {
         id: 0,
         generation: 0,
     };
-    let mut st = unsafe { reg_pause((*host_ptr_raw).ctx, &desc, &mut handle) };
-    if st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED {
-        // Older VISE hosts (ABI 1.9 / v0.9.1) only accept stock icon indices 0..5.
-        desc.icon_index = VISE_PAUSE_ICON_GAME;
-        st = unsafe { reg_pause((*host_ptr_raw).ctx, &desc, &mut handle) };
-    }
+    let st = register_pause_entry_with_fallback(&mut desc, |d| unsafe {
+        reg_pause((*host_ptr_raw).ctx, d, &mut handle)
+    });
     PAUSE_ENTRY_DONE.store(true, Ordering::Release);
     if st == VISE_OK {
         session.pause_entry = Some(handle);
@@ -2778,5 +2801,100 @@ mod toast_board_tests {
             }
             _ => panic!("expected ModalAnim::Exiting"),
         }
+    }
+
+    fn make_test_pause_desc() -> super::VisePauseEntryDesc {
+        unsafe extern "C" fn dummy_select(_: *mut core::ffi::c_void, _: super::ViseHandle) -> i32 {
+            super::VISE_OK
+        }
+        super::VisePauseEntryDesc {
+            size: core::mem::size_of::<super::VisePauseEntryDesc>() as u32,
+            flags: 0,
+            label: super::static_view("Quit Game"),
+            on_select: dummy_select,
+            on_command: None,
+            user: core::ptr::null_mut(),
+            icon_kind: super::VISE_PAUSE_ICON_STOCK,
+            icon_index: super::VISE_PAUSE_ICON_QUIT,
+            icon_key: 0,
+        }
+    }
+
+    #[test]
+    fn pause_entry_prefers_top_level_with_quit_icon() {
+        let mut desc = make_test_pause_desc();
+        let mut attempts = Vec::new();
+        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+            attempts.push((d.flags, d.icon_index));
+            super::VISE_OK
+        });
+        assert_eq!(st, super::VISE_OK);
+        assert_eq!(
+            attempts,
+            vec![(
+                super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
+                super::VISE_PAUSE_ICON_QUIT
+            )]
+        );
+    }
+
+    #[test]
+    fn pause_entry_falls_back_when_top_level_or_quit_icon_rejected() {
+        let mut desc = make_test_pause_desc();
+        let mut attempts = Vec::new();
+        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+            attempts.push((d.flags, d.icon_index));
+            if d.flags != 0 {
+                super::VISE_ERR_INVALID_ARG
+            } else {
+                super::VISE_OK
+            }
+        });
+        assert_eq!(st, super::VISE_OK);
+        assert_eq!(
+            attempts,
+            vec![
+                (
+                    super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
+                    super::VISE_PAUSE_ICON_QUIT
+                ),
+                (0, super::VISE_PAUSE_ICON_QUIT),
+            ]
+        );
+
+        let mut desc2 = make_test_pause_desc();
+        let mut attempts2 = Vec::new();
+        let st2 = super::register_pause_entry_with_fallback(&mut desc2, |d| {
+            attempts2.push((d.flags, d.icon_index));
+            if d.flags == 0 && d.icon_index == super::VISE_PAUSE_ICON_GAME {
+                super::VISE_OK
+            } else {
+                super::VISE_ERR_NOT_SUPPORTED
+            }
+        });
+        assert_eq!(st2, super::VISE_OK);
+        assert_eq!(
+            attempts2,
+            vec![
+                (
+                    super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
+                    super::VISE_PAUSE_ICON_QUIT
+                ),
+                (0, super::VISE_PAUSE_ICON_QUIT),
+                (0, super::VISE_PAUSE_ICON_GAME),
+            ]
+        );
+    }
+
+    #[test]
+    fn pause_entry_stops_on_non_compat_error() {
+        let mut desc = make_test_pause_desc();
+        let mut attempts = Vec::new();
+        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+            attempts.push((d.flags, d.icon_index));
+            super::VISE_ERR_ALREADY_REGISTERED
+        });
+        assert_eq!(st, super::VISE_ERR_ALREADY_REGISTERED);
+        assert_eq!(attempts.len(), 1);
     }
 }
