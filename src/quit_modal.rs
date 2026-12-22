@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
 use windows_sys::Win32::System::Threading::{
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
-    WM_CLOSE, WS_CHILD, WS_EX_TOOLWINDOW,
+    SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 use crate::log;
@@ -1320,7 +1320,9 @@ static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static GAME_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static GAME_WINDOW_AREA: AtomicI64 = AtomicI64::new(0);
 
-/// How long the game may keep its window open after `WM_CLOSE`.
+/// How long a host gets to act on the close command before a plain `WM_CLOSE` follows.
+const EXIT_CLOSE_FALLBACK_MS: u64 = 3_000;
+/// How long the game may keep its window open after being asked to close.
 const EXIT_WINDOW_WAIT_MS: u64 = 10_000;
 /// How long the game may keep unloading after its window is gone. Past this the
 /// process is stuck (it holds its textures and buffers without showing anything),
@@ -1385,8 +1387,13 @@ fn find_game_window() -> Option<HWND> {
     (hwnd != 0).then_some(hwnd as HWND)
 }
 
-/// Requests a graceful exit through `WM_CLOSE` on the game window and ends the
+/// Requests a graceful exit through the game window's close command and ends the
 /// process if the title does not finish unloading on its own.
+///
+/// `SC_CLOSE` is what Alt+F4 and the close button send. A host may shut the title down
+/// there and leave a bare `WM_CLOSE` to `DefWindowProcW`, which only destroys the window
+/// while the title keeps running. Hosts without such a handler get their `WM_CLOSE` from
+/// `DefWindowProcW` as before.
 pub fn request_clean_exit() {
     if EXIT_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
@@ -1394,20 +1401,22 @@ pub fn request_clean_exit() {
     let game_window = find_game_window();
     match game_window {
         Some(hwnd) => unsafe {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
         },
         None => {
             let pid = unsafe { GetCurrentProcessId() };
             unsafe { EnumWindows(Some(close_own_windows), pid as LPARAM) };
         }
     }
-    log::line("NativeQuit: user confirmed quit; posting WM_CLOSE to the game window");
+    log::line("NativeQuit: user confirmed quit; closing the game window");
     // A window handle is not `Send`, so the watcher thread carries it as an integer.
     let watched = game_window.map_or(0, |hwnd| hwnd as isize);
     let _ = std::thread::Builder::new()
         .name("nq-exit-fallback".into())
         .spawn(move || {
-            let deadline = Instant::now() + Duration::from_millis(EXIT_WINDOW_WAIT_MS);
+            let asked = Instant::now();
+            let deadline = asked + Duration::from_millis(EXIT_WINDOW_WAIT_MS);
+            let mut fell_back = false;
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
                 let gone = if watched == 0 {
@@ -1418,6 +1427,10 @@ pub fn request_clean_exit() {
                 };
                 if gone {
                     break;
+                }
+                if !fell_back && asked.elapsed() >= Duration::from_millis(EXIT_CLOSE_FALLBACK_MS) {
+                    fell_back = true;
+                    unsafe { PostMessageW(watched as HWND, WM_CLOSE, 0, 0) };
                 }
             }
             // Restore the pre-fade Volume Mixer level once the window is gone so Windows

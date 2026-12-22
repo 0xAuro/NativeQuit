@@ -415,6 +415,11 @@ static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
 static TICK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+/// When the host last drew our HUD callback. A host can accept the registration and still
+/// never draw it (VISE with `frame_gen_compat = safe` keeps its overlay off).
+static LAST_HUD_MS: AtomicU64 = AtomicU64::new(0);
+const HUD_STALE_MS: u64 = 1_000;
+const SAVE_DRIVER_INTERVAL_MS: u64 = 50;
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_OPENED_MS: AtomicU64 = AtomicU64::new(0);
 static SAVE_FLOW: Mutex<SaveFlow> = Mutex::new(SaveFlow::new());
@@ -727,6 +732,12 @@ fn is_gameplay_paused() -> bool {
     last != 0 && monotonic_ms().saturating_sub(last) >= PAUSE_TICK_STALE_MS
 }
 
+/// Whether anything drawn from `on_hud` can be on screen right now.
+fn is_hud_drawing() -> bool {
+    let last = LAST_HUD_MS.load(Ordering::Relaxed);
+    last != 0 && monotonic_ms().saturating_sub(last) < HUD_STALE_MS
+}
+
 fn emit_log(host: Option<usize>, level: i32, msg: &str) {
     log::line(msg);
     let Some(host_addr) = host else {
@@ -799,12 +810,39 @@ fn start_save_then_quit(release_page: bool) {
     } else {
         SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
     }
-    quit_modal::set_process_audio_faded(true);
+    // The fade goes with the panel. Without one it would only sound like a fault, and a host
+    // that ends the process at once would leave the muted level in the Volume Mixer.
+    if is_hud_drawing() {
+        quit_modal::set_process_audio_faded(true);
+    }
     log::line("NativeQuit: saving before quitting");
     SAVE_FLOW
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .start(now);
+    if !is_hud_drawing() {
+        drive_save_without_hud();
+    }
+}
+
+/// Stands in for `on_hud` until the save sequence ends, for a host that does not draw it.
+/// A thread is needed because the script tick stops while the Pause Menu is open.
+fn drive_save_without_hud() {
+    log::line("NativeQuit: the host draws no overlay, saving without the panel");
+    let _ = std::thread::Builder::new()
+        .name("nq-save-driver".into())
+        .spawn(|| {
+            while !QUITTING.load(Ordering::Acquire) && !SHUTTING_DOWN.load(Ordering::Acquire) {
+                if !is_hud_drawing() {
+                    draw_and_update_save();
+                }
+                // Checked after the update, so that an abort is always handled above.
+                if !is_saving_panel() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
+            }
+        });
 }
 
 /// Calls a native without arguments and returns its first result. Script thread only.
@@ -870,7 +908,7 @@ fn tick_save_flow() {
 }
 
 /// Frame side of the save sequence: leaves the Pause Menu and quits once the save is written.
-unsafe fn draw_and_update_save() {
+fn draw_and_update_save() {
     let now = monotonic_ms();
     let release_at = SAVE_PENDING_RELEASE_MS.load(Ordering::Acquire);
     if release_at != 0 && now >= release_at {
@@ -932,7 +970,10 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
-    if config::skip_confirmation_enabled() && !(saves && save_failed_before) {
+    // Without an overlay the panel would open unseen and hold the Pause Menu's input.
+    let skip_panel = !is_hud_drawing()
+        || (config::skip_confirmation_enabled() && !(saves && save_failed_before));
+    if skip_panel {
         if saves {
             start_save_then_quit(false);
             return 1;
@@ -2015,13 +2056,14 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     if draw.is_null() {
         return;
     }
+    LAST_HUD_MS.store(monotonic_ms(), Ordering::Relaxed);
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
     let draw = unsafe { &*draw };
     unsafe {
         draw_and_update_modal(draw);
-        draw_and_update_save();
-        draw_save_failed_notice(draw);
     }
+    draw_and_update_save();
+    unsafe { draw_save_failed_notice(draw) };
 
     if update_check::has_pending_vise() {
         unsafe {
@@ -2093,6 +2135,42 @@ unsafe fn show_hud_hint(
     ctx.args[2] = u64::from(seconds.to_bits());
     let status = unsafe { invoke((*host).ctx, VISE_SHOW_HINT_HASH, &mut ctx) };
     status == VISE_OK && ctx.return_count >= 1 && (ctx.returns[0] as u32) != 0
+}
+
+/// The game's own hint box in place of `draw_save_failed_notice` when no overlay is drawn.
+fn maybe_show_save_failed_hint() {
+    if is_hud_drawing() {
+        return;
+    }
+    if SAVE_FAILED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .is_none()
+    {
+        return;
+    }
+    let (host, invoke_native) = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
+            return;
+        };
+        (session.host as *const ViseHostHeader, session.invoke_native)
+    };
+    if let Some(invoke) = invoke_native {
+        let strings = crate::lang::strings();
+        let _ = unsafe {
+            show_hud_hint(
+                host,
+                invoke,
+                strings.save_failed_title,
+                strings.save_failed_body,
+                SAVE_FAILED_NOTICE_S,
+            )
+        };
+    }
 }
 
 fn maybe_show_update_hint(dt: f64) {
@@ -2505,6 +2583,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         }
     }
     maybe_show_update_hint(dt);
+    maybe_show_save_failed_hint();
 }
 
 /// VISE plugin initialization entrypoint.

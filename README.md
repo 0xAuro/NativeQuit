@@ -65,7 +65,8 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 
 - Open the in-game **Pause Menu** and select **Quit Game**.
 - Confirm **YES** or **NO** using gamepad (`A`/`Cross`/`B` to quit, `B`/`Circle`/`A` to cancel — icons auto-adapt to Xbox, PlayStation, Nintendo Switch, and keyboard/mouse), mouse (hover, click, or click outside to cancel), or keyboard (`Enter` to quit, `Esc` to cancel).
-- Confirming sends `WM_CLOSE` to the game window; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
+- Confirming sends the game window the same close command as `Alt+F4`; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
+- When the host does not draw overlays (VISE with `frame_gen_compat = safe`), there is no confirmation panel: **Quit Game** follows `save_before_quit` right away.
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).
