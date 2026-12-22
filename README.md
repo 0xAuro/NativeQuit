@@ -31,12 +31,13 @@
 
 GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships no game files, assets, saves, or proprietary SDK binaries.
 
-`.asi` plugins run native code inside the host. Only use mods from sources you trust.
+> [!WARNING]
+> `.asi` plugins run native code inside the host. Only use mods from sources you trust.
 
 ## Compatibility & Requirements
 
 - Windows 10 or 11 x64
-- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.1+` recommended, ABI 1.5+) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.7+` recommended, ABI 1.5+) installed with a working `plugins/` folder
 - Any compatible port/runtime (uses zero memory hooks or game RVAs, so it works on [vodka](https://github.com/skuza-oss/vodka), larp, and other VISE hosts)
 
 ## Quick start
@@ -71,8 +72,13 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 - `save_before_quit = true` in `NativeQuit.ini` (on by default, hot-reloads live) offers **Save and quit** (selected) alongside **Quit without saving** and **Cancel**: use Left/Right or the mouse to switch between **Quit without saving** and **Save and quit**, confirm with the usual button, or press Back/Esc to cancel. Confirming **Save and quit** triggers the game's autosave in the background and closes the game once VISE confirms the save has been written. If the game refuses to save (during a mission, for example), it stays open and says how to leave anyway. Set `save_before_quit = false` to use the classic two-button **YES** / **NO** quit-without-saving prompt. Needs a VISE build with `VISE::_STORY_SAVE_WRITE_COUNT`.
 - Set `language = auto` in `NativeQuit.ini` (default) to follow the language selected in the game, or pin one of `en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr`. The Pause Menu entry, confirmation panel, and startup alerts are translated into all twelve, and all of them follow the language within about ten seconds: the game's language is re-read on a script fiber, and the Pause Menu entry is replaced with a newly registered one when the language changes, because the game owns that label.
 
+> [!IMPORTANT]
+> `save_before_quit = true` (enabled by default) needs a VISE build with `VISE::_STORY_SAVE_WRITE_COUNT`. Without it, Save and Quit refuses to exit instead of risking unsaved progress.
+
+> [!NOTE]
 > The game's own font atlas renders the Pause Menu entry, and VISE renders the confirmation panel from the same game fonts, so all twelve languages display correctly.
 
+> [!NOTE]
 > Diagnostic output is written to `NativeQuit.log` next to the plugin.
 
 ## Releases
