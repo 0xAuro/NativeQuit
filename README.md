@@ -38,7 +38,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 
 - Windows 10 or 11 x64
 - [VISE loader](https://github.com/letilav0/VISE) (`v0.9.7+` recommended, ABI 1.5+) installed with a working `plugins/` folder
-- Any compatible port/runtime (uses zero memory hooks or game RVAs, so it works on [vodka](https://github.com/skuza-oss/vodka), larp, and other VISE hosts)
+- Any VISE-compatible host runtime (uses zero memory hooks or game RVAs)
 
 ## Quick start
 
