@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/0xAuro/NativeQuit/compare/v0.3.1...v0.4.0) (2026-12-22)
+
+
+### Features
+
+* keep the native panel while closing and explain a refused save ([#48](https://github.com/0xAuro/NativeQuit/issues/48)) ([8470647](https://github.com/0xAuro/NativeQuit/commit/8470647ee64b2d7843f1bbad26863f4e57ed15a9))
+
 ## [0.3.1](https://github.com/0xAuro/NativeQuit/compare/v0.3.0...v0.3.1) (2026-12-22)
 
 
