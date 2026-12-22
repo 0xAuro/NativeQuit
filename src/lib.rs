@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![allow(non_snake_case)]
 
+mod busy_ring;
 mod button_icons;
 mod config;
 mod feature_alert;

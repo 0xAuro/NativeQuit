@@ -36,6 +36,7 @@ extern "system" {
     fn GetTickCount64() -> u64;
 }
 
+use crate::busy_ring;
 use crate::button_icons::{self, IconId};
 use crate::config;
 use crate::feature_alert;
@@ -90,6 +91,10 @@ const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
 const MODAL_FADE_OUT_S: f32 = 0.16;
+/// Prompts out, black in. Shorter than `SAVE_RELEASE_DELAY_MS`, so the screen is covered
+/// before the Pause Menu is asked to close.
+const CLOSING_FADE_S: f32 = 0.20;
+const BUSY_RING_SIZE: f32 = 44.0;
 const PAUSE_TICK_STALE_MS: u64 = 120;
 /// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
 /// cannot immediately re-trigger `on_pause_select`.
@@ -418,6 +423,12 @@ static MODAL_SAVES: AtomicBool = AtomicBool::new(false);
 static SAVE_PENDING_RELEASE_MS: AtomicU64 = AtomicU64::new(0);
 const SAVE_RELEASE_DELAY_MS: u64 = 240;
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
+/// When the last save could not be confirmed; the notice about it is on screen since then.
+static SAVE_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+/// Set by a failed save so the next "Quit Game" shows the panel even with
+/// `skip_confirmation`: it is the only way to reach "Quit without saving".
+static SAVE_FAILED_ONCE: AtomicBool = AtomicBool::new(false);
+const SAVE_FAILED_NOTICE_S: f32 = 9.0;
 static MODAL_STATE: Mutex<QuitModalState> = Mutex::new(QuitModalState::new());
 static PAD_POLLER: Mutex<GamepadPoller> = Mutex::new(GamepadPoller::new());
 static KEY_POLLER: Mutex<KeyboardPoller> = Mutex::new(KeyboardPoller::new());
@@ -773,7 +784,7 @@ fn start_modal_close(selected: ModalButton) {
     };
 }
 
-/// Shows the full-screen saving overlay, defers releasing the pause page until the
+/// Switches the panel to its saving state, defers releasing the pause page until the
 /// confirming A/Enter press has passed so it cannot leak into Pause Menu submenus, and
 /// starts the save sequence.
 fn start_save_then_quit(release_page: bool) {
@@ -888,6 +899,8 @@ unsafe fn draw_and_update_save() {
             log::line("NativeQuit: the save could not be confirmed, the game stays open");
             quit_modal::set_process_audio_faded(false);
             SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
+            *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            SAVE_FAILED_ONCE.store(true, Ordering::Release);
             if is_saving_panel() {
                 *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
                 MODAL_VISIBLE.store(false, Ordering::Release);
@@ -907,7 +920,6 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     if !is_gameplay_paused() {
         return 0;
     }
-    let skip_confirmation = config::skip_confirmation_enabled();
     let saves = {
         let flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
         if flow.is_busy() {
@@ -916,7 +928,9 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         config::save_before_quit_enabled()
     };
     MODAL_SAVES.store(saves, Ordering::Release);
-    if skip_confirmation {
+    *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
+    if config::skip_confirmation_enabled() && !(saves && save_failed_before) {
         if saves {
             start_save_then_quit(false);
             return 1;
@@ -1368,6 +1382,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             ModalOutcome::Close => trigger_close = true,
             ModalOutcome::Quit => trigger_quit = true,
             ModalOutcome::QuitWithoutSaving => {
+                log::line("NativeQuit: quit without saving chosen");
                 MODAL_SAVES.store(false, Ordering::Release);
                 trigger_quit = true;
             }
@@ -1435,59 +1450,31 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
     let strings = crate::lang::strings();
 
-    // Start with the familiar translucent 0.82 dim, then transition to 100% opaque black
-    // right as the Pause Menu exits to trigger the autosave so the brief unpause is hidden.
-    if let Some(elapsed) = saving_elapsed {
-        let dim_t = ease_out_cubic(elapsed / 0.18);
-        let blackout_t = ease_out_cubic((elapsed - 0.18) / 0.14);
-        let alpha = 0.82 * dim_t + 0.18 * blackout_t;
-        let pulse = 0.86 + 0.14 * (elapsed * 3.2).cos();
-        let text_sz = 34.0 * scale;
-        unsafe {
-            (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.02, 0.02, 0.04, alpha, 0.0);
-            draw_crisp_text(
-                draw,
-                vw * 0.5,
-                (vh - text_sz) * 0.5,
-                static_view(strings.saving),
-                text_sz,
-                VISE_FONT_BOLD,
-                0.98,
-                0.97,
-                1.0,
-                dim_t * pulse,
-                VISE_TEXT_ALIGN_CENTER,
-            );
-        }
-        return;
-    }
-
-    if let Some(elapsed) = exiting_elapsed.filter(|_| saves) {
-        let pulse = 0.86 + 0.14 * (elapsed * 3.2).cos();
-        let text_sz = 34.0 * scale;
-        unsafe {
-            (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.02, 0.02, 0.04, 1.0, 0.0);
-            draw_crisp_text(
-                draw,
-                vw * 0.5,
-                (vh - text_sz) * 0.5,
-                static_view(strings.saving),
-                text_sz,
-                VISE_FONT_BOLD,
-                0.98,
-                0.97,
-                1.0,
-                pulse,
-                VISE_TEXT_ALIGN_CENTER,
-            );
-        }
-        return;
-    }
+    // "Save and quit" keeps the same panel until the window closes: a busy indicator replaces
+    // the prompts, and everything above the panel turns black before the Pause Menu leaves,
+    // so the moment the game runs to write its save is not seen. A plain quit has nothing to
+    // report: the whole screen turns black.
+    let closing_elapsed = saving_elapsed.or(exiting_elapsed);
+    let after_save = exiting_elapsed.is_some() && saves;
+    let busy_t = match closing_elapsed {
+        Some(_) if after_save => 1.0,
+        Some(elapsed) => ease_out_cubic(elapsed / CLOSING_FADE_S),
+        None => 0.0,
+    };
+    let prompts_alpha = alpha * (1.0 - busy_t);
 
     let panel_y = (base_panel_y + slide_y).round();
     let draw_opt_y = opt_y + slide_y;
-    let scrim_alpha = 0.38 * alpha;
-    let body = if offers_choices && exiting_elapsed.is_none() {
+    let scrim_alpha = 0.38 * alpha + 0.62 * busy_t;
+    // The question is answered once the save starts: name the choice instead.
+    let title = if saving_elapsed.is_some() || after_save {
+        strings.save_and_quit
+    } else {
+        strings.modal_title
+    };
+    let body = if saving_elapsed.is_some() || after_save {
+        strings.saving
+    } else if offers_choices {
         match render_selected {
             ModalButton::Quit => strings.save_body,
             ModalButton::QuitWithoutSaving => strings.modal_body,
@@ -1524,7 +1511,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             0.122,
             0.122,
             0.176,
-            0.98 * alpha,
+            (0.98 + 0.02 * busy_t) * alpha,
             0.0,
         );
 
@@ -1538,7 +1525,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             draw,
             margin_x,
             panel_y + 36.0 * scale,
-            static_view(crate::lang::strings().modal_title),
+            static_view(title),
             48.0 * scale,
             VISE_FONT_BOLD,
             0.97,
@@ -1590,7 +1577,8 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         } else {
             (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
         };
-        for c in &choices {
+        let show_prompts = prompts_alpha > 0.0;
+        for c in choices.iter().filter(|_| show_prompts) {
             let focused = c.button == render_selected && c.button != ModalButton::Cancel;
             if focused {
                 (draw.draw_rect)(
@@ -1602,7 +1590,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     0.94,
                     0.43,
                     0.63,
-                    alpha,
+                    prompts_alpha,
                     0.0,
                 );
             }
@@ -1615,11 +1603,21 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             };
             let highlight = focused || (c.button == ModalButton::Cancel && hover_cancel);
             draw_modal_prompt(
-                draw, c.x, draw_opt_y, c.w, opt_h, c.label, icon, key, is_pad, highlight, scale,
-                alpha,
+                draw,
+                c.x,
+                draw_opt_y,
+                c.w,
+                opt_h,
+                c.label,
+                icon,
+                key,
+                is_pad,
+                highlight,
+                scale,
+                prompts_alpha,
             );
         }
-        if !offers_choices {
+        if show_prompts && !offers_choices {
             draw_modal_prompt(
                 draw,
                 yes_x,
@@ -1632,7 +1630,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 is_pad,
                 hover_yes,
                 scale,
-                alpha,
+                prompts_alpha,
             );
             draw_modal_prompt(
                 draw,
@@ -1646,40 +1644,110 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 is_pad,
                 hover_no,
                 scale,
-                alpha,
+                prompts_alpha,
             );
         }
 
-        if let Some(elapsed) = exiting_elapsed {
-            let dim_t = ease_out_cubic(elapsed / 0.22);
-            (draw.draw_rect)(
-                draw.ctx,
-                0.0,
-                0.0,
-                vw,
-                vh,
-                0.02,
-                0.02,
-                0.04,
-                0.82 * dim_t,
-                0.0,
-            );
-            let pulse = 0.86 + 0.14 * (elapsed * 3.2).cos();
-            let text_sz = 34.0 * scale;
-            draw_crisp_text(
-                draw,
-                vw * 0.5,
-                (vh - text_sz) * 0.5,
-                static_view(crate::lang::strings().exiting),
-                text_sz,
-                VISE_FONT_BOLD,
-                0.98,
-                0.97,
-                1.0,
-                dim_t * pulse,
-                VISE_TEXT_ALIGN_CENTER,
-            );
+        if saving_elapsed.is_some() || after_save {
+            // One clock for saving and closing, so the ring does not jump in between.
+            if has_abi_110_canvas(draw) {
+                let size = BUSY_RING_SIZE * scale;
+                busy_ring::draw(
+                    draw.ctx,
+                    draw.create_canvas,
+                    draw.update_canvas,
+                    draw.draw_canvas,
+                    vw - margin_x - size,
+                    opt_y + (opt_h - size) * 0.5,
+                    size,
+                    monotonic_ms(),
+                    busy_t,
+                );
+            }
+        } else if exiting_elapsed.is_some() {
+            (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
         }
+    }
+}
+
+/// Tells the player that the save was refused and how to leave anyway. Same look as the
+/// confirmation panel, without taking any input: the game is running again.
+unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
+    let elapsed = {
+        let mut guard = SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(started) = *guard else {
+            return;
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed >= SAVE_FAILED_NOTICE_S {
+            *guard = None;
+            return;
+        }
+        elapsed
+    };
+    let vw = draw.viewport_width;
+    let vh = draw.viewport_height;
+    if vw < 320.0 || vh < 240.0 {
+        return;
+    }
+    let scale = (vh / 1080.0).clamp(0.75, 1.65);
+    let alpha = ease_out_cubic(elapsed / MODAL_FADE_IN_S)
+        * ease_out_cubic((SAVE_FAILED_NOTICE_S - elapsed) / MODAL_FADE_IN_S);
+    let margin_x = 67.0 * scale;
+    let h = (132.0 * scale).round();
+    let y = (vh - h + (1.0 - alpha) * 26.0 * scale).round();
+    let strings = crate::lang::strings();
+    unsafe {
+        (draw.draw_rect)(
+            draw.ctx,
+            0.0,
+            y,
+            vw,
+            h + 32.0 * scale,
+            0.122,
+            0.122,
+            0.176,
+            0.98 * alpha,
+            0.0,
+        );
+        (draw.draw_rect)(draw.ctx, 0.0, y, vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0);
+        draw_crisp_text(
+            draw,
+            margin_x,
+            y + 22.0 * scale,
+            static_view(strings.save_failed_title),
+            30.0 * scale,
+            VISE_FONT_BOLD,
+            0.97,
+            0.97,
+            0.99,
+            alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+        draw_fading_rule(
+            draw,
+            margin_x,
+            y + 66.0 * scale,
+            (680.0 * scale).min(vw - margin_x * 2.0),
+            2.0 * scale,
+            0.94,
+            0.43,
+            0.63,
+            0.85 * alpha,
+        );
+        draw_crisp_text(
+            draw,
+            margin_x,
+            y + 84.0 * scale,
+            static_view(strings.save_failed_body),
+            22.0 * scale,
+            VISE_FONT_REGULAR,
+            0.86,
+            0.86,
+            0.91,
+            0.96 * alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
     }
 }
 
@@ -1950,6 +2018,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     unsafe {
         draw_and_update_modal(draw);
         draw_and_update_save();
+        draw_save_failed_notice(draw);
     }
 
     if update_check::has_pending_vise() {
@@ -2561,6 +2630,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     *FEATURE_TOAST_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    busy_ring::reset();
     let session = SESSION
         .get()
         .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -2589,6 +2659,16 @@ pub extern "C" fn vise_plugin_shutdown() {
         if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
             let _ = unsafe { unreg((*host).ctx, s.tick) };
         }
+    }
+}
+
+#[cfg(test)]
+mod closing_panel_tests {
+    use super::*;
+
+    #[test]
+    fn screen_is_covered_before_the_pause_menu_is_released() {
+        assert!(CLOSING_FADE_S * 1000.0 < SAVE_RELEASE_DELAY_MS as f32);
     }
 }
 
