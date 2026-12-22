@@ -36,6 +36,7 @@ extern "system" {
     fn GetTickCount64() -> u64;
 }
 
+use crate::busy_ring;
 use crate::button_icons::{self, IconId};
 use crate::config;
 use crate::feature_alert;
@@ -93,9 +94,7 @@ const MODAL_FADE_OUT_S: f32 = 0.16;
 /// Prompts out, black in. Shorter than `SAVE_RELEASE_DELAY_MS`, so the screen is covered
 /// before the Pause Menu is asked to close.
 const CLOSING_FADE_S: f32 = 0.20;
-const BUSY_RING_DOTS: usize = 10;
-const BUSY_RING_RADIUS: f32 = 16.0;
-const BUSY_RING_TURN_S: f32 = 1.1;
+const BUSY_RING_SIZE: f32 = 44.0;
 const PAUSE_TICK_STALE_MS: u64 = 120;
 /// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
 /// cannot immediately re-trigger `on_pause_select`.
@@ -1651,55 +1650,22 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
         if saving_elapsed.is_some() || after_save {
             // One clock for saving and closing, so the ring does not jump in between.
-            let turn_ms = (BUSY_RING_TURN_S * 1000.0) as u64;
-            draw_busy_ring(
-                draw,
-                vw - margin_x - BUSY_RING_RADIUS * scale,
-                opt_y + opt_h * 0.5,
-                scale,
-                (monotonic_ms() % turn_ms) as f32 / 1000.0,
-                busy_t,
-            );
+            if has_abi_110_canvas(draw) {
+                let size = BUSY_RING_SIZE * scale;
+                busy_ring::draw(
+                    draw.ctx,
+                    draw.create_canvas,
+                    draw.update_canvas,
+                    draw.draw_canvas,
+                    vw - margin_x - size,
+                    opt_y + (opt_h - size) * 0.5,
+                    size,
+                    monotonic_ms(),
+                    busy_t,
+                );
+            }
         } else if exiting_elapsed.is_some() {
             (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
-        }
-    }
-}
-
-/// Opacity of one dot of the busy ring: a bright head followed by a fading tail.
-fn busy_dot_alpha(index: usize, elapsed_s: f32) -> f32 {
-    let head = (elapsed_s / BUSY_RING_TURN_S).fract() * BUSY_RING_DOTS as f32;
-    let behind = (head - index as f32).rem_euclid(BUSY_RING_DOTS as f32) / BUSY_RING_DOTS as f32;
-    0.14 + 0.86 * (1.0 - behind).powi(2)
-}
-
-/// Small rotating ring in the prompt corner of the panel while the game saves, then closes.
-unsafe fn draw_busy_ring(
-    draw: &ViseDrawApi,
-    cx: f32,
-    cy: f32,
-    scale: f32,
-    elapsed_s: f32,
-    alpha: f32,
-) {
-    let dot = 5.0 * scale;
-    for i in 0..BUSY_RING_DOTS {
-        let angle = i as f32 / BUSY_RING_DOTS as f32 * std::f32::consts::TAU;
-        let x = cx + angle.sin() * BUSY_RING_RADIUS * scale - dot * 0.5;
-        let y = cy - angle.cos() * BUSY_RING_RADIUS * scale - dot * 0.5;
-        unsafe {
-            (draw.draw_rect)(
-                draw.ctx,
-                x,
-                y,
-                dot,
-                dot,
-                0.98,
-                0.97,
-                1.0,
-                busy_dot_alpha(i, elapsed_s) * alpha,
-                dot * 0.5,
-            );
         }
     }
 }
@@ -2698,19 +2664,6 @@ pub extern "C" fn vise_plugin_shutdown() {
 #[cfg(test)]
 mod closing_panel_tests {
     use super::*;
-
-    #[test]
-    fn busy_ring_has_one_bright_head_that_moves() {
-        let brightest = |t: f32| {
-            (0..BUSY_RING_DOTS)
-                .max_by(|a, b| busy_dot_alpha(*a, t).total_cmp(&busy_dot_alpha(*b, t)))
-                .unwrap()
-        };
-        let step = BUSY_RING_TURN_S / BUSY_RING_DOTS as f32;
-        for i in 0..BUSY_RING_DOTS {
-            assert_eq!(brightest((i as f32 + 0.5) * step), i);
-        }
-    }
 
     #[test]
     fn screen_is_covered_before_the_pause_menu_is_released() {
