@@ -150,6 +150,7 @@ jobs:
           {
             echo "This release is a **convenient packaged build** of what is in the repo, not the only way to use NativeQuit."
             echo
+            echo "> [!NOTE]"
             echo "> Prefer not to trust a binary? [Clone the source](https://github.com/${GITHUB_REPOSITORY}), run \`cargo build --release --locked\`, rename \`NativeQuit.dll\` -> \`NativeQuit.asi\`, and copy \`NativeQuit.ini.example\` beside it."
             echo
             echo "## Install"
