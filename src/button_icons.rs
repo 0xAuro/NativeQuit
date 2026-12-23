@@ -625,14 +625,44 @@ impl IconId {
     }
 }
 
-static CACHE: Mutex<([bool; ICON_COUNT], [u32; ICON_COUNT])> =
-    Mutex::new(([false; ICON_COUNT], [0; ICON_COUNT]));
+struct IconCache {
+    ctx_key: usize,
+    ids: [u32; ICON_COUNT],
+}
+
+static CACHE: Mutex<IconCache> = Mutex::new(IconCache {
+    ctx_key: 0,
+    ids: [0; ICON_COUNT],
+});
 
 pub type CreateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
 pub type UpdateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
 pub type DrawCanvasFn =
     unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32;
 pub type DestroyCanvasFn = unsafe extern "C" fn(*mut c_void, u32);
+
+fn decode_rle_rgba(src: &[u8]) -> Vec<u8> {
+    let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
+    let mut rgba = vec![0u8; total_px * 4];
+    let mut px = 0usize;
+    let mut i = 0usize;
+    while i + 1 < src.len() && px < total_px {
+        let run = src[i] as usize;
+        let val = src[i + 1];
+        for _ in 0..run {
+            if px >= total_px {
+                break;
+            }
+            rgba[px * 4] = 255;
+            rgba[px * 4 + 1] = 255;
+            rgba[px * 4 + 2] = 255;
+            rgba[px * 4 + 3] = val;
+            px += 1;
+        }
+        i += 2;
+    }
+    rgba
+}
 
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_icon(
@@ -650,6 +680,10 @@ pub unsafe fn draw_icon(
     b: f32,
     a: f32,
 ) -> bool {
+    let ctx_key = ctx as usize;
+    if ctx_key == 0 {
+        return false;
+    }
     let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
         (create_canvas, update_canvas, draw_canvas)
     else {
@@ -658,43 +692,219 @@ pub unsafe fn draw_icon(
     let idx = id as usize;
     let cid = {
         let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.0[idx] {
-            guard.0[idx] = true;
+        if guard.ctx_key != ctx_key {
+            guard.ctx_key = ctx_key;
+            guard.ids = [0; ICON_COUNT];
+        }
+        if guard.ids[idx] == 0 {
             let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
             if new_id != 0 {
-                let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
-                let mut rgba = vec![0u8; total_px * 4];
-                let src = id.rle();
-                let mut px = 0usize;
-                let mut i = 0usize;
-                while i + 1 < src.len() && px < total_px {
-                    let run = src[i] as usize;
-                    let val = src[i + 1];
-                    for _ in 0..run {
-                        if px >= total_px {
-                            break;
-                        }
-                        rgba[px * 4] = 255;
-                        rgba[px * 4 + 1] = 255;
-                        rgba[px * 4 + 2] = 255;
-                        rgba[px * 4 + 3] = val;
-                        px += 1;
-                    }
-                    i += 2;
-                }
+                let rgba = decode_rle_rgba(id.rle());
                 if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0
                 {
-                    guard.1[idx] = new_id;
+                    guard.ids[idx] = new_id;
                 } else if let Some(destroy_fn) = destroy_canvas {
                     unsafe { destroy_fn(ctx, new_id) };
                 }
             }
         }
-        guard.1[idx]
+        guard.ids[idx]
     };
     if cid == 0 {
         return false;
     }
     let s = size.round();
     unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const ALL_ICONS: [IconId; ICON_COUNT] = [
+        IconId::XboxA,
+        IconId::XboxB,
+        IconId::PsCross,
+        IconId::PsCircle,
+        IconId::SwitchA,
+        IconId::SwitchB,
+        IconId::KeyEsc,
+        IconId::KeyEnter,
+    ];
+
+    #[test]
+    fn all_embedded_rle_icons_decode_to_full_48x48_masks() {
+        let expected_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
+        for icon in ALL_ICONS {
+            let total_runs: usize = icon
+                .rle()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| pair[0] as usize)
+                .sum();
+            assert_eq!(total_runs, expected_px, "{icon:?} RLE pixel count mismatch");
+            let rgba = decode_rle_rgba(icon.rle());
+            assert_eq!(rgba.len(), expected_px * 4);
+            // Corner pixel (0, 0) is transparent and interior has lit glyph pixels.
+            assert_eq!(rgba[3], 0, "{icon:?} top-left corner should be transparent");
+            let lit = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[3] > 128)
+                .count();
+            assert!(lit > 100, "{icon:?} expected >100 opaque pixels, got {lit}");
+        }
+    }
+
+    #[test]
+    fn cache_retries_transient_failures_and_resets_when_context_changes() {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(10);
+        static FAIL_CREATE: AtomicBool = AtomicBool::new(false);
+        static FAIL_UPDATE: AtomicBool = AtomicBool::new(false);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, w: u32, h: u32) -> u32 {
+            assert_eq!((w, h), (ICON_SIZE, ICON_SIZE));
+            if FAIL_CREATE.load(Ordering::Relaxed) {
+                0
+            } else {
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            }
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            len: usize,
+            pitch: u32,
+        ) -> i32 {
+            assert_eq!(len, (ICON_SIZE * ICON_SIZE * 4) as usize);
+            assert_eq!(pitch, ICON_SIZE * 4);
+            i32::from(!FAIL_UPDATE.load(Ordering::Relaxed))
+        }
+        unsafe extern "C" fn mock_draw(
+            _: *mut c_void,
+            id: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            i32::from(id != 0)
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            DESTROYED.store(id, Ordering::Relaxed);
+        }
+
+        let ctx1 = 0x1000usize as *mut c_void;
+        let ctx2 = 0x2000usize as *mut c_void;
+
+        // Transient create failure does not permanently poison the slot.
+        FAIL_CREATE.store(true, Ordering::Relaxed);
+        assert!(!unsafe {
+            draw_icon(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
+        FAIL_CREATE.store(false, Ordering::Relaxed);
+
+        // Transient update failure destroys the half-initialized canvas and retries cleanly.
+        FAIL_UPDATE.store(true, Ordering::Relaxed);
+        assert!(!unsafe {
+            draw_icon(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
+        assert_ne!(DESTROYED.load(Ordering::Relaxed), 0);
+        FAIL_UPDATE.store(false, Ordering::Relaxed);
+
+        assert!(unsafe {
+            draw_icon(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
+        let id_before = NEXT_ID.load(Ordering::Relaxed);
+        // Second draw on same context reuses cached canvas without allocating.
+        assert!(unsafe {
+            draw_icon(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
+        assert_eq!(NEXT_ID.load(Ordering::Relaxed), id_before);
+
+        // New draw context invalidates old IDs and allocates a fresh canvas on ctx2.
+        assert!(unsafe {
+            draw_icon(
+                ctx2,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
+        assert_eq!(NEXT_ID.load(Ordering::Relaxed), id_before + 1);
+    }
 }

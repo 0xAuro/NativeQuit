@@ -32,14 +32,19 @@ static LATEST: AtomicU16 = AtomicU16::new(0);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 /// The buttons of the PlayStation pads as XInput bits (d-pad, A, B), the left stick folded into
-/// the d-pad; 0 without one. Starts the reader the first time.
+/// the d-pad; 0 without one. Starts (or restarts after [`stop`]) the reader when needed.
 pub fn buttons() -> u16 {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return 0;
+    }
     *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
-    if thread.is_none() && !STOP.load(Ordering::Acquire) {
+    if thread.is_none() && !ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        STOP.store(false, Ordering::Release);
         *thread = std::thread::Builder::new()
             .name("nativequit-sony-hid".into())
             .spawn(reader::run)
@@ -53,12 +58,18 @@ pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Acquire)
 }
 
-/// Stops the reader and waits for it (plugin shutdown).
+/// Stops the reader, clears cached state, and waits for it (plugin shutdown).
 pub fn stop() {
+    ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
-    if let Some(thread) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    let handle = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(thread) = handle {
         let _ = thread.join();
     }
+    CONNECTED.store(false, Ordering::Release);
+    LATEST.store(0, Ordering::Release);
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ACTIVE_SHUTDOWN.store(false, Ordering::Release);
 }
 
 fn wanted() -> bool {
@@ -441,5 +452,31 @@ mod tests {
         assert_eq!(Sony::of(0x054C, 0x0CE6), Some(Sony::DualSense));
         assert_eq!(Sony::of(0x054C, 0x09CC), Some(Sony::DualShock4));
         assert_eq!(Sony::of(0x045E, 0x0B13), None);
+    }
+
+    #[test]
+    fn truncated_reports_and_short_bluetooth_packets_are_handled_safely() {
+        assert_eq!(parse(Sony::DualSense, &[], false), None);
+        assert_eq!(parse(Sony::DualSense, &[0x01; 8], false), None);
+        assert_eq!(parse(Sony::DualSense, &[0x31; 10], true), None);
+        assert_eq!(parse(Sony::DualShock4, &[0x11; 8], true), None);
+
+        // DualSense short Bluetooth report (0x01 over BT has buttons at byte 5).
+        let mut short_bt = [0u8; 16];
+        short_bt[0] = 0x01;
+        short_bt[1] = 128;
+        short_bt[2] = 128;
+        short_bt[5] = 0x08 | 0x20;
+        assert_eq!(parse(Sony::DualSense, &short_bt, true), Some(PAD_A));
+    }
+
+    #[test]
+    fn stop_clears_cached_state_and_allows_clean_restart() {
+        LATEST.store(PAD_A, Ordering::Release);
+        CONNECTED.store(true, Ordering::Release);
+        stop();
+        assert!(!is_connected());
+        assert_eq!(LATEST.load(Ordering::Acquire), 0);
+        assert!(!ACTIVE_SHUTDOWN.load(Ordering::Acquire));
     }
 }
