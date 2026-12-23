@@ -2842,9 +2842,7 @@ pub unsafe extern "C" fn vise_plugin_init(
 #[no_mangle]
 pub extern "C" fn vise_plugin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
-    if !QUITTING.load(Ordering::Acquire) {
-        quit_modal::set_process_audio_faded(false);
-    }
+    quit_modal::restore_process_audio_sync();
     crate::sony_hid::stop();
     SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
