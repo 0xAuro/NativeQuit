@@ -21,12 +21,13 @@ const OUTLINE_ALPHA: f32 = 0.95;
 const OUTLINE_SHADE: f32 = 34.0;
 
 struct RingCache {
+    ctx_key: usize,
     id: u32,
     side: u32,
     rgba: Vec<u8>,
 }
 
-/// Canvas id, side in pixels, and reused RGBA scratch buffer; an id of 0 means the host could not create it.
+/// Canvas context, id, side in pixels, and reused RGBA scratch buffer.
 static CANVAS: Mutex<Option<RingCache>> = Mutex::new(None);
 
 /// Clears the cached canvas handle and scratch buffer on plugin shutdown.
@@ -92,26 +93,41 @@ pub unsafe fn draw(
     now_ms: u64,
     alpha: f32,
 ) {
+    let ctx_key = ctx as usize;
+    if ctx_key == 0 {
+        return;
+    }
     let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
         (create_canvas, update_canvas, draw_canvas)
     else {
         return;
     };
     let size = size.round().max(1.0);
+    let side = size as u32;
     let mut guard = CANVAS.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| {
-        let side = size as u32;
+    let needs_recreate = guard
+        .as_ref()
+        .is_none_or(|c| c.ctx_key != ctx_key || c.side != side || c.id == 0);
+    if needs_recreate {
+        let mut rgba = guard.take().map(|c| c.rgba).unwrap_or_default();
         let id = unsafe { create_fn(ctx, side, side) };
-        let rgba = if id != 0 {
-            Vec::with_capacity((side * side * 4) as usize)
-        } else {
-            Vec::new()
-        };
-        RingCache { id, side, rgba }
-    });
-    if cache.id == 0 {
-        return;
+        if id == 0 {
+            return;
+        }
+        let needed = (side * side * 4) as usize;
+        if rgba.capacity() < needed {
+            rgba.reserve(needed - rgba.capacity());
+        }
+        *guard = Some(RingCache {
+            ctx_key,
+            id,
+            side,
+            rgba,
+        });
     }
+    let Some(cache) = guard.as_mut() else {
+        return;
+    };
     render_into(
         cache.side,
         (now_ms % TURN_MS) as f32 / TURN_MS as f32,
@@ -181,5 +197,141 @@ mod tests {
         assert_eq!(rgba.len(), 44 * 44 * 4);
         assert_eq!(rgba[3], 0);
         assert_ne!(rgba, render(44, 0.5));
+    }
+
+    #[test]
+    fn draw_recreates_canvas_across_resolution_or_context_changes_and_retries_zero_id() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        static LAST_SIDE: AtomicU32 = AtomicU32::new(0);
+        static DRAWN_ID: AtomicU32 = AtomicU32::new(0);
+        static FAIL_CREATE: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, w: u32, h: u32) -> u32 {
+            assert_eq!(w, h);
+            if FAIL_CREATE.load(Ordering::Relaxed) {
+                return 0;
+            }
+            LAST_SIDE.store(w, Ordering::Relaxed);
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            len: usize,
+            pitch: u32,
+        ) -> i32 {
+            let side = LAST_SIDE.load(Ordering::Relaxed);
+            assert_eq!(pitch, side * 4);
+            assert_eq!(len, (side * side * 4) as usize);
+            1
+        }
+        unsafe extern "C" fn mock_draw(
+            _: *mut c_void,
+            id: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            DRAWN_ID.store(id, Ordering::Relaxed);
+            1
+        }
+
+        reset();
+        let ctx1 = 0x100usize as *mut c_void;
+        let ctx2 = 0x200usize as *mut c_void;
+
+        // Transient create failure must not permanently disable future frames.
+        FAIL_CREATE.store(true, Ordering::Relaxed);
+        unsafe {
+            draw(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                10.0,
+                20.0,
+                44.0,
+                0,
+                1.0,
+            );
+        }
+        assert_eq!(DRAWN_ID.load(Ordering::Relaxed), 0);
+
+        FAIL_CREATE.store(false, Ordering::Relaxed);
+        unsafe {
+            draw(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                10.0,
+                20.0,
+                44.0,
+                100,
+                1.0,
+            );
+        }
+        let first_id = DRAWN_ID.load(Ordering::Relaxed);
+        assert_ne!(first_id, 0);
+        assert_eq!(LAST_SIDE.load(Ordering::Relaxed), 44);
+
+        // Same ctx and size reuses the canvas.
+        unsafe {
+            draw(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                10.0,
+                20.0,
+                44.0,
+                200,
+                1.0,
+            );
+        }
+        assert_eq!(DRAWN_ID.load(Ordering::Relaxed), first_id);
+
+        // Resolution change (44px -> 72px) allocates a fresh canvas of the new size.
+        unsafe {
+            draw(
+                ctx1,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                10.0,
+                20.0,
+                72.0,
+                300,
+                1.0,
+            );
+        }
+        let resized_id = DRAWN_ID.load(Ordering::Relaxed);
+        assert_ne!(resized_id, first_id);
+        assert_eq!(LAST_SIDE.load(Ordering::Relaxed), 72);
+
+        // Draw context recreation allocates a fresh canvas even at the same size.
+        unsafe {
+            draw(
+                ctx2,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                10.0,
+                20.0,
+                72.0,
+                400,
+                1.0,
+            );
+        }
+        assert_ne!(DRAWN_ID.load(Ordering::Relaxed), resized_id);
+        reset();
     }
 }
