@@ -494,20 +494,34 @@ struct ToastBoardHandle {
 }
 
 static TOAST_BOARD: OnceLock<Option<ToastBoardHandle>> = OnceLock::new();
-static CLOSING_EVENT: OnceLock<usize> = OnceLock::new();
+static CLOSING_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
 
 /// Signals a manual-reset named event (`Local\AuroNativeQuitClosing_<pid>`) while
 /// saving/quitting so companion overlays (e.g. NativeTransmission's gauge) stay hidden
 /// behind the black saving screen instead of popping back in when the Pause Menu closes.
 fn set_closing_event(active: bool) {
-    let handle = *CLOSING_EVENT.get_or_init(|| {
+    let mut handle = CLOSING_EVENT.load(Ordering::Acquire);
+    if handle == 0 {
+        if !active {
+            return;
+        }
         let pid = unsafe { GetCurrentProcessId() };
         let name: Vec<u16> = format!("Local\\AuroNativeQuitClosing_{pid}\0")
             .encode_utf16()
             .collect();
-        unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize }
-    });
+        let created = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize };
+        if created == 0 {
+            return;
+        }
+        match CLOSING_EVENT.compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => handle = created,
+            Err(existing) => {
+                unsafe { CloseHandle(created as HANDLE) };
+                handle = existing;
+            }
+        }
+    }
     if handle != 0 {
         unsafe {
             if active {
@@ -515,6 +529,16 @@ fn set_closing_event(active: bool) {
             } else {
                 ResetEvent(handle as HANDLE);
             }
+        }
+    }
+}
+
+fn close_closing_event() {
+    let handle = CLOSING_EVENT.swap(0, Ordering::AcqRel);
+    if handle != 0 {
+        unsafe {
+            ResetEvent(handle as HANDLE);
+            CloseHandle(handle as HANDLE);
         }
     }
 }
@@ -2827,7 +2851,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
-    set_closing_event(false);
+    close_closing_event();
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
     *SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner()) = SaveFlow::new();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
