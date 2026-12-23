@@ -899,10 +899,64 @@ fn send_escape_key() -> bool {
     true
 }
 
-/// Closes the Pause Menu matching the player's active input device (`prefer_gamepad`),
-/// alternating between SDL3 virtual Start/Menu and keyboard Esc on retries so both
-/// controller-only and keyboard/mouse players (and switchers) are handled seamlessly.
+const VISE_GAMEUI_API_CTX_OFFSET: usize = 16;
+const VISE_GAMEUI_API_PAUSE_CLOSE_OFFSET: usize = 768;
+const VISE_GAMEUI_API_PAUSE_CLOSE_SIZE: usize = 776;
+
+/// Closes the Pause Menu directly via VISE's `vise_gameui_api_v1::pause_close` (VISE >= 0.9.8).
+/// Returns `true` if `pause_close` was invoked and returned `VISE_OK` (0).
+fn try_vise_pause_close() -> bool {
+    type GetGameUiApiFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+    type PauseCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
+
+    unsafe {
+        let module = GetModuleHandleA(c"vise_core.dll".as_ptr().cast());
+        if module.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(module, c"vise_core_get_gameui_api".as_ptr().cast());
+        let Some(proc) = proc else {
+            return false;
+        };
+        let get_api: GetGameUiApiFn = std::mem::transmute(proc);
+        let mut buf = [0u8; VISE_GAMEUI_API_PAUSE_CLOSE_SIZE];
+        if get_api(buf.as_mut_ptr().cast(), buf.len() as u32) == 0 {
+            return false;
+        }
+        let copied_size = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+        if copied_size < VISE_GAMEUI_API_PAUSE_CLOSE_SIZE {
+            return false;
+        }
+        let ctx = std::ptr::read_unaligned(
+            buf.as_ptr()
+                .add(VISE_GAMEUI_API_CTX_OFFSET)
+                .cast::<*mut c_void>(),
+        );
+        let pause_close = std::ptr::read_unaligned(
+            buf.as_ptr()
+                .add(VISE_GAMEUI_API_PAUSE_CLOSE_OFFSET)
+                .cast::<Option<PauseCloseFn>>(),
+        );
+        let (Some(pause_close), false) = (pause_close, ctx.is_null()) else {
+            return false;
+        };
+        let status = pause_close(ctx);
+        if status == 0 {
+            return true;
+        }
+        crate::log::line(&format!(
+            "NativeQuit: vise_gameui_api_v1::pause_close() returned {status}; falling back to input"
+        ));
+        false
+    }
+}
+
+/// Closes the Pause Menu via VISE's `pause_close` API when available, falling back to
+/// alternating SDL3 virtual Start/Menu and keyboard Esc on older VISE builds or retries.
 pub fn press_leave_pause(prefer_gamepad: bool, attempt: u32) -> bool {
+    if attempt == 0 && try_vise_pause_close() {
+        return true;
+    }
     let use_gamepad = if attempt.is_multiple_of(2) {
         prefer_gamepad
     } else {
