@@ -1,8 +1,8 @@
 //! State machine, gamepad/mouse/keyboard input, and clean exit logic for the Quit Game modal.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -993,6 +993,9 @@ extern "system" {
 }
 
 static AUDIO_FADED_BY_US: AtomicBool = AtomicBool::new(false);
+static AUDIO_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
+static AUDIO_OP_LOCK: Mutex<()> = Mutex::new(());
 static SAVED_AUDIO_VOL_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(f32::to_bits(1.0));
 static AUDIO_RESTORE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -1055,28 +1058,51 @@ fn parse_audio_restore_marker(raw: &str) -> f32 {
 }
 
 /// Decides what volume level to apply once the process's WASAPI sessions exist on startup.
-/// - If an `audio_restore.txt` marker is present, always restore its saved level.
-/// - Otherwise, if every session for this process is stuck at `<= 1%` (0% muted from a
-///   previous exit), recover to `100%`.
+/// Each entry in `sessions` is `(volume, is_muted)`.
+/// - If an `audio_restore.txt` marker is present, restore its saved level whenever any
+///   session is muted or below `target - 0.02` (catches both 0% and partial-fade exits);
+///   if every session is already healthy at/above the saved level, return `None`.
+/// - Otherwise (no marker), if every session for this process is stuck at `<= 1%` or muted,
+///   recover to `100%`.
 /// - Otherwise leave the user's chosen Volume Mixer level untouched.
-fn startup_audio_restore_target(marker: Option<f32>, current_volumes: &[f32]) -> Option<f32> {
-    if current_volumes.is_empty() {
+fn startup_audio_restore_target(
+    marker: Option<f32>,
+    sessions: &[(f32, bool)],
+) -> Option<f32> {
+    if sessions.is_empty() {
         return None;
     }
     if let Some(target) = marker {
-        return Some(target.clamp(0.05, 1.0));
+        let clamped = target.clamp(0.05, 1.0);
+        if sessions
+            .iter()
+            .any(|&(v, muted)| muted || v < clamped - 0.02)
+        {
+            return Some(clamped);
+        }
+        return None;
     }
-    if current_volumes.iter().all(|&v| v <= 0.01) {
+    if sessions.iter().all(|&(v, muted)| muted || v <= 0.01) {
         Some(1.0)
     } else {
         None
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupAudioOutcome {
+    NoSessions,
+    AlreadyHealthy,
+    Restored,
+    RestoreFailed,
+}
+
 /// Registers `<plugin_dir>/NativeSeries/NativeQuit/audio_restore.txt` and spawns a startup
-/// watcher that waits for the game's WASAPI audio session (up to ~30s) to restore either a
-/// pending Save & Quit marker or a process session left stuck at 0% in the Volume Mixer.
+/// watcher that waits for the game's WASAPI audio session (up to 10 minutes, covering long
+/// shader rebuilds) to restore either a pending Save & Quit marker or a process session left
+/// stuck at 0% / muted in the Volume Mixer.
 pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
+    AUDIO_SHUTDOWN.store(false, Ordering::Release);
     let marker_target = if let Some(dir) = plugin_dir {
         let path = dir
             .join("NativeSeries")
@@ -1093,18 +1119,43 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
     let _ = std::thread::Builder::new()
         .name("nq-audio-restore".into())
         .spawn(move || unsafe {
-            // Wait up to 30 seconds for the game/host to create its WASAPI audio session.
-            for _ in 0..120 {
-                if AUDIO_FADED_BY_US.load(Ordering::Acquire) {
-                    break;
+            // Fast poll (250 ms) for the first 30s, then 1s polls up to 10 minutes total so
+            // slow boots / shader compilation never outlast the audio restore watcher.
+            for attempt in 0..690u32 {
+                if AUDIO_SHUTDOWN.load(Ordering::Acquire)
+                    || AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                {
+                    return;
                 }
-                if apply_startup_audio_restore(marker_target) {
-                    if marker_target.is_some() {
+                let outcome = apply_startup_audio_restore(marker_target);
+                if matches!(
+                    outcome,
+                    StartupAudioOutcome::AlreadyHealthy | StartupAudioOutcome::Restored
+                ) {
+                    // Follow-up sweep 3s later in case the host created an early audio
+                    // session before the game engine initialized its main WASAPI session.
+                    for _ in 0..12 {
+                        if AUDIO_SHUTDOWN.load(Ordering::Acquire)
+                            || AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                        {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    let follow = apply_startup_audio_restore(marker_target);
+                    if marker_target.is_some()
+                        && !AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                        && matches!(
+                            follow,
+                            StartupAudioOutcome::AlreadyHealthy | StartupAudioOutcome::Restored
+                        )
+                    {
                         clear_audio_restore_marker();
                     }
-                    break;
+                    return;
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                let sleep_ms = if attempt < 120 { 250 } else { 1_000 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
 }
@@ -1119,44 +1170,36 @@ pub fn set_process_audio_faded(fade_out: bool) {
     } else if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
     }
+    let gen = AUDIO_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let _ = std::thread::Builder::new()
         .name("nq-audio-fade".into())
         .spawn(move || unsafe {
-            apply_process_audio_fade(fade_out);
+            apply_process_audio_fade(fade_out, gen);
         });
 }
 
-/// Synchronously restores the pre-fade Volume Mixer level (called after the game window
-/// closes so Windows persists the user's real volume instead of 0%). Only clears the
-/// fallback marker file when an active audio session was actually restored.
-fn restore_process_audio_sync() {
+/// Synchronously restores the pre-fade Volume Mixer level (called on plugin shutdown and
+/// once the game window closes). Serialized against any in-flight fade-out thread so the
+/// fade loop can never overwrite the restored volume. Intentionally leaves
+/// `audio_restore.txt` intact across process exit so the next launch verifies and clears it
+/// once the live WASAPI session is up.
+pub fn restore_process_audio_sync() {
+    AUDIO_SHUTDOWN.store(true, Ordering::Release);
+    AUDIO_GEN.fetch_add(1, Ordering::AcqRel);
     if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
     }
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
-    let restored = unsafe { apply_process_audio_restore(target) };
-    if restored {
-        clear_audio_restore_marker();
-    }
+    let _ = unsafe { apply_process_audio_restore(target) };
 }
 
-unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32)>, bool) {
-    const COINIT_MULTITHREADED: u32 = 0x0;
+unsafe fn collect_device_audio_volumes(
+    device: *mut c_void,
+    self_pid: u32,
+    volumes: &mut Vec<(*mut c_void, f32, bool)>,
+) {
     const CLSCTX_ALL: u32 = 0x17;
-    const E_RENDER: u32 = 0;
-    const E_CONSOLE: u32 = 0;
-    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
-        d1: 0xBCDE_0395,
-        d2: 0xE52F,
-        d3: 0x467C,
-        d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
-    };
-    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
-        d1: 0xA956_64D2,
-        d2: 0x9614,
-        d3: 0x4F35,
-        d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
-    };
     const IID_IAUDIO_SESSION_MANAGER2: Guid = Guid {
         d1: 0x77AA_99A0,
         d2: 0x1BD6,
@@ -1176,10 +1219,122 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32)>, bool) {
         d4: [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8],
     };
 
+    let Some(m) = com_method(device, 3) else {
+        return;
+    };
+    let activate: unsafe extern "system" fn(
+        *mut c_void,
+        *const Guid,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32 = std::mem::transmute(m);
+    let mut mgr = std::ptr::null_mut();
+    if activate(
+        device,
+        &IID_IAUDIO_SESSION_MANAGER2,
+        CLSCTX_ALL,
+        std::ptr::null_mut(),
+        &mut mgr,
+    ) < 0
+        || mgr.is_null()
+    {
+        return;
+    }
+
+    if let Some(m) = com_method(mgr, 5) {
+        let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(m);
+        let mut session_enum = std::ptr::null_mut();
+        if get_enum(mgr, &mut session_enum) >= 0 && !session_enum.is_null() {
+            if let (Some(mc), Some(ms)) =
+                (com_method(session_enum, 3), com_method(session_enum, 4))
+            {
+                let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                    std::mem::transmute(mc);
+                let get_session: unsafe extern "system" fn(
+                    *mut c_void,
+                    i32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(ms);
+                let mut count = 0i32;
+                if get_count(session_enum, &mut count) >= 0 {
+                    for idx in 0..count {
+                        let mut ctrl = std::ptr::null_mut();
+                        if get_session(session_enum, idx, &mut ctrl) < 0 || ctrl.is_null() {
+                            continue;
+                        }
+                        let ctrl2 = com_query_interface(ctrl, &IID_IAUDIO_SESSION_CONTROL2);
+                        if !ctrl2.is_null() {
+                            if let Some(mp) = com_method(ctrl2, 14) {
+                                let get_pid: unsafe extern "system" fn(
+                                    *mut c_void,
+                                    *mut u32,
+                                ) -> i32 = std::mem::transmute(mp);
+                                let mut pid = 0u32;
+                                if get_pid(ctrl2, &mut pid) >= 0 && pid == self_pid {
+                                    let vol = com_query_interface(ctrl, &IID_ISIMPLE_AUDIO_VOLUME);
+                                    if !vol.is_null() {
+                                        if let Some(mv) = com_method(vol, 4) {
+                                            let get_vol: unsafe extern "system" fn(
+                                                *mut c_void,
+                                                *mut f32,
+                                            )
+                                                -> i32 = std::mem::transmute(mv);
+                                            let mut cur = 1.0f32;
+                                            let _ = get_vol(vol, &mut cur);
+                                            let mut muted = 0i32;
+                                            if let Some(mgm) = com_method(vol, 6) {
+                                                let get_mute: unsafe extern "system" fn(
+                                                    *mut c_void,
+                                                    *mut i32,
+                                                )
+                                                    -> i32 = std::mem::transmute(mgm);
+                                                let _ = get_mute(vol, &mut muted);
+                                            }
+                                            volumes.push((vol, cur.clamp(0.0, 1.0), muted != 0));
+                                        } else {
+                                            com_release(vol);
+                                        }
+                                    }
+                                }
+                            }
+                            com_release(ctrl2);
+                        }
+                        com_release(ctrl);
+                    }
+                }
+            }
+            com_release(session_enum);
+        }
+    }
+    com_release(mgr);
+}
+
+unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
+    const COINIT_MULTITHREADED: u32 = 0x0;
+    const CLSCTX_ALL: u32 = 0x17;
+    const E_RENDER: u32 = 0;
+    const E_CONSOLE: u32 = 0;
+    const DEVICE_STATE_ACTIVE: u32 = 0x1;
+    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xBCDE_0395,
+        d2: 0xE52F,
+        d3: 0x467C,
+        d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+        d1: 0xA956_64D2,
+        d2: 0x9614,
+        d3: 0x4F35,
+        d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+
     let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
     let should_uninit = hr_init >= 0;
 
-    let mut volumes: Vec<(*mut c_void, f32)> = Vec::new();
+    let mut volumes: Vec<(*mut c_void, f32, bool)> = Vec::new();
+    let self_pid = GetCurrentProcessId();
     let mut enumerator = std::ptr::null_mut();
     if CoCreateInstance(
         &CLSID_MM_DEVICE_ENUMERATOR,
@@ -1190,115 +1345,58 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32)>, bool) {
     ) >= 0
         && !enumerator.is_null()
     {
-        if let Some(m) = com_method(enumerator, 4) {
-            let get_default: unsafe extern "system" fn(
+        let mut enumerated_any = false;
+        if let Some(m) = com_method(enumerator, 3) {
+            let enum_endpoints: unsafe extern "system" fn(
                 *mut c_void,
                 u32,
                 u32,
                 *mut *mut c_void,
             ) -> i32 = std::mem::transmute(m);
-            let mut device = std::ptr::null_mut();
-            if get_default(enumerator, E_RENDER, E_CONSOLE, &mut device) >= 0 && !device.is_null() {
-                if let Some(m) = com_method(device, 3) {
-                    let activate: unsafe extern "system" fn(
+            let mut collection = std::ptr::null_mut();
+            if enum_endpoints(enumerator, E_RENDER, DEVICE_STATE_ACTIVE, &mut collection) >= 0
+                && !collection.is_null()
+            {
+                if let (Some(mc), Some(mi)) =
+                    (com_method(collection, 3), com_method(collection, 4))
+                {
+                    let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                        std::mem::transmute(mc);
+                    let item: unsafe extern "system" fn(
                         *mut c_void,
-                        *const Guid,
                         u32,
-                        *mut c_void,
                         *mut *mut c_void,
-                    ) -> i32 = std::mem::transmute(m);
-                    let mut mgr = std::ptr::null_mut();
-                    if activate(
-                        device,
-                        &IID_IAUDIO_SESSION_MANAGER2,
-                        CLSCTX_ALL,
-                        std::ptr::null_mut(),
-                        &mut mgr,
-                    ) >= 0
-                        && !mgr.is_null()
-                    {
-                        if let Some(m) = com_method(mgr, 5) {
-                            let get_enum: unsafe extern "system" fn(
-                                *mut c_void,
-                                *mut *mut c_void,
-                            )
-                                -> i32 = std::mem::transmute(m);
-                            let mut session_enum = std::ptr::null_mut();
-                            if get_enum(mgr, &mut session_enum) >= 0 && !session_enum.is_null() {
-                                if let (Some(mc), Some(ms)) =
-                                    (com_method(session_enum, 3), com_method(session_enum, 4))
-                                {
-                                    let get_count: unsafe extern "system" fn(
-                                        *mut c_void,
-                                        *mut i32,
-                                    )
-                                        -> i32 = std::mem::transmute(mc);
-                                    let get_session: unsafe extern "system" fn(
-                                        *mut c_void,
-                                        i32,
-                                        *mut *mut c_void,
-                                    )
-                                        -> i32 = std::mem::transmute(ms);
-                                    let mut count = 0i32;
-                                    let self_pid = GetCurrentProcessId();
-                                    if get_count(session_enum, &mut count) >= 0 {
-                                        for idx in 0..count {
-                                            let mut ctrl = std::ptr::null_mut();
-                                            if get_session(session_enum, idx, &mut ctrl) < 0
-                                                || ctrl.is_null()
-                                            {
-                                                continue;
-                                            }
-                                            let ctrl2 = com_query_interface(
-                                                ctrl,
-                                                &IID_IAUDIO_SESSION_CONTROL2,
-                                            );
-                                            if !ctrl2.is_null() {
-                                                if let Some(mp) = com_method(ctrl2, 14) {
-                                                    let get_pid: unsafe extern "system" fn(
-                                                        *mut c_void,
-                                                        *mut u32,
-                                                    )
-                                                        -> i32 = std::mem::transmute(mp);
-                                                    let mut pid = 0u32;
-                                                    if get_pid(ctrl2, &mut pid) >= 0
-                                                        && pid == self_pid
-                                                    {
-                                                        let vol = com_query_interface(
-                                                            ctrl,
-                                                            &IID_ISIMPLE_AUDIO_VOLUME,
-                                                        );
-                                                        if !vol.is_null() {
-                                                            if let Some(mv) = com_method(vol, 4) {
-                                                                let get_vol: unsafe extern "system" fn(
-                                                                    *mut c_void,
-                                                                    *mut f32,
-                                                                ) -> i32 = std::mem::transmute(mv);
-                                                                let mut cur = 1.0f32;
-                                                                let _ = get_vol(vol, &mut cur);
-                                                                volumes.push((
-                                                                    vol,
-                                                                    cur.clamp(0.0, 1.0),
-                                                                ));
-                                                            } else {
-                                                                com_release(vol);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                com_release(ctrl2);
-                                            }
-                                            com_release(ctrl);
-                                        }
-                                    }
-                                }
-                                com_release(session_enum);
+                    ) -> i32 = std::mem::transmute(mi);
+                    let mut count = 0u32;
+                    if get_count(collection, &mut count) >= 0 && count > 0 {
+                        enumerated_any = true;
+                        for idx in 0..count {
+                            let mut device = std::ptr::null_mut();
+                            if item(collection, idx, &mut device) >= 0 && !device.is_null() {
+                                collect_device_audio_volumes(device, self_pid, &mut volumes);
+                                com_release(device);
                             }
                         }
-                        com_release(mgr);
                     }
                 }
-                com_release(device);
+                com_release(collection);
+            }
+        }
+        if !enumerated_any {
+            if let Some(m) = com_method(enumerator, 4) {
+                let get_default: unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(m);
+                let mut device = std::ptr::null_mut();
+                if get_default(enumerator, E_RENDER, E_CONSOLE, &mut device) >= 0
+                    && !device.is_null()
+                {
+                    collect_device_audio_volumes(device, self_pid, &mut volumes);
+                    com_release(device);
+                }
             }
         }
         com_release(enumerator);
@@ -1307,20 +1405,56 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32)>, bool) {
     (volumes, should_uninit)
 }
 
-unsafe fn apply_startup_audio_restore(marker_target: Option<f32>) -> bool {
+unsafe fn set_and_verify_session_volume(vol: *mut c_void, level: f32) -> bool {
+    let clamped = level.clamp(0.0, 1.0);
+    let (Some(mv), Some(mm)) = (com_method(vol, 3), com_method(vol, 5)) else {
+        return false;
+    };
+    let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+        std::mem::transmute(mv);
+    let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+        std::mem::transmute(mm);
+    if set_vol(vol, clamped, std::ptr::null()) < 0 || set_mute(vol, 0, std::ptr::null()) < 0 {
+        return false;
+    }
+    if let Some(mgv) = com_method(vol, 4) {
+        let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+            std::mem::transmute(mgv);
+        let mut cur = 0.0f32;
+        if get_vol(vol, &mut cur) >= 0 && cur < clamped - 0.02 {
+            return false;
+        }
+    }
+    if let Some(mgm) = com_method(vol, 6) {
+        let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+            std::mem::transmute(mgm);
+        let mut muted = 0i32;
+        if get_mute(vol, &mut muted) >= 0 && muted != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn apply_startup_audio_restore(marker_target: Option<f32>) -> StartupAudioOutcome {
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if AUDIO_FADED_BY_US.load(Ordering::Acquire) {
+        return StartupAudioOutcome::AlreadyHealthy;
+    }
     let (volumes, should_uninit) = collect_own_audio_volumes();
-    let found = !volumes.is_empty();
-    let current: Vec<f32> = volumes.iter().map(|&(_, v)| v).collect();
-    let target = startup_audio_restore_target(marker_target, &current);
-    for (vol, _) in volumes {
+    if volumes.is_empty() {
+        if should_uninit {
+            CoUninitialize();
+        }
+        return StartupAudioOutcome::NoSessions;
+    }
+    let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
+    let target = startup_audio_restore_target(marker_target, &states);
+    let mut all_ok = true;
+    for (vol, _, _) in volumes {
         if let Some(level) = target {
-            if let (Some(mv), Some(mm)) = (com_method(vol, 3), com_method(vol, 5)) {
-                let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
-                    std::mem::transmute(mv);
-                let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
-                    std::mem::transmute(mm);
-                let _ = set_vol(vol, level.clamp(0.0, 1.0), std::ptr::null());
-                let _ = set_mute(vol, 0, std::ptr::null());
+            if !set_and_verify_session_volume(vol, level) {
+                all_ok = false;
             }
         }
         com_release(vol);
@@ -1328,74 +1462,95 @@ unsafe fn apply_startup_audio_restore(marker_target: Option<f32>) -> bool {
     if should_uninit {
         CoUninitialize();
     }
-    found
+    match target {
+        None => StartupAudioOutcome::AlreadyHealthy,
+        Some(level) if all_ok => {
+            log::line(&format!(
+                "NativeQuit: restored Volume Mixer level to {:.0}% (marker={})",
+                level * 100.0,
+                marker_target.is_some()
+            ));
+            StartupAudioOutcome::Restored
+        }
+        Some(_) => StartupAudioOutcome::RestoreFailed,
+    }
 }
 
 unsafe fn apply_process_audio_restore(target: f32) -> bool {
     let (volumes, should_uninit) = collect_own_audio_volumes();
-    let found = !volumes.is_empty();
-    for (vol, _) in volumes {
-        if let (Some(mv), Some(mm)) = (com_method(vol, 3), com_method(vol, 5)) {
-            let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
-                std::mem::transmute(mv);
-            let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
-                std::mem::transmute(mm);
-            let _ = set_vol(vol, target.clamp(0.0, 1.0), std::ptr::null());
-            let _ = set_mute(vol, 0, std::ptr::null());
+    let mut any_ok = false;
+    for (vol, _, _) in volumes {
+        if set_and_verify_session_volume(vol, target) {
+            any_ok = true;
         }
         com_release(vol);
     }
     if should_uninit {
         CoUninitialize();
     }
-    found
+    any_ok
 }
 
-unsafe fn apply_process_audio_fade(fade_out: bool) {
-    let (volumes, should_uninit) = collect_own_audio_volumes();
-    if !volumes.is_empty() {
-        if fade_out {
-            if let Some(&(_, first_vol)) = volumes.first() {
-                if first_vol > 0.01 {
-                    SAVED_AUDIO_VOL_BITS.store(first_vol.to_bits(), Ordering::Release);
-                    write_audio_restore_marker(first_vol);
-                }
+unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
+    if fade_out {
+        let (volumes, should_uninit) = {
+            let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if AUDIO_GEN.load(Ordering::Acquire) != gen
+                || !AUDIO_FADED_BY_US.load(Ordering::Acquire)
+            {
+                return;
             }
+            let (volumes, should_uninit) = collect_own_audio_volumes();
+            if let Some(&(_, first_vol, _)) = volumes.iter().find(|&&(_, v, _)| v > 0.01) {
+                SAVED_AUDIO_VOL_BITS.store(first_vol.to_bits(), Ordering::Release);
+                write_audio_restore_marker(first_vol);
+            }
+            (volumes, should_uninit)
+        };
+        if !volumes.is_empty() {
             const STEPS: u32 = 15;
             for step in 1..=STEPS {
-                let frac = 1.0 - (step as f32 / STEPS as f32);
-                for &(vol, start) in &volumes {
-                    if let Some(mv) = com_method(vol, 3) {
-                        let set_vol: unsafe extern "system" fn(
-                            *mut c_void,
-                            f32,
-                            *const Guid,
-                        ) -> i32 = std::mem::transmute(mv);
-                        let _ = set_vol(vol, (start * frac).clamp(0.0, 1.0), std::ptr::null());
+                {
+                    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    if AUDIO_GEN.load(Ordering::Acquire) != gen
+                        || !AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    let frac = 1.0 - (step as f32 / STEPS as f32);
+                    for &(vol, start, _) in &volumes {
+                        if let Some(mv) = com_method(vol, 3) {
+                            let set_vol: unsafe extern "system" fn(
+                                *mut c_void,
+                                f32,
+                                *const Guid,
+                            )
+                                -> i32 = std::mem::transmute(mv);
+                            let _ = set_vol(vol, (start * frac).clamp(0.0, 1.0), std::ptr::null());
+                        }
                     }
                 }
                 if step < STEPS {
                     std::thread::sleep(Duration::from_millis(12));
                 }
             }
-        } else {
-            let restore =
-                f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
-            for &(vol, _) in &volumes {
-                if let Some(mv) = com_method(vol, 3) {
-                    let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
-                        std::mem::transmute(mv);
-                    let _ = set_vol(vol, restore, std::ptr::null());
-                }
+            for (vol, _, _) in volumes {
+                com_release(vol);
             }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    } else {
+        let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if AUDIO_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        let restore =
+            f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
+        if apply_process_audio_restore(restore) {
             clear_audio_restore_marker();
         }
-        for (vol, _) in volumes {
-            com_release(vol);
-        }
-    }
-    if should_uninit {
-        CoUninitialize();
     }
 }
 
@@ -1666,13 +1821,36 @@ mod tests {
         // No sessions yet -> keep polling.
         assert_eq!(startup_audio_restore_target(Some(0.8), &[]), None);
         assert_eq!(startup_audio_restore_target(None, &[]), None);
-        // Marker present -> restore marker volume regardless of current level.
-        assert_eq!(startup_audio_restore_target(Some(0.65), &[0.0]), Some(0.65));
-        // No marker, session stuck at 0% -> recover to 100%.
-        assert_eq!(startup_audio_restore_target(None, &[0.0]), Some(1.0));
-        assert_eq!(startup_audio_restore_target(None, &[0.005, 0.0]), Some(1.0));
-        // No marker, user has a normal non-zero volume -> leave untouched.
-        assert_eq!(startup_audio_restore_target(None, &[0.4]), None);
+        // Marker present -> restore when stuck at 0%, partially faded, or muted.
+        assert_eq!(
+            startup_audio_restore_target(Some(0.65), &[(0.0, false)]),
+            Some(0.65)
+        );
+        assert_eq!(
+            startup_audio_restore_target(Some(0.8), &[(0.3, false)]),
+            Some(0.8)
+        );
+        assert_eq!(
+            startup_audio_restore_target(Some(0.8), &[(0.8, true)]),
+            Some(0.8)
+        );
+        // Marker present, but session already restored at/above saved level -> healthy no-op.
+        assert_eq!(
+            startup_audio_restore_target(Some(0.8), &[(0.8, false)]),
+            None
+        );
+        // No marker, session stuck at 0% or muted -> recover to 100%.
+        assert_eq!(startup_audio_restore_target(None, &[(0.0, false)]), Some(1.0));
+        assert_eq!(
+            startup_audio_restore_target(None, &[(0.005, false), (0.0, false)]),
+            Some(1.0)
+        );
+        assert_eq!(
+            startup_audio_restore_target(None, &[(0.7, true)]),
+            Some(1.0)
+        );
+        // No marker, user has a normal non-zero unmuted volume -> leave untouched.
+        assert_eq!(startup_audio_restore_target(None, &[(0.4, false)]), None);
     }
 
     #[test]
