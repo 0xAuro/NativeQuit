@@ -63,8 +63,8 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 
 ## How to use
 
-- Open the in-game **Pause Menu** and select **Quit Game**.
-- Confirm **YES** or **NO** using gamepad (`A`/`Cross`/`B` to quit, `B`/`Circle`/`A` to cancel — icons auto-adapt to Xbox, PlayStation, Nintendo Switch, and keyboard/mouse), mouse (hover, click, or click outside to cancel), or keyboard (`Enter` to quit, `Esc` to cancel).
+- Open the in-game **Pause Menu** and select **Quit Game** (falls back to the **VISE Plugins** list on older VISE versions without top-level entry support).
+- Confirm **YES** or **NO** using gamepad (`A`/`Cross`/`B` to quit, `B`/`Circle`/`A` to cancel — icons auto-adapt to Xbox, PlayStation, Nintendo Switch, and keyboard/mouse), mouse (hover, click, or click outside to cancel), or keyboard (`Enter`/`Space` to confirm, `Esc`/`Backspace` to cancel, and Arrow keys/`WASD` to switch choices).
 - Confirming sends the game window the same close command as `Alt+F4`; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
 - When the host does not draw overlays (VISE with `frame_gen_compat = safe`), there is no confirmation panel: **Quit Game** follows `save_before_quit` right away (if a save is refused, selecting **Quit Game** a second time quits without saving).
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
@@ -77,7 +77,7 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 > `save_before_quit = true` (enabled by default) needs a VISE build with `VISE::_STORY_SAVE_WRITE_COUNT`. Without it, Save and Quit refuses to exit instead of risking unsaved progress.
 
 > [!NOTE]
-> The game's own font atlas renders the Pause Menu entry, and VISE renders the confirmation panel from the same game fonts, so all twelve languages display correctly.
+> The game's own font atlas renders the Pause Menu entry, while the confirmation panel and alerts use VISE's overlay font for Latin/Cyrillic scripts and cached GDI system-font canvases (`Microsoft YaHei UI`, `Yu Gothic UI`, `Malgun Gothic`) for Chinese, Japanese, and Korean on ABI 1.10+ hosts.
 
 > [!NOTE]
 > Diagnostic output is written to `NativeQuit.log` next to the plugin.
