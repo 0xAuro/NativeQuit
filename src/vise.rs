@@ -34,6 +34,14 @@ extern "system" {
         bytes_to_map: usize,
     ) -> *mut c_void;
     fn GetTickCount64() -> u64;
+    fn CreateEventW(
+        attrs: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> HANDLE;
+    fn SetEvent(handle: HANDLE) -> i32;
+    fn ResetEvent(handle: HANDLE) -> i32;
 }
 
 use crate::busy_ring;
@@ -486,7 +494,30 @@ struct ToastBoardHandle {
 }
 
 static TOAST_BOARD: OnceLock<Option<ToastBoardHandle>> = OnceLock::new();
+static CLOSING_EVENT: OnceLock<usize> = OnceLock::new();
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+
+/// Signals a manual-reset named event (`Local\AuroNativeQuitClosing_<pid>`) while
+/// saving/quitting so companion overlays (e.g. NativeTransmission's gauge) stay hidden
+/// behind the black saving screen instead of popping back in when the Pause Menu closes.
+fn set_closing_event(active: bool) {
+    let handle = *CLOSING_EVENT.get_or_init(|| {
+        let pid = unsafe { GetCurrentProcessId() };
+        let name: Vec<u16> = format!("Local\\AuroNativeQuitClosing_{pid}\0")
+            .encode_utf16()
+            .collect();
+        unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize }
+    });
+    if handle != 0 {
+        unsafe {
+            if active {
+                SetEvent(handle as HANDLE);
+            } else {
+                ResetEvent(handle as HANDLE);
+            }
+        }
+    }
+}
 
 fn toast_board() -> Option<&'static ToastBoardHandle> {
     TOAST_BOARD
@@ -857,6 +888,7 @@ fn start_modal_close(selected: ModalButton) {
 /// starts the save sequence.
 fn start_save_then_quit(release_page: bool) {
     let now = monotonic_ms();
+    set_closing_event(true);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Saving(Instant::now());
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
@@ -984,6 +1016,7 @@ fn draw_and_update_save() {
         FrameAction::Quit => {
             log::line("NativeQuit: save written");
             QUITTING.store(true, Ordering::Release);
+            set_closing_event(true);
             *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
                 started: Instant::now(),
                 selected: ModalButton::Quit,
@@ -998,6 +1031,7 @@ fn draw_and_update_save() {
             *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             SAVE_FAILED_ONCE.store(true, Ordering::Release);
             if is_saving_panel() {
+                set_closing_event(false);
                 *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
                 MODAL_VISIBLE.store(false, Ordering::Release);
             }
@@ -1038,6 +1072,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         }
         PauseSelectAction::QuitWithoutSaving => {
             QUITTING.store(true, Ordering::Release);
+            set_closing_event(true);
             MODAL_OPEN.store(false, Ordering::Release);
             *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
                 started: Instant::now(),
@@ -2792,6 +2827,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+    set_closing_event(false);
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
     *SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner()) = SaveFlow::new();
     *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
