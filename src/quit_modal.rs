@@ -1065,10 +1065,7 @@ fn parse_audio_restore_marker(raw: &str) -> f32 {
 /// - Otherwise (no marker), if every session for this process is stuck at `<= 1%` or muted,
 ///   recover to `100%`.
 /// - Otherwise leave the user's chosen Volume Mixer level untouched.
-fn startup_audio_restore_target(
-    marker: Option<f32>,
-    sessions: &[(f32, bool)],
-) -> Option<f32> {
+fn startup_audio_restore_target(marker: Option<f32>, sessions: &[(f32, bool)]) -> Option<f32> {
     if sessions.is_empty() {
         return None;
     }
@@ -1247,8 +1244,7 @@ unsafe fn collect_device_audio_volumes(
             std::mem::transmute(m);
         let mut session_enum = std::ptr::null_mut();
         if get_enum(mgr, &mut session_enum) >= 0 && !session_enum.is_null() {
-            if let (Some(mc), Some(ms)) =
-                (com_method(session_enum, 3), com_method(session_enum, 4))
+            if let (Some(mc), Some(ms)) = (com_method(session_enum, 3), com_method(session_enum, 4))
             {
                 let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
                     std::mem::transmute(mc);
@@ -1270,7 +1266,8 @@ unsafe fn collect_device_audio_volumes(
                                 let get_pid: unsafe extern "system" fn(
                                     *mut c_void,
                                     *mut u32,
-                                ) -> i32 = std::mem::transmute(mp);
+                                )
+                                    -> i32 = std::mem::transmute(mp);
                                 let mut pid = 0u32;
                                 if get_pid(ctrl2, &mut pid) >= 0 && pid == self_pid {
                                     let vol = com_query_interface(ctrl, &IID_ISIMPLE_AUDIO_VOLUME);
@@ -1357,16 +1354,12 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
             if enum_endpoints(enumerator, E_RENDER, DEVICE_STATE_ACTIVE, &mut collection) >= 0
                 && !collection.is_null()
             {
-                if let (Some(mc), Some(mi)) =
-                    (com_method(collection, 3), com_method(collection, 4))
+                if let (Some(mc), Some(mi)) = (com_method(collection, 3), com_method(collection, 4))
                 {
                     let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
                         std::mem::transmute(mc);
-                    let item: unsafe extern "system" fn(
-                        *mut c_void,
-                        u32,
-                        *mut *mut c_void,
-                    ) -> i32 = std::mem::transmute(mi);
+                    let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                        std::mem::transmute(mi);
                     let mut count = 0u32;
                     if get_count(collection, &mut count) >= 0 && count > 0 {
                         enumerated_any = true;
@@ -1546,8 +1539,7 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
         if AUDIO_GEN.load(Ordering::Acquire) != gen {
             return;
         }
-        let restore =
-            f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
+        let restore = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
         if apply_process_audio_restore(restore) {
             clear_audio_restore_marker();
         }
@@ -1840,7 +1832,10 @@ mod tests {
             None
         );
         // No marker, session stuck at 0% or muted -> recover to 100%.
-        assert_eq!(startup_audio_restore_target(None, &[(0.0, false)]), Some(1.0));
+        assert_eq!(
+            startup_audio_restore_target(None, &[(0.0, false)]),
+            Some(1.0)
+        );
         assert_eq!(
             startup_audio_restore_target(None, &[(0.005, false), (0.0, false)]),
             Some(1.0)
