@@ -356,16 +356,16 @@ pub unsafe fn draw_text(
             cache.ctx_key = ctx_key;
             cache.entries.clear();
         }
-        if let Some(hit) = cache.entries.iter().find(|e| {
-            e.key.size_px == px
-                && e.key.weight == weight
-                && e.key.lang == lang.index()
-                && e.key.text == text
-        }) {
-            Some((hit.canvas_id, hit.w, hit.h))
-        } else {
-            None
-        }
+        cache
+            .entries
+            .iter()
+            .find(|e| {
+                e.key.size_px == px
+                    && e.key.weight == weight
+                    && e.key.lang == lang.index()
+                    && e.key.text == text
+            })
+            .map(|hit| (hit.canvas_id, hit.w, hit.h))
     };
 
     let (canvas_id, w, h) = match cached {
@@ -437,7 +437,7 @@ mod tests {
             rasterize_text_rgba("保存并退出", 28, 1, "Microsoft YaHei UI").expect("rasterize zh");
         assert!(w > 20 && h >= 20);
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
-        let lit_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 32).count();
+        let lit_pixels = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 32).count();
         assert!(
             lit_pixels > 50,
             "expected rendered Chinese glyphs, got {lit_pixels} lit pixels"
