@@ -535,8 +535,10 @@ fn sample_xinput_mask() -> (u16, bool) {
         }
         let mut st = XInputState::default();
         if unsafe { get_state(idx, &mut st) } != 0 {
-            XINPUT_NEXT_PROBE_MS[idx as usize]
-                .store(now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS), Ordering::Relaxed);
+            XINPUT_NEXT_PROBE_MS[idx as usize].store(
+                now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
+                Ordering::Relaxed,
+            );
             continue;
         }
         XINPUT_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
