@@ -1,7 +1,8 @@
-//! Configuration loader for `NativeQuit.ini` (supports hot-reloading `skip_confirmation`
-//! and `language`).
+//! Configuration loader for `NativeQuit.ini` (supports hot-reloading `skip_confirmation`,
+//! `save_before_quit`, and `language`).
 
 use crate::lang::Lang;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -46,9 +47,10 @@ save_before_quit = true",
     (
         "language",
         "; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
-; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,\n\
-; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu\n\
-; entry label is applied on the next game start.\n\
+; \"auto\" follows the game's own language setting; or pin one of:\n\
+; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.\n\
+; Followed live: the game is asked for its language every 10 s, and the Pause Menu\n\
+; entry is replaced with a newly registered one when that language changes.\n\
 language = auto",
     ),
 ];
@@ -178,10 +180,13 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
         let block_lines: Vec<String> = block.lines().map(str::to_string).collect();
 
         if let Some(mut insert_at) = anchor_line {
-            // Keep contiguous comment lines directly above the anchor key attached to it.
+            // Keep contiguous comment lines directly above the anchor key attached to it,
+            // stopping at `; ---` / `# ---` section dividers so headers stay above the section.
             while insert_at > 0 {
                 let prev = lines[insert_at - 1].trim();
-                if prev.starts_with(';') || prev.starts_with('#') {
+                if (prev.starts_with(';') || prev.starts_with('#'))
+                    && !is_section_divider_comment(prev)
+                {
                     insert_at -= 1;
                 } else {
                     break;
@@ -306,22 +311,44 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-fn load_file(path: &Path) {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+fn write_text_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("NativeQuit.ini");
+    let tmp = path.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
+    let atomic_res = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if atomic_res.is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, contents)
+}
+
+fn load_file(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
     let cfg = parse_config(&text);
     CHECK_UPDATES.store(cfg.check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
     SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
     crate::lang::set_pinned(cfg.language);
+    true
 }
 
 pub fn init(path: PathBuf) {
     if !path.exists() {
-        let _ = std::fs::write(&path, default_ini());
+        let _ = write_text_file_atomic(&path, &default_ini());
     } else if let Ok(existing) = std::fs::read_to_string(&path) {
         if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
-            if std::fs::write(&path, synced.text).is_ok() {
+            if write_text_file_atomic(&path, &synced.text).is_ok() {
                 if !synced.added.is_empty() {
                     crate::log::line(&format!(
                         "NativeQuit: appended missing NativeQuit.ini setting(s): {}",
@@ -337,7 +364,14 @@ pub fn init(path: PathBuf) {
             }
         }
     }
-    load_file(&path);
+    if !load_file(&path) {
+        let cfg = parse_config("");
+        CHECK_UPDATES.store(cfg.check_updates, Ordering::Relaxed);
+        WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
+        SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
+        SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
+        crate::lang::set_pinned(cfg.language);
+    }
     let mtime = file_mtime(&path);
     *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedIni { path, mtime });
 }
@@ -350,15 +384,18 @@ pub fn warn_outdated_vise_enabled() -> bool {
     WARN_OUTDATED_VISE.load(Ordering::Relaxed)
 }
 
-/// Re-reads the ini when its timestamp changed, so `skip_confirmation` and
-/// `language` apply without restarting the game.
+/// Re-reads the ini when its timestamp changed, so `skip_confirmation`,
+/// `save_before_quit`, and `language` apply without restarting the game.
+/// If the file is temporarily locked by an editor mid-save, keeps the previous
+/// mtime and active values so the next tick retries cleanly.
 fn refresh_if_changed() {
     if let Ok(mut guard) = WATCH.lock() {
         if let Some(watch) = guard.as_mut() {
-            let mtime = file_mtime(&watch.path);
-            if watch.mtime != mtime {
-                load_file(&watch.path);
-                watch.mtime = mtime;
+            let Some(mtime) = file_mtime(&watch.path) else {
+                return;
+            };
+            if watch.mtime != Some(mtime) && load_file(&watch.path) {
+                watch.mtime = Some(mtime);
             }
         }
     }
@@ -475,9 +512,10 @@ skip_confirmation = true
 save_before_quit = false
 
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
-; \"auto\" follows the game's own language; or pin one: en, fr, de, it, es, pt, pl,
-; ru, ko, ja, zh, tr. The confirmation panel follows this live, the Pause Menu
-; entry label is applied on the next game start.
+; \"auto\" follows the game's own language setting; or pin one of:
+; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.
+; Followed live: the game is asked for its language every 10 s, and the Pause Menu
+; entry is replaced with a newly registered one when that language changes.
 language = en
 ";
         let (updated, added) =
@@ -578,5 +616,55 @@ language = en
         assert!(synced.text.contains("custom_note = hello"));
         assert!(!synced.text.contains("\n\n\n"));
         assert!(sync_ini_keys(&synced.text, &["old_toggle"]).is_none());
+    }
+
+    #[test]
+    fn default_ini_matches_example_file_verbatim() {
+        let example = include_str!("../NativeQuit.ini.example").replace("\r\n", "\n");
+        assert_eq!(default_ini(), example);
+    }
+
+    #[test]
+    fn sync_ini_keys_preserves_section_divider_above_anchor_key() {
+        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nlanguage = auto\n";
+        let (updated, added) = append_missing_keys(old).expect("check_updates should be inserted");
+        assert_eq!(added, vec!["check_updates"]);
+        let div_pos = updated.find("; --- General ---").unwrap();
+        let check_pos = updated.find("check_updates = true").unwrap();
+        let warn_pos = updated.find("warn_outdated_vise = true").unwrap();
+        assert!(
+            div_pos < check_pos && check_pos < warn_pos,
+            "check_updates should be inserted below the section divider, got:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn atomic_write_creates_and_overwrites_ini_without_leaving_temp_file() {
+        use super::write_text_file_atomic;
+
+        let dir = std::env::temp_dir().join(format!(
+            "native_quit_atomic_ini_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("NativeQuit.ini");
+
+        write_text_file_atomic(&ini_path, "skip_confirmation = true\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&ini_path).unwrap(),
+            "skip_confirmation = true\n"
+        );
+        write_text_file_atomic(&ini_path, "skip_confirmation = false\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&ini_path).unwrap(),
+            "skip_confirmation = false\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["NativeQuit.ini"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

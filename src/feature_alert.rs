@@ -47,10 +47,7 @@ fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
 /// FIFO on startup and shown one at a time.
 pub const FEATURES: &[FeatureAnnouncement] = &[FeatureAnnouncement {
     id: FEATURE_SAVE_BEFORE_QUIT,
-    // TODO(post-release): Remove this temporary one-release exclusion (set back to `false`)
-    // in the next release after `save_before_quit` ships so brand-new installs silently seed it
-    // into `seen_features.txt` instead of showing the announcement toast.
-    bypass_fresh_baseline: true,
+    bypass_fresh_baseline: false,
     is_applicable: crate::config::save_before_quit_enabled,
     resolve_text: save_before_quit_text,
 }];
@@ -419,5 +416,28 @@ mod tests {
         assert!(!is_seen(&path, "f4"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn production_features_seed_silently_on_fresh_install_and_queue_on_upgrade() {
+        let fresh_root = temp_dir("prod_fresh");
+        let fresh_path = state_path(&fresh_root);
+        let fresh_queue = prepare_queue(&fresh_path, FEATURES);
+        assert!(
+            fresh_queue.is_empty(),
+            "fresh install should silently seed save_before_quit instead of showing a toast"
+        );
+        assert!(is_seen(&fresh_path, FEATURE_SAVE_BEFORE_QUIT));
+        let _ = fs::remove_dir_all(&fresh_root);
+
+        let upgrade_root = temp_dir("prod_upgrade");
+        let upgrade_path = state_path(&upgrade_root);
+        ensure_state_file_exists(&upgrade_path);
+        let upgrade_queue = prepare_queue(&upgrade_path, FEATURES);
+        if crate::config::save_before_quit_enabled() {
+            let ids: Vec<&str> = upgrade_queue.iter().map(|f| f.id).collect();
+            assert_eq!(ids, vec![FEATURE_SAVE_BEFORE_QUIT]);
+        }
+        let _ = fs::remove_dir_all(&upgrade_root);
     }
 }
