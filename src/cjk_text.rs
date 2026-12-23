@@ -195,29 +195,44 @@ pub fn rasterize_text_rgba(
         colors: [0],
     };
 
-    let mut bits: *mut c_void = ptr::null_mut();
+    let mut bits_slot = std::mem::MaybeUninit::<*mut c_void>::uninit();
     let bmp = unsafe {
-        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
+        CreateDIBSection(
+            hdc,
+            &bmi,
+            DIB_RGB_COLORS,
+            bits_slot.as_mut_ptr(),
+            ptr::null_mut(),
+            0,
+        )
     };
-    if bmp.is_null() || bits.is_null() {
+    let bits_nn = if bmp.is_null() {
+        None
+    } else {
+        ptr::NonNull::new(unsafe { bits_slot.assume_init() }.cast::<u8>())
+    };
+    let Some(bits_nn) = bits_nn else {
         unsafe {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
             SelectObject(hdc, prev_font);
             DeleteObject(font);
             DeleteDC(hdc);
         }
         return None;
-    }
+    };
 
     let prev_bmp = unsafe { SelectObject(hdc, bmp) };
     let pixel_count = (w as usize) * (h as usize);
     let byte_len = pixel_count * 4;
     let rgba = unsafe {
-        ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        std::slice::from_raw_parts_mut(bits_nn.as_ptr(), byte_len).fill(0);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, 0x00FF_FFFF);
         TextOutW(hdc, PAD_PX as i32, PAD_PX as i32, utf16.as_ptr(), len);
 
-        let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
+        let src = std::slice::from_raw_parts(bits_nn.as_ptr(), byte_len);
         let mut out = vec![0u8; byte_len];
         for i in 0..pixel_count {
             let base = i * 4;
@@ -365,8 +380,7 @@ pub unsafe fn draw_text(
             if id == 0 {
                 return false;
             }
-            let updated =
-                unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
+            let updated = unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
             if updated == 0 {
                 return false;
             }
@@ -419,8 +433,8 @@ mod tests {
 
     #[test]
     fn rasterizes_chinese_text_into_non_empty_alpha_mask() {
-        let (w, h, rgba) = rasterize_text_rgba("保存并退出", 28, 1, "Microsoft YaHei UI")
-            .expect("rasterize zh");
+        let (w, h, rgba) =
+            rasterize_text_rgba("保存并退出", 28, 1, "Microsoft YaHei UI").expect("rasterize zh");
         assert!(w > 20 && h >= 20);
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
         let lit_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 32).count();

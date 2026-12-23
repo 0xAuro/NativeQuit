@@ -284,20 +284,8 @@ unsafe fn draw_crisp_text(
                 {
                     if unsafe {
                         crate::cjk_text::draw_text(
-                            draw.ctx,
-                            create,
-                            update,
-                            draw_c,
-                            s,
-                            sx,
-                            sy,
-                            size_px,
-                            weight,
-                            r,
-                            g,
-                            b,
-                            a,
-                            align,
+                            draw.ctx, create, update, draw_c, s, sx, sy, size_px, weight, r, g, b,
+                            a, align,
                         )
                     } {
                         return;
