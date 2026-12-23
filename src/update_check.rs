@@ -2,8 +2,9 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -141,6 +142,97 @@ static HAS_PENDING_MOD: AtomicBool = AtomicBool::new(false);
 static PENDING_MOD: Mutex<Option<UpdateNotice>> = Mutex::new(None);
 static HAS_PENDING_VISE: AtomicBool = AtomicBool::new(false);
 static PENDING_VISE: Mutex<Option<UpdateNotice>> = Mutex::new(None);
+static MOD_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static VISE_WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+struct HttpCancelToken {
+    aborted: AtomicBool,
+    req_handle: Mutex<usize>,
+}
+
+impl HttpCancelToken {
+    const fn new() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            req_handle: Mutex::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.aborted.store(false, Ordering::Release);
+        *self.req_handle.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+
+    fn register(&self, req: *mut c_void) -> bool {
+        let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        *guard = req as usize;
+        true
+    }
+
+    fn close_if_owned(&self, req: *mut c_void) {
+        let should_close = {
+            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == req as usize {
+                *guard = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if should_close && !req.is_null() {
+            unsafe {
+                WinHttpCloseHandle(req);
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let handle = {
+            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, 0)
+        };
+        if handle != 0 {
+            unsafe {
+                WinHttpCloseHandle(handle as *mut c_void);
+            }
+        }
+    }
+}
+
+static MOD_CANCEL: HttpCancelToken = HttpCancelToken::new();
+static VISE_CANCEL: HttpCancelToken = HttpCancelToken::new();
+
+struct TrackedRequest<'a> {
+    raw: *mut c_void,
+    token: &'a HttpCancelToken,
+}
+
+impl<'a> TrackedRequest<'a> {
+    fn register(raw: *mut c_void, token: &'a HttpCancelToken) -> Option<Self> {
+        if raw.is_null() {
+            return None;
+        }
+        if !token.register(raw) {
+            unsafe {
+                WinHttpCloseHandle(raw);
+            }
+            return None;
+        }
+        Some(Self { raw, token })
+    }
+}
+
+impl Drop for TrackedRequest<'_> {
+    fn drop(&mut self) {
+        self.token.close_if_owned(self.raw);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Semver(u64, u64, u64);
@@ -222,7 +314,7 @@ fn fetch_latest_version() -> Option<String> {
 
     let method = to_wide_null("HEAD");
     let path = to_wide_null(LATEST_RELEASE_PATH);
-    let req = WinHttpHandle(unsafe {
+    let raw_req = unsafe {
         WinHttpOpenRequest(
             conn.0,
             method.as_ptr(),
@@ -232,32 +324,30 @@ fn fetch_latest_version() -> Option<String> {
             std::ptr::null_mut(),
             WINHTTP_FLAG_SECURE,
         )
-    });
-    if req.0.is_null() {
-        return None;
-    }
+    };
+    let req = TrackedRequest::register(raw_req, &MOD_CANCEL)?;
 
     let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
     unsafe {
         WinHttpSetOption(
-            req.0,
+            req.raw,
             WINHTTP_OPTION_DISABLE_FEATURE,
             &disable_redirects as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
     }
 
-    if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
+    if unsafe { WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
         return None;
     }
-    if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
+    if unsafe { WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) } == 0 {
         return None;
     }
 
     let mut byte_len: u32 = 0;
     unsafe {
         WinHttpQueryHeaders(
-            req.0,
+            req.raw,
             WINHTTP_QUERY_LOCATION,
             std::ptr::null(),
             std::ptr::null_mut(),
@@ -272,7 +362,7 @@ fn fetch_latest_version() -> Option<String> {
     let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
     let ok = unsafe {
         WinHttpQueryHeaders(
-            req.0,
+            req.raw,
             WINHTTP_QUERY_LOCATION,
             std::ptr::null(),
             buf.as_mut_ptr() as *mut c_void,
@@ -293,13 +383,26 @@ pub fn start_background_check() {
     if CHECK_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    MOD_CANCEL.reset();
+    let prev = MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = prev {
+        let _ = h.join();
+    }
+    let spawned = std::thread::Builder::new()
         .name("nq-update-check".into())
         .spawn(|| {
+            if MOD_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
             let Some(latest) = fetch_latest_version() else {
-                log::line("NativeQuit: update check skipped (offline or unavailable)");
+                if !MOD_CANCEL.aborted.load(Ordering::Acquire) {
+                    log::line("NativeQuit: update check skipped (offline or unavailable)");
+                }
                 return;
             };
+            if MOD_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
             if is_newer(CURRENT_VERSION, &latest) {
                 log::line(&format!(
                     "NativeQuit: update available: v{latest} (installed: v{CURRENT_VERSION})"
@@ -314,7 +417,9 @@ pub fn start_background_check() {
                     "NativeQuit: up to date (v{CURRENT_VERSION}, latest v{latest})"
                 ));
             }
-        });
+        })
+        .ok();
+    *MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
 }
 
 fn set_pending_mod(notice: UpdateNotice) {
@@ -343,19 +448,29 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
             return None;
         }
         *idx += 1;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while *idx < bytes.len() {
             let b = bytes[*idx];
             *idx += 1;
             if b == b'\\' {
-                if *idx < bytes.len() {
-                    out.push(bytes[*idx] as char);
-                    *idx += 1;
+                if *idx >= bytes.len() {
+                    return None;
+                }
+                let esc = bytes[*idx];
+                *idx += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' => out.push(esc),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    other => out.push(other),
                 }
             } else if b == b'"' {
-                return Some(out);
+                return String::from_utf8(out).ok();
             } else {
-                out.push(b as char);
+                out.push(b);
             }
         }
         None
@@ -417,8 +532,9 @@ const VISE_REQ_EVENTS: &[(&str, &str)] = &[
 ];
 
 fn register_vise_requester(short_id: &str) {
-    use std::sync::atomic::AtomicUsize;
-    static REQ_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    if REQ_HANDLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -428,15 +544,22 @@ fn register_vise_requester(short_id: &str) {
             initial_state: i32,
             name: *const u16,
         ) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcessId() -> u32;
     }
 
     let pid = unsafe { GetCurrentProcessId() };
     let name = to_wide_null(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; kept open for process lifetime.
+    // SAFETY: valid null-terminated UTF-16 name; closed on plugin shutdown.
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
-    if !handle.is_null() {
-        REQ_HANDLE.store(handle as usize, Ordering::Relaxed);
+    if !handle.is_null()
+        && REQ_HANDLE
+            .compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        unsafe {
+            CloseHandle(handle);
+        }
     }
 }
 
@@ -469,8 +592,9 @@ pub fn vise_requesters_line() -> String {
 }
 
 fn claim_vise_warning_once() -> bool {
-    use std::sync::atomic::AtomicUsize;
-    static CLAIM_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    if CLAIM_HANDLE.load(Ordering::Acquire) != 0 {
+        return true;
+    }
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
     #[link(name = "kernel32")]
@@ -488,7 +612,7 @@ fn claim_vise_warning_once() -> bool {
 
     let pid = unsafe { GetCurrentProcessId() };
     let name = to_wide_null(&format!("Local\\0xAuro_VISE_Outdated_Warned_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; winning handle stays open for process lifetime.
+    // SAFETY: valid null-terminated UTF-16 name; closed on plugin shutdown.
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if handle.is_null() {
         return true;
@@ -498,7 +622,14 @@ fn claim_vise_warning_once() -> bool {
         unsafe { CloseHandle(handle) };
         return false;
     }
-    CLAIM_HANDLE.store(handle as usize, Ordering::Relaxed);
+    if CLAIM_HANDLE
+        .compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
     true
 }
 
@@ -556,7 +687,7 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
 
     let method = to_wide_null("GET");
     let path = to_wide_null(VISE_COMPAT_PATH);
-    let req = WinHttpHandle(unsafe {
+    let raw_req = unsafe {
         WinHttpOpenRequest(
             conn.0,
             method.as_ptr(),
@@ -566,15 +697,13 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
             std::ptr::null_mut(),
             WINHTTP_FLAG_SECURE,
         )
-    });
-    if req.0.is_null() {
-        return None;
-    }
+    };
+    let req = TrackedRequest::register(raw_req, &VISE_CANCEL)?;
 
-    if unsafe { WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
+    if unsafe { WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
         return None;
     }
-    if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) } == 0 {
+    if unsafe { WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) } == 0 {
         return None;
     }
 
@@ -582,7 +711,7 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     let mut status_len = std::mem::size_of::<u32>() as u32;
     if unsafe {
         WinHttpQueryHeaders(
-            req.0,
+            req.raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             std::ptr::null(),
             std::ptr::addr_of_mut!(status_code).cast::<c_void>(),
@@ -598,11 +727,14 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     let mut body = Vec::new();
     let mut chunk = [0u8; 1024];
     while body.len() < MAX_COMPAT_BYTES {
+        if VISE_CANCEL.aborted.load(Ordering::Acquire) {
+            return None;
+        }
         let to_read = chunk.len().min(MAX_COMPAT_BYTES - body.len()) as u32;
         let mut read = 0u32;
         if unsafe {
             WinHttpReadData(
-                req.0,
+                req.raw,
                 chunk.as_mut_ptr().cast::<c_void>(),
                 to_read,
                 &mut read,
@@ -640,17 +772,29 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         return;
     };
 
-    let _ = std::thread::Builder::new()
+    VISE_CANCEL.reset();
+    let prev = VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = prev {
+        let _ = h.join();
+    }
+    let spawned = std::thread::Builder::new()
         .name("nq-vise-compat".into())
         .spawn(move || {
+            if VISE_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
             let (min_ver, rec_ver, source) = match fetch_remote_vise_compat() {
                 Some((min_v, rec_v)) => (min_v, rec_v, "remote"),
+                None if VISE_CANCEL.aborted.load(Ordering::Acquire) => return,
                 None => (
                     MIN_VISE_VERSION.to_string(),
                     RECOMMENDED_VISE_VERSION.to_string(),
                     "fallback",
                 ),
             };
+            if VISE_CANCEL.aborted.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(notice) = evaluate_vise_compat(&installed, &min_ver, &rec_ver) {
                 register_vise_requester("NQ");
                 if claim_vise_warning_once() {
@@ -668,7 +812,46 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
                     "NativeQuit: installed VISE v{installed} meets {source} pins (min v{min_ver}, rec v{rec_ver})"
                 ));
             }
-        });
+        })
+        .ok();
+    *VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
+}
+
+/// Cancels any in-flight WinHTTP requests, optionally joins worker threads (on non-quitting
+/// plugin unloads / hot-reloads before `FreeLibrary`), and closes kernel event handles.
+pub fn shutdown(join_workers: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    MOD_CANCEL.cancel();
+    VISE_CANCEL.cancel();
+    if join_workers {
+        let mod_h = MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = mod_h {
+            let _ = h.join();
+        }
+        let vise_h = VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = vise_h {
+            let _ = h.join();
+        }
+    }
+    let req = REQ_HANDLE.swap(0, Ordering::AcqRel);
+    if req != 0 {
+        unsafe {
+            CloseHandle(req as *mut c_void);
+        }
+    }
+    let claim = CLAIM_HANDLE.swap(0, Ordering::AcqRel);
+    if claim != 0 {
+        unsafe {
+            CloseHandle(claim as *mut c_void);
+        }
+    }
+    clear_pending_mod();
+    clear_pending_vise();
+    CHECK_STARTED.store(false, Ordering::Release);
 }
 
 pub fn has_pending_mod() -> bool {
@@ -772,6 +955,37 @@ mod tests {
             extract_json_string(json, "version").as_deref(),
             Some("0.8.0")
         );
+        let utf8_json =
+            r#"{ "author": "Ümlaut / 日本語", "notes": "line1\n\"quoted\"", "version": "0.9.8" }"#;
+        assert_eq!(
+            extract_json_string(utf8_json, "author").as_deref(),
+            Some("Ümlaut / 日本語")
+        );
+        assert_eq!(
+            extract_json_string(utf8_json, "notes").as_deref(),
+            Some("line1\n\"quoted\"")
+        );
+        assert_eq!(
+            extract_json_string(utf8_json, "version").as_deref(),
+            Some("0.9.8")
+        );
+        let token = super::HttpCancelToken::new();
+        token.cancel();
+        let fake_ptr = 0x1234usize as *mut std::ffi::c_void;
+        assert!(!token.register(fake_ptr));
+        // Since register returned false while aborted, close_if_owned must not touch fake_ptr.
+        token.close_if_owned(fake_ptr);
+        token.reset();
+        assert!(!token.aborted.load(std::sync::atomic::Ordering::Acquire));
+
+        super::set_pending_mod(UpdateNotice::ModUpdate {
+            current: "0.4.2".into(),
+            latest: "0.4.3".into(),
+        });
+        assert!(super::has_pending());
+        assert!(super::peek_pending().is_some());
+        super::shutdown(false);
+        assert!(!super::has_pending());
         assert!(is_newer("0.8.0", "0.9.1"));
         assert!(!is_newer("0.8.0", "0.8.0"));
         assert!(!is_newer("0.9.0", "0.8.0"));

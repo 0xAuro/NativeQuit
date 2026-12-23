@@ -15,12 +15,12 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_LBUTTON,
+    VK_CONTROL, VK_LBUTTON, VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
-    SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_TOOLWINDOW,
+    SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_TOOLWINDOW, WS_MINIMIZE,
 };
 
 use crate::log;
@@ -166,10 +166,21 @@ const POLLED_VKS: &[u32] = &[
     VK_BACK,
 ];
 
+fn foreground_own_window() -> Option<HWND> {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        return None;
+    }
+    let mut win_pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
+    (win_pid == unsafe { GetCurrentProcessId() }).then_some(fg)
+}
+
 /// Fallback Win32 keyboard poller so keyboard navigation still works on hosts where VISE
 /// `register_key` events are suppressed or intercepted.
 pub struct KeyboardPoller {
     prev_mask: u16,
+    was_ready: bool,
     ignore_until: Option<Instant>,
 }
 
@@ -177,36 +188,53 @@ impl KeyboardPoller {
     pub const fn new() -> Self {
         Self {
             prev_mask: 0,
+            was_ready: false,
             ignore_until: None,
         }
     }
 
-    fn sample_mask() -> u16 {
-        let mut win_pid: u32 = 0;
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_null() {
-            unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
-            if win_pid != unsafe { GetCurrentProcessId() } {
-                return 0;
-            }
+    /// Samples tracked virtual keys and reports `(mask, ready)`.
+    /// `ready` is `false` when the game window is not foreground (including transient null
+    /// foreground during Alt-Tab/taskbar focus shifts) or while `Ctrl`/`Alt` is held so
+    /// shortcuts like `Alt+Enter` (fullscreen toggle) never confirm or navigate the modal.
+    fn sample_state() -> (u16, bool) {
+        if foreground_own_window().is_none() {
+            return (0, false);
         }
+        let mods_down = unsafe {
+            ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0)
+        };
         let mut mask = 0u16;
         for (i, &vk) in POLLED_VKS.iter().enumerate() {
             if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
                 mask |= 1u16 << i;
             }
         }
-        mask
+        (mask, !mods_down)
     }
 
-    pub fn reset_on_open(&mut self) {
-        self.prev_mask = Self::sample_mask();
+    /// Snapshots keyboard state on modal open and returns whether an open key is currently held.
+    pub fn reset_on_open(&mut self) -> bool {
+        let (mask, ready) = Self::sample_state();
+        self.prev_mask = mask;
+        self.was_ready = ready;
         self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+        ready && mask != 0
     }
 
-    pub fn poll(&mut self) -> Vec<ModalAction> {
-        let mask = Self::sample_mask();
-        if self.ignore_until.is_some_and(|t| Instant::now() < t) {
+    fn step_mask(&mut self, mask: u16, ready: bool, now: Instant) -> Vec<ModalAction> {
+        if !ready {
+            self.prev_mask = mask;
+            self.was_ready = false;
+            return Vec::new();
+        }
+        if !self.was_ready {
+            self.prev_mask = mask;
+            self.was_ready = true;
+            return Vec::new();
+        }
+        if self.ignore_until.is_some_and(|t| now < t) {
             self.prev_mask = mask;
             return Vec::new();
         }
@@ -223,6 +251,11 @@ impl KeyboardPoller {
             }
         }
         actions
+    }
+
+    pub fn poll(&mut self) -> Vec<ModalAction> {
+        let (mask, ready) = Self::sample_state();
+        self.step_mask(mask, ready, Instant::now())
     }
 }
 
@@ -570,7 +603,8 @@ fn sample_combined_mask() -> (u16, bool) {
     let sony_connected = crate::sony_hid::is_connected();
     if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
-    } else if xi_mask != 0 && sdl_mask == 0 {
+    } else if (xi_mask != 0 && sdl_mask == 0) || (xi_connected && !sdl_connected && !sony_connected)
+    {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     let mut mask = sdl_mask | xi_mask | sony_mask;
@@ -583,21 +617,42 @@ fn sample_combined_mask() -> (u16, bool) {
     (mask, any_connected)
 }
 
+static PREWARM_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
 /// Pre-warms XInput, SDL3, and Sony HID handles off the render/UI thread at startup so the
 /// first time the user opens the Quit Game modal there is zero DLL-load or HID-enumeration hitch.
 pub fn prewarm_input_backends() {
-    let _ = std::thread::Builder::new()
+    let mut guard = PREWARM_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return;
+    }
+    *guard = std::thread::Builder::new()
         .name("nq-input-prewarm".into())
         .spawn(|| {
             let _ = resolve_sdl3_api();
             let _ = resolve_xinput_get_state();
             let _ = sample_xinput_mask();
             let _ = crate::sony_hid::buttons();
-        });
+        })
+        .ok();
+}
+
+/// Joins the background input-prewarm worker on non-quitting plugin unloads before `FreeLibrary`.
+pub fn join_prewarm_thread(join: bool) {
+    let handle = PREWARM_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if join {
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 pub struct GamepadPoller {
     prev_mask: u16,
+    was_focused: bool,
     suppress_confirm_until: Option<Instant>,
 }
 
@@ -605,21 +660,32 @@ impl GamepadPoller {
     pub const fn new() -> Self {
         Self {
             prev_mask: 0,
+            was_focused: false,
             suppress_confirm_until: None,
         }
     }
 
-    /// Snapshots current gamepad state on modal open and returns whether any gamepad is connected.
-    pub fn reset_on_open(&mut self) -> bool {
+    /// Snapshots current gamepad state on modal open and returns `(pad_active, any_connected)`.
+    pub fn reset_on_open(&mut self) -> (bool, bool) {
+        let focused = foreground_own_window().is_some();
         let (mask, connected) = sample_combined_mask();
         self.prev_mask = mask | XINPUT_A;
+        self.was_focused = focused;
         self.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(160));
-        connected
+        (focused && mask != 0, connected)
     }
 
-    pub fn poll(&mut self) -> Vec<ModalAction> {
-        let now = Instant::now();
-        let (mask, _) = sample_combined_mask();
+    fn step_mask(&mut self, mask: u16, focused: bool, now: Instant) -> Vec<ModalAction> {
+        if !focused {
+            self.prev_mask = mask;
+            self.was_focused = false;
+            return Vec::new();
+        }
+        if !self.was_focused {
+            self.prev_mask = mask;
+            self.was_focused = true;
+            return Vec::new();
+        }
         let suppress_confirm = self.suppress_confirm_until.is_some_and(|t| now < t);
         if !suppress_confirm {
             self.suppress_confirm_until = None;
@@ -647,6 +713,12 @@ impl GamepadPoller {
         }
         actions
     }
+
+    pub fn poll(&mut self) -> Vec<ModalAction> {
+        let focused = foreground_own_window().is_some();
+        let (mask, _) = sample_combined_mask();
+        self.step_mask(mask, focused, Instant::now())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -655,6 +727,27 @@ pub struct MouseSnapshot {
     pub y: f32,
     pub moved: bool,
     pub clicked: bool,
+}
+
+fn scale_client_to_viewport(
+    client_x: f32,
+    client_y: f32,
+    client_w: f32,
+    client_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let sx = if client_w > 1.0 && viewport_w > 1.0 {
+        viewport_w / client_w
+    } else {
+        1.0
+    };
+    let sy = if client_h > 1.0 && viewport_h > 1.0 {
+        viewport_h / client_h
+    } else {
+        1.0
+    };
+    (client_x * sx, client_y * sy)
 }
 
 pub struct MouseTracker {
@@ -670,21 +763,24 @@ impl MouseTracker {
         }
     }
 
+    pub fn is_left_button_down_in_foreground() -> bool {
+        foreground_own_window().is_some()
+            && unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+    }
+
     pub fn reset_on_open(&mut self) {
         self.prev_down = true;
         self.last_pos = None;
     }
 
-    pub fn poll(&mut self) -> Option<MouseSnapshot> {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.is_null() {
+    pub fn poll(&mut self, viewport_w: f32, viewport_h: f32) -> Option<MouseSnapshot> {
+        let Some(hwnd) = foreground_own_window() else {
+            // Latch `prev_down = true` while unfocused so clicking back into the game window
+            // to activate it cannot immediately trigger a modal button or outside-click cancel.
+            self.prev_down = true;
+            self.last_pos = None;
             return None;
-        }
-        let mut win_pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut win_pid) };
-        if win_pid != unsafe { GetCurrentProcessId() } {
-            return None;
-        }
+        };
         let mut pt = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut pt) } == 0 {
             return None;
@@ -692,8 +788,27 @@ impl MouseTracker {
         unsafe {
             ScreenToClient(hwnd, &mut pt);
         }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let (client_w, client_h) = if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+            ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32)
+        } else {
+            (viewport_w, viewport_h)
+        };
+        let (vx, vy) = scale_client_to_viewport(
+            pt.x as f32,
+            pt.y as f32,
+            client_w,
+            client_h,
+            viewport_w,
+            viewport_h,
+        );
         let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        Some(self.update(pt.x as f32, pt.y as f32, down))
+        Some(self.update(vx, vy, down))
     }
 
     fn update(&mut self, x: f32, y: f32, down: bool) -> MouseSnapshot {
@@ -1660,8 +1775,8 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
 }
 
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static GAME_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static GAME_WINDOW_AREA: AtomicI64 = AtomicI64::new(0);
+static LAST_GAME_WINDOW: AtomicIsize = AtomicIsize::new(0);
+static LAST_GAME_WINDOW_AREA: AtomicI64 = AtomicI64::new(0);
 
 /// How long a host gets to act on the close command before a plain `WM_CLOSE` follows.
 const EXIT_CLOSE_FALLBACK_MS: u64 = 3_000;
@@ -1671,6 +1786,28 @@ const EXIT_WINDOW_WAIT_MS: u64 = 10_000;
 /// process is stuck (it holds its textures and buffers without showing anything),
 /// so it is ended instead of left behind.
 const EXIT_TEARDOWN_GRACE_MS: u64 = 4_000;
+
+struct WindowSearch {
+    pid: u32,
+    best_hwnd: HWND,
+    best_area: i64,
+}
+
+fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> Option<i64> {
+    if (style & WS_CHILD) != 0 || (ex_style & WS_EX_TOOLWINDOW) != 0 {
+        return None;
+    }
+    // Minimized top-level windows report an iconic ~160x28 rect at (-32000, -32000);
+    // accept them with fallback priority 1 so Alt-Tab/minimize during Save & Quit still
+    // receives `WM_SYSCOMMAND` `SC_CLOSE` while any full-sized visible window wins.
+    if (style & WS_MINIMIZE) != 0 {
+        return Some(1);
+    }
+    if width < 320 || height < 200 {
+        return None;
+    }
+    Some(width * height)
+}
 
 unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
     let mut win_pid: u32 = 0;
@@ -1684,20 +1821,18 @@ unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BO
 }
 
 /// Remembers the largest visible top-level window of this process: the game's
-/// own window (both windowed and borderless fullscreen). Tool and child windows
+/// own window (windowed, borderless fullscreen, or minimized). Tool and child windows
 /// are skipped so we do not target helper or overlay windows instead of the title.
-unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOOL {
+unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> BOOL {
+    let search = unsafe { &mut *(search_param as *mut WindowSearch) };
     let mut win_pid: u32 = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut win_pid);
-        if win_pid != pid_param as u32 || IsWindowVisible(hwnd) == 0 {
+        if win_pid != search.pid || IsWindowVisible(hwnd) == 0 {
             return 1;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (style & WS_CHILD) != 0 || (ex_style & WS_EX_TOOLWINDOW) != 0 {
-            return 1;
-        }
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1709,25 +1844,39 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, pid_param: LPARAM) -> BOO
         }
         let width = i64::from(rect.right - rect.left);
         let height = i64::from(rect.bottom - rect.top);
-        if width < 320 || height < 200 {
+        let Some(area) = candidate_window_area(style, ex_style, width, height) else {
             return 1;
-        }
-        let area = width * height;
-        if area > GAME_WINDOW_AREA.load(Ordering::Relaxed) {
-            GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
-            GAME_WINDOW.store(hwnd as isize, Ordering::Relaxed);
+        };
+        if area > search.best_area {
+            search.best_area = area;
+            search.best_hwnd = hwnd;
         }
     }
     1
 }
 
 fn find_game_window() -> Option<HWND> {
-    GAME_WINDOW.store(0, Ordering::Relaxed);
-    GAME_WINDOW_AREA.store(0, Ordering::Relaxed);
-    let pid = unsafe { GetCurrentProcessId() };
-    unsafe { EnumWindows(Some(pick_game_window), pid as LPARAM) };
-    let hwnd = GAME_WINDOW.load(Ordering::Relaxed);
-    (hwnd != 0).then_some(hwnd as HWND)
+    let mut search = WindowSearch {
+        pid: unsafe { GetCurrentProcessId() },
+        best_hwnd: std::ptr::null_mut(),
+        best_area: 0,
+    };
+    unsafe {
+        EnumWindows(
+            Some(pick_game_window),
+            std::ptr::addr_of_mut!(search) as LPARAM,
+        );
+    }
+    if !search.best_hwnd.is_null() {
+        LAST_GAME_WINDOW.store(search.best_hwnd as isize, Ordering::Relaxed);
+        LAST_GAME_WINDOW_AREA.store(search.best_area, Ordering::Relaxed);
+        return Some(search.best_hwnd);
+    }
+    let cached = LAST_GAME_WINDOW.load(Ordering::Relaxed);
+    if cached != 0 && unsafe { IsWindow(cached as HWND) != 0 } {
+        return Some(cached as HWND);
+    }
+    None
 }
 
 /// Requests a graceful exit through the game window's close command and ends the
@@ -1986,5 +2135,56 @@ mod tests {
         assert!(!should_probe_xinput_slot(2_499, 2_500));
         assert!(should_probe_xinput_slot(2_500, 2_500));
         assert!(should_probe_xinput_slot(3_000, 2_500));
+    }
+
+    #[test]
+    fn keyboard_and_gamepad_pollers_suppress_unfocused_modifier_and_refocus_edges() {
+        use super::{
+            candidate_window_area, scale_client_to_viewport, GamepadPoller, KeyboardPoller,
+            WS_CHILD, WS_EX_TOOLWINDOW, WS_MINIMIZE, XINPUT_A, XINPUT_B,
+        };
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut kb = KeyboardPoller::new();
+        // Enter (index 8 in POLLED_VKS) pressed while unfocused or with Alt held (ready = false)
+        // must not fire, and must stay latched when focus/modifier clears while still held.
+        let enter_bit = 1u16 << 8;
+        assert!(kb.step_mask(enter_bit, false, t0).is_empty());
+        assert!(kb
+            .step_mask(enter_bit, true, t0 + Duration::from_millis(200))
+            .is_empty());
+        // Releasing and pressing cleanly while focused fires Confirm.
+        assert!(kb
+            .step_mask(0, true, t0 + Duration::from_millis(220))
+            .is_empty());
+        assert_eq!(
+            kb.step_mask(enter_bit, true, t0 + Duration::from_millis(240)),
+            vec![ModalAction::Confirm]
+        );
+
+        let mut pad = GamepadPoller::new();
+        assert!(pad.step_mask(XINPUT_B, false, t0).is_empty());
+        assert!(pad
+            .step_mask(XINPUT_B, true, t0 + Duration::from_millis(200))
+            .is_empty());
+        assert!(pad
+            .step_mask(0, true, t0 + Duration::from_millis(220))
+            .is_empty());
+        assert_eq!(
+            pad.step_mask(XINPUT_A, true, t0 + Duration::from_millis(240)),
+            vec![ModalAction::Confirm]
+        );
+
+        // Viewport coordinate scaling maps DPI-scaled client rects onto VISE viewport coords.
+        let (vx, vy) = scale_client_to_viewport(1280.0, 720.0, 2560.0, 1440.0, 1920.0, 1080.0);
+        assert!((vx - 960.0).abs() < 1e-3 && (vy - 540.0).abs() < 1e-3);
+
+        // Minimized game windows (160x28 iconic rect) are accepted while tool/child windows are rejected.
+        assert_eq!(candidate_window_area(WS_MINIMIZE, 0, 160, 28), Some(1));
+        assert_eq!(candidate_window_area(0, 0, 1920, 1080), Some(1920 * 1080));
+        assert_eq!(candidate_window_area(0, 0, 160, 28), None);
+        assert_eq!(candidate_window_area(WS_CHILD, 0, 1920, 1080), None);
+        assert_eq!(candidate_window_area(0, WS_EX_TOOLWINDOW, 1920, 1080), None);
     }
 }

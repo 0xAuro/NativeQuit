@@ -33,6 +33,7 @@ extern "system" {
         offset_low: u32,
         bytes_to_map: usize,
     ) -> *mut c_void;
+    fn UnmapViewOfFile(base_address: *const c_void) -> i32;
     fn GetTickCount64() -> u64;
     fn CreateEventW(
         attrs: *const c_void,
@@ -69,6 +70,8 @@ const VISE_LOG_WARN: i32 = 3;
 const VISE_TEXT_ALIGN_LEFT: i32 = 0;
 const VISE_TEXT_ALIGN_CENTER: i32 = 1;
 const VISE_TEXT_ALIGN_RIGHT: i32 = 2;
+const VISE_KEY_MOD_CTRL: u32 = 1 << 1;
+const VISE_KEY_MOD_ALT: u32 = 1 << 2;
 const VISE_KEY_MOD_REPEAT: u32 = 1 << 3;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 1;
@@ -109,6 +112,29 @@ const PAUSE_TICK_STALE_MS: u64 = 120;
 /// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
 /// cannot immediately re-trigger `on_pause_select`.
 const REOPEN_COOLDOWN_MS: u64 = 350;
+fn resolve_opening_gamepad_mode(
+    already_init: bool,
+    prev_is_pad: bool,
+    pad_active: bool,
+    pad_connected: bool,
+    kb_or_mouse_active: bool,
+) -> bool {
+    if pad_active && !kb_or_mouse_active {
+        true
+    } else if kb_or_mouse_active && !pad_active {
+        false
+    } else if !already_init {
+        pad_connected
+    } else {
+        prev_is_pad
+    }
+}
+
+fn should_handle_key_event(down: i32, modifiers: u32, modal_open: bool) -> bool {
+    down != 0
+        && (modifiers & (VISE_KEY_MOD_REPEAT | VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)) == 0
+        && modal_open
+}
 /// Debounce after opening the modal so the key press that opened it cannot immediately
 /// confirm or dismiss via `on_key`.
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
@@ -180,9 +206,7 @@ struct ViseDrawApi {
         Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32)>,
     // ABI 1.10: present when size >= offset_of!(ViseDrawApi, destroy_canvas) + 8.
     draw_rect_gradient: Option<ViseDrawRectGradientFn>,
-    #[allow(dead_code)]
     push_clip_rect: Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32)>,
-    #[allow(dead_code)]
     pop_clip_rect: Option<unsafe extern "C" fn(*mut c_void)>,
     create_canvas: Option<button_icons::CreateCanvasFn>,
     update_canvas: Option<button_icons::UpdateCanvasFn>,
@@ -195,6 +219,11 @@ static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
 
 fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
     let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
+    (draw.size as usize) >= min_size
+}
+
+fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
+    let min_size = std::mem::offset_of!(ViseDrawApi, pop_clip_rect) + std::mem::size_of::<usize>();
     (draw.size as usize) >= min_size
 }
 
@@ -292,8 +321,21 @@ unsafe fn draw_crisp_text(
                 {
                     if unsafe {
                         crate::cjk_text::draw_text(
-                            draw.ctx, create, update, draw_c, s, sx, sy, size_px, weight, r, g, b,
-                            a, align,
+                            draw.ctx,
+                            create,
+                            update,
+                            draw_c,
+                            draw.destroy_canvas,
+                            s,
+                            sx,
+                            sy,
+                            size_px,
+                            weight,
+                            r,
+                            g,
+                            b,
+                            a,
+                            align,
                         )
                     } {
                         return;
@@ -493,7 +535,8 @@ struct ToastBoardHandle {
     board: usize,
 }
 
-static TOAST_BOARD: OnceLock<Option<ToastBoardHandle>> = OnceLock::new();
+static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
+static SAVE_DRIVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static CLOSING_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
 
@@ -543,53 +586,66 @@ fn close_closing_event() {
     }
 }
 
-fn toast_board() -> Option<&'static ToastBoardHandle> {
-    TOAST_BOARD
-        .get_or_init(|| {
-            const PAGE_READWRITE: u32 = 0x04;
-            const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-            let pid = unsafe { GetCurrentProcessId() };
-            let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
-                .encode_utf16()
-                .collect();
-            let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
-            if mutex.is_null() {
-                return None;
+fn open_toast_board() -> Option<ToastBoardHandle> {
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    let pid = unsafe { GetCurrentProcessId() };
+    let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
+        .encode_utf16()
+        .collect();
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
+    if mutex.is_null() {
+        return None;
+    }
+    let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
+        .encode_utf16()
+        .collect();
+    let size = std::mem::size_of::<ToastBoard>() as u32;
+    let invalid = -1isize as HANDLE;
+    let mapping = unsafe {
+        CreateFileMappingW(
+            invalid,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            size,
+            map_name.as_ptr(),
+        )
+    };
+    if mapping.is_null() {
+        unsafe { CloseHandle(mutex) };
+        return None;
+    }
+    let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
+    if ptr.is_null() {
+        unsafe {
+            CloseHandle(mapping);
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+    Some(ToastBoardHandle {
+        mutex: mutex as usize,
+        _mapping: mapping as usize,
+        board: ptr as usize,
+    })
+}
+
+fn close_toast_board() {
+    let prev = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(h) = prev {
+        unsafe {
+            if h.board != 0 {
+                UnmapViewOfFile(h.board as *const c_void);
             }
-            let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
-                .encode_utf16()
-                .collect();
-            let size = std::mem::size_of::<ToastBoard>() as u32;
-            let invalid = -1isize as HANDLE;
-            let mapping = unsafe {
-                CreateFileMappingW(
-                    invalid,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    size,
-                    map_name.as_ptr(),
-                )
-            };
-            if mapping.is_null() {
-                unsafe { CloseHandle(mutex) };
-                return None;
+            if h._mapping != 0 {
+                CloseHandle(h._mapping as HANDLE);
             }
-            let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
-            if ptr.is_null() {
-                unsafe {
-                    CloseHandle(mapping);
-                    CloseHandle(mutex);
-                }
-                return None;
+            if h.mutex != 0 {
+                CloseHandle(h.mutex as HANDLE);
             }
-            Some(ToastBoardHandle {
-                mutex: mutex as usize,
-                _mapping: mapping as usize,
-                board: ptr as usize,
-            })
-        })
-        .as_ref()
+        }
+    }
 }
 
 fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) {
@@ -682,7 +738,11 @@ fn board_release_in(board: &mut ToastBoard, owner_key: u64) {
 fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
-    let h = toast_board()?;
+    let mut guard = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = open_toast_board();
+    }
+    let h = guard.as_ref()?;
     let wait = unsafe { WaitForSingleObject(h.mutex as HANDLE, 50) };
     if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
         return None;
@@ -941,7 +1001,14 @@ fn start_save_then_quit(release_page: bool) {
 /// A thread is needed because the script tick stops while the Pause Menu is open.
 fn drive_save_without_hud() {
     log::line("NativeQuit: the host draws no overlay, saving without the panel");
-    let _ = std::thread::Builder::new()
+    let prev = SAVE_DRIVER_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(h) = prev {
+        let _ = h.join();
+    }
+    let spawned = std::thread::Builder::new()
         .name("nq-save-driver".into())
         .spawn(|| {
             while !QUITTING.load(Ordering::Acquire) && !SHUTTING_DOWN.load(Ordering::Acquire) {
@@ -954,7 +1021,21 @@ fn drive_save_without_hud() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
             }
-        });
+        })
+        .ok();
+    *SAVE_DRIVER_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
+}
+
+fn join_save_driver_thread(join: bool) {
+    let handle = SAVE_DRIVER_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if join {
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Calls a native without arguments and returns its first result. Script thread only.
@@ -1051,11 +1132,13 @@ fn draw_and_update_save() {
         FrameAction::Abort => {
             log::line("NativeQuit: the save could not be confirmed, the game stays open");
             quit_modal::set_process_audio_faded(false);
-            SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
+            set_closing_event(false);
+            if SAVE_PENDING_RELEASE_MS.swap(0, Ordering::AcqRel) != 0 {
+                release_pause_page_to_host();
+            }
             *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             SAVE_FAILED_ONCE.store(true, Ordering::Release);
             if is_saving_panel() {
-                set_closing_event(false);
                 *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
                 MODAL_VISIBLE.store(false, Ordering::Release);
             }
@@ -1112,11 +1195,11 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .open(saves);
-    let pad_connected = PAD_POLLER
+    let (pad_active, pad_connected) = PAD_POLLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
-    KEY_POLLER
+    let kb_active = KEY_POLLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
@@ -1124,9 +1207,19 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
-    if !INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel) {
-        INPUT_IS_GAMEPAD.store(pad_connected, Ordering::Release);
-    }
+    let mouse_active = quit_modal::MouseTracker::is_left_button_down_in_foreground();
+    let already_init = INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel);
+    let prev_is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    INPUT_IS_GAMEPAD.store(
+        resolve_opening_gamepad_mode(
+            already_init,
+            prev_is_pad,
+            pad_active,
+            pad_connected,
+            kb_active || mouse_active,
+        ),
+        Ordering::Release,
+    );
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadeInPending;
     LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
@@ -1166,7 +1259,7 @@ unsafe extern "C" fn on_pause_command(
 }
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
-    if down == 0 || modifiers & VISE_KEY_MOD_REPEAT != 0 || !MODAL_OPEN.load(Ordering::Acquire) {
+    if !should_handle_key_event(down, modifiers, MODAL_OPEN.load(Ordering::Acquire)) {
         return;
     }
     INPUT_IS_GAMEPAD.store(false, Ordering::Release);
@@ -1260,15 +1353,36 @@ struct Choice {
     w: f32,
 }
 
-/// Places the three choices from left to right, ending at `right`. Each keeps room for a
-/// button icon, so nothing moves when the selection does.
-unsafe fn layout_choices(draw: &ViseDrawApi, right: f32, scale: f32) -> [Choice; 3] {
+/// Places the three choices from left to right, ending at `right`, shrinking spacing/widths
+/// slightly on narrow aspect ratios so the leftmost option never clips off-screen.
+unsafe fn layout_choices(
+    draw: &ViseDrawApi,
+    right: f32,
+    avail_w: f32,
+    scale: f32,
+) -> ([Choice; 3], f32) {
     let strings = crate::lang::strings();
+    let w_cancel =
+        unsafe { prompt_label_width(draw, strings.cancel, PROMPT_LABEL_PX * scale) } + 72.0 * scale;
+    let w_save =
+        unsafe { prompt_label_width(draw, strings.save_and_quit, PROMPT_LABEL_PX * scale) }
+            + 72.0 * scale;
+    let w_plain =
+        unsafe { prompt_label_width(draw, strings.quit_without_saving, PROMPT_LABEL_PX * scale) }
+            + 72.0 * scale;
+    let gap = 12.0 * scale;
+    let total = w_cancel + w_save + w_plain + gap * 2.0;
+    let fit = if total > avail_w && total > 1.0 {
+        (avail_w / total).clamp(0.55, 1.0)
+    } else {
+        1.0
+    };
+    let ps = scale * fit;
     let mut end = right;
     let mut place = |button, label: &'static str| {
-        let w = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * scale) } + 72.0 * scale;
+        let w = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * ps) } + 72.0 * ps;
         let x = end - w;
-        end = x - 12.0 * scale;
+        end = x - 12.0 * ps;
         Choice {
             button,
             label,
@@ -1279,7 +1393,57 @@ unsafe fn layout_choices(draw: &ViseDrawApi, right: f32, scale: f32) -> [Choice;
     let cancel = place(ModalButton::Cancel, strings.cancel);
     let save = place(ModalButton::Quit, strings.save_and_quit);
     let plain = place(ModalButton::QuitWithoutSaving, strings.quit_without_saving);
-    [plain, save, cancel]
+    ([plain, save, cancel], ps)
+}
+
+unsafe fn fit_text_px(
+    draw: &ViseDrawApi,
+    text: &str,
+    target_px: f32,
+    min_px: f32,
+    max_w: f32,
+    weight: i32,
+) -> f32 {
+    if text.is_empty() || max_w <= 1.0 {
+        return target_px;
+    }
+    let w = if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(draw) {
+        crate::cjk_text::measure_text(text, target_px, weight).0
+    } else {
+        let (mut mw, mut mh) = (0.0f32, 0.0f32);
+        let min_size =
+            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+        if (draw.size as usize) >= min_size {
+            if let Some(f) = draw.measure_text_px {
+                unsafe {
+                    f(
+                        draw.ctx,
+                        view_of(text),
+                        target_px.round(),
+                        weight,
+                        &mut mw,
+                        &mut mh,
+                    )
+                };
+                mw
+            } else {
+                unsafe {
+                    (draw.measure_text)(draw.ctx, view_of(text), target_px / 16.0, &mut mw, &mut mh)
+                };
+                mw
+            }
+        } else {
+            unsafe {
+                (draw.measure_text)(draw.ctx, view_of(text), target_px / 16.0, &mut mw, &mut mh)
+            };
+            mw
+        }
+    };
+    if w > max_w {
+        (target_px * (max_w / w)).max(min_px)
+    } else {
+        target_px
+    }
 }
 
 unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f32) -> f32 {
@@ -1459,12 +1623,13 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
     }
 
     let interactive = MODAL_OPEN.load(Ordering::Acquire);
-    let scale = (vh / 1080.0).clamp(0.75, 1.65);
+    let scale = (vh / 1080.0).min(vw / 1920.0).clamp(0.55, 1.65);
 
     // Native bottom-sheet confirmation geometry (matches native 1080p proportions)
     let base_panel_y = (vh * (757.0 / 1080.0)).round();
     let panel_h = vh - base_panel_y;
     let margin_x = 67.0 * scale;
+    let content_max_w = (vw - margin_x * 2.0).max(160.0);
 
     // Bottom-right native prompts: YES [A]   NO [B] (auto-adapts to Xbox / PlayStation / Nintendo / Keyboard)
     let opt_h = 48.0 * scale;
@@ -1478,10 +1643,11 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .choices;
-    let choices = if offers_choices {
-        Vec::from(unsafe { layout_choices(draw, vw - margin_x, scale) })
+    let (choices, choice_scale) = if offers_choices {
+        let (arr, cs) = unsafe { layout_choices(draw, vw - margin_x, content_max_w, scale) };
+        (Vec::from(arr), cs)
     } else {
-        Vec::new()
+        (Vec::new(), scale)
     };
 
     let mut selected = ModalButton::Cancel;
@@ -1497,7 +1663,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         let mouse = MOUSE_TRACKER
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .poll();
+            .poll(vw, vh);
 
         if !pad_actions.is_empty() {
             INPUT_IS_GAMEPAD.store(true, Ordering::Release);
@@ -1716,13 +1882,21 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             0.85 * alpha,
         );
 
-        // Left-aligned body text
+        // Left-aligned body text (auto-fitted to viewport width in verbose languages)
+        let body_px = fit_text_px(
+            draw,
+            body,
+            24.0 * scale,
+            (15.0 * scale).max(11.0),
+            content_max_w,
+            VISE_FONT_REGULAR,
+        );
         draw_crisp_text(
             draw,
             margin_x,
             panel_y + 132.0 * scale,
             static_view(body),
-            24.0 * scale,
+            body_px,
             VISE_FONT_REGULAR,
             0.86,
             0.86,
@@ -1780,7 +1954,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 key,
                 is_pad,
                 highlight,
-                scale,
+                choice_scale,
                 prompts_alpha,
             );
         }
@@ -1857,10 +2031,11 @@ unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
     if vw < 320.0 || vh < 240.0 {
         return;
     }
-    let scale = (vh / 1080.0).clamp(0.75, 1.65);
+    let scale = (vh / 1080.0).min(vw / 1920.0).clamp(0.55, 1.65);
     let alpha = ease_out_cubic(elapsed / MODAL_FADE_IN_S)
         * ease_out_cubic((SAVE_FAILED_NOTICE_S - elapsed) / MODAL_FADE_IN_S);
     let margin_x = 67.0 * scale;
+    let max_body_w = (vw - margin_x * 2.0).max(160.0);
     let h = (132.0 * scale).round();
     let y = (vh - h + (1.0 - alpha) * 26.0 * scale).round();
     let strings = crate::lang::strings();
@@ -1902,12 +2077,20 @@ unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
             0.63,
             0.85 * alpha,
         );
+        let body_px = fit_text_px(
+            draw,
+            strings.save_failed_body,
+            22.0 * scale,
+            (14.0 * scale).max(11.0),
+            max_body_w,
+            VISE_FONT_REGULAR,
+        );
         draw_crisp_text(
             draw,
             margin_x,
             y + 84.0 * scale,
             static_view(strings.save_failed_body),
-            22.0 * scale,
+            body_px,
             VISE_FONT_REGULAR,
             0.86,
             0.86,
@@ -2047,6 +2230,23 @@ unsafe fn draw_toast_card(
             2.0 * s,
         );
 
+        let clipped = if has_abi_110_clip(d) {
+            if let (Some(push), Some(_)) = (d.push_clip_rect, d.pop_clip_rect) {
+                push(
+                    d.ctx,
+                    (x + accent_w).round(),
+                    y.round(),
+                    (card_w - accent_w - pad_x * 0.5).max(1.0).round(),
+                    card_h.round(),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let tx = x + accent_w + pad_x;
         let mut ty = y + pad_y;
         draw_crisp_text(
@@ -2118,6 +2318,11 @@ unsafe fn draw_toast_card(
                 0.88 * alpha,
                 VISE_TEXT_ALIGN_LEFT,
             );
+        }
+        if clipped {
+            if let Some(pop) = d.pop_clip_rect {
+                pop(d.ctx);
+            }
         }
     }
 }
@@ -2690,6 +2895,7 @@ fn maybe_sync_language() {
     config::reload_if_changed();
     if !SCRIPT_FIBER_ACTIVE.load(Ordering::Relaxed) {
         read_game_language(true);
+        sync_pause_entry_label();
     }
 }
 
@@ -2860,6 +3066,24 @@ pub extern "C" fn vise_plugin_shutdown() {
     *FEATURE_TOAST_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    let join_bg = !QUITTING.load(Ordering::Acquire);
+    join_save_driver_thread(join_bg);
+    update_check::shutdown(join_bg);
+    quit_modal::join_prewarm_thread(join_bg);
+    crate::cjk_text::reset();
+    close_toast_board();
+    REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
+    TICK_COUNT.store(0, Ordering::Release);
+    LAST_TICK_MS.store(0, Ordering::Release);
+    LAST_HUD_MS.store(0, Ordering::Release);
+    SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
+    *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SAVE_FAILED_ONCE.store(false, Ordering::Release);
+    PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
+    LANG_FAILURE_LOGGED.store(false, Ordering::Release);
+    if join_bg {
+        QUITTING.store(false, Ordering::Release);
+    }
     busy_ring::reset();
     let session = SESSION
         .get()
@@ -3156,5 +3380,47 @@ mod toast_board_tests {
             super::select_pause_action(false, false, false, false),
             PauseSelectAction::QuitWithoutSaving
         );
+    }
+
+    #[test]
+    fn opening_device_mode_and_key_modifier_filters() {
+        // Explicit keyboard/mouse press on open overrides a connected idle controller.
+        assert!(!super::resolve_opening_gamepad_mode(
+            false, false, false, true, true
+        ));
+        assert!(!super::resolve_opening_gamepad_mode(
+            true, true, false, true, true
+        ));
+        // Explicit gamepad button held on open switches back from keyboard mode immediately.
+        assert!(super::resolve_opening_gamepad_mode(
+            true, false, true, true, false
+        ));
+        // With neither held on first open, falls back to whether a controller is connected.
+        assert!(super::resolve_opening_gamepad_mode(
+            false, false, false, true, false
+        ));
+        assert!(!super::resolve_opening_gamepad_mode(
+            false, false, false, false, false
+        ));
+
+        // Key callback ignores key-up, auto-repeat, Ctrl, and Alt (e.g. Alt+Enter fullscreen).
+        assert!(super::should_handle_key_event(1, 0, true));
+        assert!(!super::should_handle_key_event(0, 0, true));
+        assert!(!super::should_handle_key_event(1, 0, false));
+        assert!(!super::should_handle_key_event(
+            1,
+            super::VISE_KEY_MOD_REPEAT,
+            true
+        ));
+        assert!(!super::should_handle_key_event(
+            1,
+            super::VISE_KEY_MOD_ALT,
+            true
+        ));
+        assert!(!super::should_handle_key_event(
+            1,
+            super::VISE_KEY_MOD_CTRL,
+            true
+        ));
     }
 }
