@@ -1,8 +1,10 @@
 //! State machine, gamepad/mouse/keyboard input, and clean exit logic for the Quit Game modal.
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -994,8 +996,10 @@ extern "system" {
 
 static AUDIO_FADED_BY_US: AtomicBool = AtomicBool::new(false);
 static AUDIO_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static GAMEPLAY_READY: AtomicBool = AtomicBool::new(false);
 static AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
 static AUDIO_OP_LOCK: Mutex<()> = Mutex::new(());
+static RESTORE_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static SAVED_AUDIO_VOL_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(f32::to_bits(1.0));
 static AUDIO_RESTORE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -1038,13 +1042,26 @@ fn write_audio_restore_marker(vol: f32) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(path, format!("{vol:.4}\n"));
+        let payload = format!("{vol:.4}\n");
+        let tmp = path.with_extension("txt.tmp");
+        let wrote_atomic = std::fs::File::create(&tmp)
+            .and_then(|mut f| {
+                f.write_all(payload.as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_ok();
+        if !wrote_atomic {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(path, payload);
+        }
     }
 }
 
 fn clear_audio_restore_marker() {
     if let Some(path) = AUDIO_RESTORE_PATH.get() {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("txt.tmp"));
     }
 }
 
@@ -1057,49 +1074,78 @@ fn parse_audio_restore_marker(raw: &str) -> f32 {
         .clamp(0.05, 1.0)
 }
 
-/// Decides what volume level to apply once the process's WASAPI sessions exist on startup.
-/// Each entry in `sessions` is `(volume, is_muted)`.
-/// - If an `audio_restore.txt` marker is present, restore its saved level whenever any
-///   session is muted or below `target - 0.02` (catches both 0% and partial-fade exits);
-///   if every session is already healthy at/above the saved level, return `None`.
-/// - Otherwise (no marker), if every session for this process is stuck at `<= 1%` or muted,
-///   recover to `100%`.
-/// - Otherwise leave the user's chosen Volume Mixer level untouched.
-fn startup_audio_restore_target(marker: Option<f32>, sessions: &[(f32, bool)]) -> Option<f32> {
+/// Signals that the in-world script tick / Pause Menu UI is active so the startup audio
+/// watcher knows the main game audio engine has had a chance to initialize.
+pub fn notify_gameplay_ready() {
+    GAMEPLAY_READY.store(true, Ordering::Release);
+}
+
+/// Picks the pre-fade volume to preserve when fading out multiple WASAPI sessions.
+/// Returns `None` if every session is already silent (`muted || vol <= 1%`), so we never
+/// write a marker or touch Volume Mixer when the user intentionally muted the process.
+fn select_prefade_volume(sessions: &[(f32, bool)]) -> Option<f32> {
+    sessions
+        .iter()
+        .filter(|&&(v, muted)| !muted && v > 0.01)
+        .map(|&(v, _)| v.clamp(0.05, 1.0))
+        .reduce(f32::max)
+}
+
+/// Plans per-session startup volume targets across all active render endpoints.
+/// Each entry in `sessions` is `(volume, is_muted)`, and the returned vector has one
+/// `Option<f32>` per session (`None` = leave that session untouched):
+/// - With `marker = Some(target)`: any session whose volume is below `target - 0.02` is
+///   restored to `target` (covers both 0% and mid-fade exits). A session that the user
+///   explicitly muted at a normal volume (`vol >= target - 0.02, muted = true`) is left alone.
+/// - With `marker = None`: only runs when new sessions appear (`sessions.len() > prev_seen`).
+///   Recovers any session stuck at `<= 1%` (e.g. left at 0% by an older build or hard crash)
+///   to the highest healthy sibling session's volume (or `100%` if none), without touching
+///   healthy sibling endpoints or fighting manual Volume Mixer changes later.
+fn plan_startup_audio_restore(
+    marker: Option<f32>,
+    sessions: &[(f32, bool)],
+    prev_seen: usize,
+) -> Vec<Option<f32>> {
     if sessions.is_empty() {
-        return None;
+        return Vec::new();
     }
     if let Some(target) = marker {
         let clamped = target.clamp(0.05, 1.0);
-        if sessions
+        return sessions
             .iter()
-            .any(|&(v, muted)| muted || v < clamped - 0.02)
-        {
-            return Some(clamped);
-        }
-        return None;
+            .map(|&(v, _)| (v < clamped - 0.02).then_some(clamped))
+            .collect();
     }
-    if sessions.iter().all(|&(v, muted)| muted || v <= 0.01) {
-        Some(1.0)
-    } else {
-        None
+    if sessions.len() <= prev_seen {
+        return vec![None; sessions.len()];
     }
+    let recovery = sessions
+        .iter()
+        .filter(|&&(v, muted)| !muted && v > 0.05)
+        .map(|&(v, _)| v.clamp(0.05, 1.0))
+        .reduce(f32::max)
+        .unwrap_or(1.0);
+    sessions
+        .iter()
+        .map(|&(v, _)| (v <= 0.01).then_some(recovery))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAudioOutcome {
     NoSessions,
-    AlreadyHealthy,
-    Restored,
+    Healthy(usize),
+    Restored(usize),
     RestoreFailed,
 }
 
 /// Registers `<plugin_dir>/NativeSeries/NativeQuit/audio_restore.txt` and spawns a startup
-/// watcher that waits for the game's WASAPI audio session (up to 10 minutes, covering long
-/// shader rebuilds) to restore either a pending Save & Quit marker or a process session left
-/// stuck at 0% / muted in the Volume Mixer.
+/// watcher that waits for the game's WASAPI audio sessions (up to 10 minutes, covering long
+/// shader rebuilds) and keeps watching until gameplay UI is live + 8s so late-created engine
+/// audio sessions cannot slip past an early intro/host audio session.
 pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
     AUDIO_SHUTDOWN.store(false, Ordering::Release);
+    GAMEPLAY_READY.store(false, Ordering::Release);
     let marker_target = if let Some(dir) = plugin_dir {
         let path = dir
             .join("NativeSeries")
@@ -1113,48 +1159,64 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
         None
     };
 
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("nq-audio-restore".into())
         .spawn(move || unsafe {
-            // Fast poll (250 ms) for the first 30s, then 1s polls up to 10 minutes total so
-            // slow boots / shader compilation never outlast the audio restore watcher.
-            for attempt in 0..690u32 {
+            let boot = Instant::now();
+            let max_wait = Duration::from_secs(600);
+            let mut first_session_at: Option<Instant> = None;
+            let mut gameplay_ready_at: Option<Instant> = None;
+            let mut max_healthy_seen: usize = 0;
+
+            while boot.elapsed() < max_wait {
                 if AUDIO_SHUTDOWN.load(Ordering::Acquire)
                     || AUDIO_FADED_BY_US.load(Ordering::Acquire)
                 {
                     return;
                 }
-                let outcome = apply_startup_audio_restore(marker_target);
-                if matches!(
-                    outcome,
-                    StartupAudioOutcome::AlreadyHealthy | StartupAudioOutcome::Restored
-                ) {
-                    // Follow-up sweep 3s later in case the host created an early audio
-                    // session before the game engine initialized its main WASAPI session.
-                    for _ in 0..12 {
-                        if AUDIO_SHUTDOWN.load(Ordering::Acquire)
-                            || AUDIO_FADED_BY_US.load(Ordering::Acquire)
-                        {
+                if gameplay_ready_at.is_none() && GAMEPLAY_READY.load(Ordering::Acquire) {
+                    gameplay_ready_at = Some(Instant::now());
+                }
+
+                let outcome = apply_startup_audio_restore(marker_target, max_healthy_seen);
+                match outcome {
+                    StartupAudioOutcome::NoSessions => {
+                        max_healthy_seen = 0;
+                    }
+                    StartupAudioOutcome::RestoreFailed => {}
+                    StartupAudioOutcome::Healthy(count) | StartupAudioOutcome::Restored(count) => {
+                        let first = *first_session_at.get_or_insert_with(Instant::now);
+                        max_healthy_seen = max_healthy_seen.max(count);
+
+                        let min_settle_done = first.elapsed() >= Duration::from_secs(3);
+                        let gameplay_settled = gameplay_ready_at
+                            .is_some_and(|t| t.elapsed() >= Duration::from_secs(8));
+                        let fallback_settled = first.elapsed() >= Duration::from_secs(90);
+
+                        if min_settle_done && (gameplay_settled || fallback_settled) {
+                            if marker_target.is_some() && !AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                            {
+                                clear_audio_restore_marker();
+                            }
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(250));
                     }
-                    let follow = apply_startup_audio_restore(marker_target);
-                    if marker_target.is_some()
-                        && !AUDIO_FADED_BY_US.load(Ordering::Acquire)
-                        && matches!(
-                            follow,
-                            StartupAudioOutcome::AlreadyHealthy | StartupAudioOutcome::Restored
-                        )
-                    {
-                        clear_audio_restore_marker();
-                    }
-                    return;
                 }
-                let sleep_ms = if attempt < 120 { 250 } else { 1_000 };
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+
+                let sleep_ms =
+                    if first_session_at.is_none() && boot.elapsed() < Duration::from_secs(30) {
+                        250
+                    } else {
+                        1_000
+                    };
+                std::thread::park_timeout(Duration::from_millis(sleep_ms));
             }
-        });
+        })
+        .ok();
+
+    if let Some(handle) = spawned {
+        *RESTORE_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
 }
 
 /// Smoothly fades this process's Windows WASAPI audio sessions down to 0% over ~180 ms
@@ -1175,13 +1237,23 @@ pub fn set_process_audio_faded(fade_out: bool) {
         });
 }
 
-/// Synchronously restores the pre-fade Volume Mixer level (called on plugin shutdown and
-/// once the game window closes). Serialized against any in-flight fade-out thread so the
-/// fade loop can never overwrite the restored volume. Intentionally leaves
-/// `audio_restore.txt` intact across process exit so the next launch verifies and clears it
-/// once the live WASAPI session is up.
-pub fn restore_process_audio_sync() {
+/// Stops the startup watcher (joining it cleanly on non-quitting plugin unloads / hot-reloads
+/// so an unmapped DLL never leaves a parked thread behind) and synchronously restores the
+/// pre-fade Volume Mixer level. Serialized against any in-flight fade-out thread so the fade
+/// loop can never overwrite the restored volume. Intentionally leaves `audio_restore.txt`
+/// intact across process exit so the next launch verifies and clears it once live.
+pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
     AUDIO_SHUTDOWN.store(true, Ordering::Release);
+    let watcher = RESTORE_THREAD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(handle) = watcher {
+        handle.thread().unpark();
+        if join_watcher {
+            let _ = handle.join();
+        }
+    }
     AUDIO_GEN.fetch_add(1, Ordering::AcqRel);
     if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
@@ -1189,6 +1261,10 @@ pub fn restore_process_audio_sync() {
     let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
     let _ = unsafe { apply_process_audio_restore(target) };
+}
+
+pub fn restore_process_audio_sync() {
+    shutdown_audio_and_restore_sync(false);
 }
 
 unsafe fn collect_device_audio_volumes(
@@ -1398,17 +1474,27 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
     (volumes, should_uninit)
 }
 
-unsafe fn set_and_verify_session_volume(vol: *mut c_void, level: f32) -> bool {
+unsafe fn set_and_verify_session_volume(vol: *mut c_void, prev_vol: f32, level: f32) -> bool {
     let clamped = level.clamp(0.0, 1.0);
-    let (Some(mv), Some(mm)) = (com_method(vol, 3), com_method(vol, 5)) else {
+    let Some(mv) = com_method(vol, 3) else {
         return false;
     };
     let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
         std::mem::transmute(mv);
-    let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
-        std::mem::transmute(mm);
-    if set_vol(vol, clamped, std::ptr::null()) < 0 || set_mute(vol, 0, std::ptr::null()) < 0 {
+    if set_vol(vol, clamped, std::ptr::null()) < 0 {
         return false;
+    }
+    // Only clear mute when recovering a 0%-volume session (in case Windows auto-flagged
+    // mute at 0), never unmuting a session the user manually muted at a normal volume.
+    let unmuted_zero = prev_vol <= 0.01;
+    if unmuted_zero {
+        if let Some(mm) = com_method(vol, 5) {
+            let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+                std::mem::transmute(mm);
+            if set_mute(vol, 0, std::ptr::null()) < 0 {
+                return false;
+            }
+        }
     }
     if let Some(mgv) = com_method(vol, 4) {
         let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
@@ -1418,35 +1504,44 @@ unsafe fn set_and_verify_session_volume(vol: *mut c_void, level: f32) -> bool {
             return false;
         }
     }
-    if let Some(mgm) = com_method(vol, 6) {
-        let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
-            std::mem::transmute(mgm);
-        let mut muted = 0i32;
-        if get_mute(vol, &mut muted) >= 0 && muted != 0 {
-            return false;
+    if unmuted_zero {
+        if let Some(mgm) = com_method(vol, 6) {
+            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                std::mem::transmute(mgm);
+            let mut muted = 0i32;
+            if get_mute(vol, &mut muted) >= 0 && muted != 0 {
+                return false;
+            }
         }
     }
     true
 }
 
-unsafe fn apply_startup_audio_restore(marker_target: Option<f32>) -> StartupAudioOutcome {
+unsafe fn apply_startup_audio_restore(
+    marker_target: Option<f32>,
+    prev_seen: usize,
+) -> StartupAudioOutcome {
     let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if AUDIO_FADED_BY_US.load(Ordering::Acquire) {
-        return StartupAudioOutcome::AlreadyHealthy;
+        return StartupAudioOutcome::Healthy(prev_seen);
     }
     let (volumes, should_uninit) = collect_own_audio_volumes();
-    if volumes.is_empty() {
+    let count = volumes.len();
+    if count == 0 {
         if should_uninit {
             CoUninitialize();
         }
         return StartupAudioOutcome::NoSessions;
     }
     let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
-    let target = startup_audio_restore_target(marker_target, &states);
+    let plan = plan_startup_audio_restore(marker_target, &states, prev_seen);
+    let mut any_restored = None;
     let mut all_ok = true;
-    for (vol, _, _) in volumes {
+    for ((vol, prev_v, _), target) in volumes.into_iter().zip(plan) {
         if let Some(level) = target {
-            if !set_and_verify_session_volume(vol, level) {
+            if set_and_verify_session_volume(vol, prev_v, level) {
+                any_restored = Some(level);
+            } else {
                 all_ok = false;
             }
         }
@@ -1455,25 +1550,25 @@ unsafe fn apply_startup_audio_restore(marker_target: Option<f32>) -> StartupAudi
     if should_uninit {
         CoUninitialize();
     }
-    match target {
-        None => StartupAudioOutcome::AlreadyHealthy,
-        Some(level) if all_ok => {
-            log::line(&format!(
-                "NativeQuit: restored Volume Mixer level to {:.0}% (marker={})",
-                level * 100.0,
-                marker_target.is_some()
-            ));
-            StartupAudioOutcome::Restored
-        }
-        Some(_) => StartupAudioOutcome::RestoreFailed,
+    if !all_ok {
+        StartupAudioOutcome::RestoreFailed
+    } else if let Some(level) = any_restored {
+        log::line(&format!(
+            "NativeQuit: restored Volume Mixer level to {:.0}% (marker={}, sessions={count})",
+            level * 100.0,
+            marker_target.is_some()
+        ));
+        StartupAudioOutcome::Restored(count)
+    } else {
+        StartupAudioOutcome::Healthy(count)
     }
 }
 
 unsafe fn apply_process_audio_restore(target: f32) -> bool {
     let (volumes, should_uninit) = collect_own_audio_volumes();
     let mut any_ok = false;
-    for (vol, _, _) in volumes {
-        if set_and_verify_session_volume(vol, target) {
+    for (vol, prev_v, _) in volumes {
+        if prev_v >= target - 0.02 || set_and_verify_session_volume(vol, prev_v, target) {
             any_ok = true;
         }
         com_release(vol);
@@ -1486,7 +1581,7 @@ unsafe fn apply_process_audio_restore(target: f32) -> bool {
 
 unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
     if fade_out {
-        let (volumes, should_uninit) = {
+        let (audible, should_uninit) = {
             let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if AUDIO_GEN.load(Ordering::Acquire) != gen
                 || !AUDIO_FADED_BY_US.load(Ordering::Acquire)
@@ -1494,13 +1589,31 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                 return;
             }
             let (volumes, should_uninit) = collect_own_audio_volumes();
-            if let Some(&(_, first_vol, _)) = volumes.iter().find(|&&(_, v, _)| v > 0.01) {
-                SAVED_AUDIO_VOL_BITS.store(first_vol.to_bits(), Ordering::Release);
-                write_audio_restore_marker(first_vol);
+            let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
+            let Some(saved_vol) = select_prefade_volume(&states) else {
+                for (vol, _, _) in volumes {
+                    com_release(vol);
+                }
+                if should_uninit {
+                    CoUninitialize();
+                }
+                AUDIO_FADED_BY_US.store(false, Ordering::Release);
+                return;
+            };
+            SAVED_AUDIO_VOL_BITS.store(saved_vol.to_bits(), Ordering::Release);
+            write_audio_restore_marker(saved_vol);
+
+            let mut audible = Vec::with_capacity(volumes.len());
+            for (vol, start, muted) in volumes {
+                if !muted && start > 0.01 {
+                    audible.push((vol, start));
+                } else {
+                    com_release(vol);
+                }
             }
-            (volumes, should_uninit)
+            (audible, should_uninit)
         };
-        if !volumes.is_empty() {
+        if !audible.is_empty() {
             const STEPS: u32 = 15;
             for step in 1..=STEPS {
                 {
@@ -1511,7 +1624,7 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                         break;
                     }
                     let frac = 1.0 - (step as f32 / STEPS as f32);
-                    for &(vol, start, _) in &volumes {
+                    for &(vol, start) in &audible {
                         if let Some(mv) = com_method(vol, 3) {
                             let set_vol: unsafe extern "system" fn(
                                 *mut c_void,
@@ -1527,7 +1640,7 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                     std::thread::sleep(Duration::from_millis(12));
                 }
             }
-            for (vol, _, _) in volumes {
+            for (vol, _) in audible {
                 com_release(vol);
             }
         }
@@ -1804,48 +1917,64 @@ mod tests {
 
     #[test]
     fn audio_restore_marker_and_stuck_zero_recovery() {
-        use super::{parse_audio_restore_marker, startup_audio_restore_target};
+        use super::{
+            parse_audio_restore_marker, plan_startup_audio_restore, select_prefade_volume,
+        };
         assert!((parse_audio_restore_marker("0.7500\n") - 0.75).abs() < 1e-4);
         assert!((parse_audio_restore_marker("0.0000") - 1.0).abs() < 1e-4);
         assert!((parse_audio_restore_marker("invalid") - 1.0).abs() < 1e-4);
         assert!((parse_audio_restore_marker("2.5") - 1.0).abs() < 1e-4);
 
-        // No sessions yet -> keep polling.
-        assert_eq!(startup_audio_restore_target(Some(0.8), &[]), None);
-        assert_eq!(startup_audio_restore_target(None, &[]), None);
-        // Marker present -> restore when stuck at 0%, partially faded, or muted.
+        // Prefade volume picks max audible unmuted session, or None when already silent.
+        assert_eq!(select_prefade_volume(&[]), None);
+        assert_eq!(select_prefade_volume(&[(0.0, false), (0.8, true)]), None);
         assert_eq!(
-            startup_audio_restore_target(Some(0.65), &[(0.0, false)]),
-            Some(0.65)
+            select_prefade_volume(&[(0.15, false), (0.85, false), (1.0, true)]),
+            Some(0.85)
+        );
+
+        // No sessions yet -> empty plan.
+        assert!(plan_startup_audio_restore(Some(0.8), &[], 0).is_empty());
+        assert!(plan_startup_audio_restore(None, &[], 0).is_empty());
+
+        // Marker present -> restores any session below target - 0.02, leaves healthy or
+        // intentionally user-muted-at-normal-volume sessions untouched.
+        assert_eq!(
+            plan_startup_audio_restore(Some(0.65), &[(0.0, false)], 0),
+            vec![Some(0.65)]
         );
         assert_eq!(
-            startup_audio_restore_target(Some(0.8), &[(0.3, false)]),
-            Some(0.8)
+            plan_startup_audio_restore(Some(0.8), &[(0.8, false), (0.3, false)], 1),
+            vec![None, Some(0.8)]
         );
         assert_eq!(
-            startup_audio_restore_target(Some(0.8), &[(0.8, true)]),
-            Some(0.8)
+            plan_startup_audio_restore(Some(0.8), &[(0.8, true)], 0),
+            vec![None]
         );
-        // Marker present, but session already restored at/above saved level -> healthy no-op.
+
+        // No marker -> recovers stuck <= 1% sessions (even alongside a healthy secondary
+        // endpoint!) and catches late-opened sessions when count increases, without
+        // re-overwriting once all seen sessions were already inspected.
         assert_eq!(
-            startup_audio_restore_target(Some(0.8), &[(0.8, false)]),
-            None
-        );
-        // No marker, session stuck at 0% or muted -> recover to 100%.
-        assert_eq!(
-            startup_audio_restore_target(None, &[(0.0, false)]),
-            Some(1.0)
+            plan_startup_audio_restore(None, &[(0.0, false)], 0),
+            vec![Some(1.0)]
         );
         assert_eq!(
-            startup_audio_restore_target(None, &[(0.005, false), (0.0, false)]),
-            Some(1.0)
+            plan_startup_audio_restore(None, &[(0.75, false), (0.0, false)], 0),
+            vec![None, Some(0.75)]
         );
         assert_eq!(
-            startup_audio_restore_target(None, &[(0.7, true)]),
-            Some(1.0)
+            plan_startup_audio_restore(None, &[(0.75, false), (0.0, false)], 1),
+            vec![None, Some(0.75)]
         );
-        // No marker, user has a normal non-zero unmuted volume -> leave untouched.
-        assert_eq!(startup_audio_restore_target(None, &[(0.4, false)]), None);
+        assert_eq!(
+            plan_startup_audio_restore(None, &[(0.0, false)], 1),
+            vec![None]
+        );
+        assert_eq!(
+            plan_startup_audio_restore(None, &[(0.4, false), (0.7, true)], 0),
+            vec![None, None]
+        );
     }
 
     #[test]

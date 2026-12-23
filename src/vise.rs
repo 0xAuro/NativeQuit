@@ -1559,6 +1559,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         start_save_then_quit(true);
     } else if trigger_quit {
         QUITTING.store(true, Ordering::Release);
+        set_closing_event(true);
         MODAL_OPEN.store(false, Ordering::Release);
         *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
             started: Instant::now(),
@@ -2379,6 +2380,7 @@ fn register_pause_entry_with_fallback(
 /// entry is registered when it returns, so a caller that just replaced the entry
 /// can tell a fresh registration from an attempt that was skipped.
 fn ensure_pause_entry_registered() -> bool {
+    quit_modal::notify_gameplay_ready();
     // The flag also covers "we already tried and the host refused", so that a
     // broken host is not poked once per tick. Callers that mean to register again
     // clear it first.
@@ -2842,7 +2844,8 @@ pub unsafe extern "C" fn vise_plugin_init(
 #[no_mangle]
 pub extern "C" fn vise_plugin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
-    quit_modal::restore_process_audio_sync();
+    let quitting = QUITTING.load(Ordering::Acquire);
+    quit_modal::shutdown_audio_and_restore_sync(!quitting);
     crate::sony_hid::stop();
     SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
