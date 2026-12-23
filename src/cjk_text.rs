@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::Mutex;
 
-use crate::button_icons::{CreateCanvasFn, DrawCanvasFn, UpdateCanvasFn};
+use crate::button_icons::{CreateCanvasFn, DestroyCanvasFn, DrawCanvasFn, UpdateCanvasFn};
 use crate::lang::Lang;
 
 const BI_RGB: u32 = 0;
@@ -278,6 +278,13 @@ static CACHE: Mutex<CanvasCache> = Mutex::new(CanvasCache {
     entries: Vec::new(),
 });
 
+/// Clears cached canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
+pub fn reset() {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.ctx_key = 0;
+    cache.entries.clear();
+}
+
 /// Measures a CJK/non-Latin string using GDI so modal buttons and cards size accurately.
 pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     let lang = crate::lang::current();
@@ -330,6 +337,7 @@ pub unsafe fn draw_text(
     create_canvas: CreateCanvasFn,
     update_canvas: UpdateCanvasFn,
     draw_canvas: DrawCanvasFn,
+    destroy_canvas: Option<DestroyCanvasFn>,
     text: &str,
     x: f32,
     y: f32,
@@ -382,12 +390,16 @@ pub unsafe fn draw_text(
             }
             let updated = unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
             if updated == 0 {
+                if let Some(destroy_fn) = destroy_canvas {
+                    unsafe { destroy_fn(draw_ctx, id) };
+                }
                 return false;
             }
+            let mut evicted_id = 0u32;
             if let Ok(mut cache) = CACHE.lock() {
                 if cache.ctx_key == ctx_key {
                     if cache.entries.len() >= MAX_CACHE_ENTRIES {
-                        cache.entries.remove(0);
+                        evicted_id = cache.entries.remove(0).canvas_id;
                     }
                     cache.entries.push(CachedCanvas {
                         key: CacheKey {
@@ -400,6 +412,13 @@ pub unsafe fn draw_text(
                         w,
                         h,
                     });
+                } else {
+                    evicted_id = id;
+                }
+            }
+            if evicted_id != 0 && evicted_id != id {
+                if let Some(destroy_fn) = destroy_canvas {
+                    unsafe { destroy_fn(draw_ctx, evicted_id) };
                 }
             }
             (id, w, h)
@@ -448,5 +467,74 @@ mod tests {
     fn measures_chinese_text_width() {
         let (w, h) = measure_text("确认退出游戏？", 32.0, 1);
         assert!(w > 40.0 && h >= 24.0);
+    }
+
+    #[test]
+    fn cache_eviction_destroys_evicted_gpu_canvas_and_reset_clears_entries() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        static DESTROYED_COUNT: AtomicU32 = AtomicU32::new(0);
+        static LAST_DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_draw(
+            _: *mut c_void,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            DESTROYED_COUNT.fetch_add(1, Ordering::Relaxed);
+            LAST_DESTROYED.store(id, Ordering::Relaxed);
+        }
+
+        reset();
+        let ctx = 0xCAFEusize as *mut c_void;
+        for idx in 0..(MAX_CACHE_ENTRIES + 2) {
+            let label = format!("退出{idx}");
+            assert!(unsafe {
+                draw_text(
+                    ctx,
+                    mock_create,
+                    mock_update,
+                    mock_draw,
+                    Some(mock_destroy),
+                    &label,
+                    0.0,
+                    0.0,
+                    20.0,
+                    0,
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0,
+                    0,
+                )
+            });
+        }
+        assert_eq!(DESTROYED_COUNT.load(Ordering::Relaxed), 2);
+        assert_eq!(LAST_DESTROYED.load(Ordering::Relaxed), 2);
+        reset();
+        assert!(CACHE.lock().unwrap().entries.is_empty());
     }
 }
