@@ -275,6 +275,25 @@ unsafe fn draw_crisp_text(
 ) {
     let sx = x.round();
     let sy = y.round();
+    if !text.data.is_null() && text.len > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(text.data, text.len) };
+        if let Ok(s) = std::str::from_utf8(slice) {
+            if crate::cjk_text::needs_canvas_text(s) && has_abi_110_canvas(draw) {
+                if let (Some(create), Some(update), Some(draw_c)) =
+                    (draw.create_canvas, draw.update_canvas, draw.draw_canvas)
+                {
+                    if unsafe {
+                        crate::cjk_text::draw_text(
+                            draw.ctx, create, update, draw_c, s, sx, sy, size_px, weight, r, g, b,
+                            a, align,
+                        )
+                    } {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     let min_size =
         std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
     if (draw.size as usize) >= min_size {
@@ -1205,6 +1224,9 @@ unsafe fn layout_choices(draw: &ViseDrawApi, right: f32, scale: f32) -> [Choice;
 }
 
 unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f32) -> f32 {
+    if crate::cjk_text::needs_canvas_text(label) && has_abi_110_canvas(draw) {
+        return crate::cjk_text::measure_text(label, size_px, VISE_FONT_BOLD).0;
+    }
     let (mut w, mut h) = (0.0f32, 0.0f32);
     let min_size =
         std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
@@ -1873,6 +1895,9 @@ unsafe fn draw_toast_card(
     let sub_px = 15.0 * s;
 
     let measure_px = |text: &str, px: f32, font: i32, fallback_scale: f32| -> (f32, f32) {
+        if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(d) {
+            return crate::cjk_text::measure_text(text, px, font);
+        }
         let (mut w, mut h) = (0.0f32, 0.0f32);
         let min_size =
             std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();

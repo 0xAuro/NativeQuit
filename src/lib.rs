@@ -3,6 +3,7 @@
 
 mod busy_ring;
 mod button_icons;
+mod cjk_text;
 mod config;
 mod feature_alert;
 mod lang;
