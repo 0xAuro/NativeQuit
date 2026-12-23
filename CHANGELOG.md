@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1](https://github.com/0xAuro/NativeQuit/compare/v0.4.0...v0.4.1) (2026-12-23)
+
+
+### Features
+
+* **pause:** request top-level pause entry with fallback for older VISE ([#58](https://github.com/0xAuro/NativeQuit/issues/58)) ([a1c0f74](https://github.com/0xAuro/NativeQuit/commit/a1c0f741a483568e22cacfe8705320343a1e9e29))
+
+
+### Bug Fixes
+
+* **input:** avoid blocking XInput empty-slot probes on modal open ([#63](https://github.com/0xAuro/NativeQuit/issues/63)) ([c687b6b](https://github.com/0xAuro/NativeQuit/commit/c687b6bc22ea89bcf8364fe49509b414d407859d))
+* **quit:** save and close without a host overlay ([#62](https://github.com/0xAuro/NativeQuit/issues/62)) ([a7173b3](https://github.com/0xAuro/NativeQuit/commit/a7173b38fc97d59c7e046b79803b66e11ce8e9a5))
+
+
+### Miscellaneous Chores
+
+* **release:** set next version to 0.4.1 ([#60](https://github.com/0xAuro/NativeQuit/issues/60)) ([0d1141c](https://github.com/0xAuro/NativeQuit/commit/0d1141c3766aa4bc1a07d2357f5932c719cb8934))
+
 ## [0.4.0](https://github.com/0xAuro/NativeQuit/compare/v0.3.1...v0.4.0) (2026-12-22)
 
 
