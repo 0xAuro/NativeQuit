@@ -1,0 +1,438 @@
+//! GDI-to-canvas text rasterizer for scripts outside VISE's built-in ImGui font atlas
+//! (Chinese, Japanese, Korean). Rasterizes UTF-16 text via Windows `gdi32.dll` using
+//! native system UI fonts (`Microsoft YaHei UI`, `Yu Gothic UI`, `Malgun Gothic`) into
+//! cached VISE ABI 1.10 RGBA8888 canvases so CJK modal labels render crisply instead of
+//! `???????`.
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::Mutex;
+
+use crate::button_icons::{CreateCanvasFn, DrawCanvasFn, UpdateCanvasFn};
+use crate::lang::Lang;
+
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const TRANSPARENT: i32 = 1;
+const DEFAULT_CHARSET: u32 = 1;
+const OUT_TT_PRECIS: u32 = 4;
+const CLIP_DEFAULT_PRECIS: u32 = 0;
+const ANTIALIASED_QUALITY: u32 = 4;
+const DEFAULT_PITCH: u32 = 0;
+const FF_DONTCARE: u32 = 0;
+const FW_NORMAL: i32 = 400;
+const FW_SEMIBOLD: i32 = 600;
+const FW_BOLD: i32 = 700;
+
+const MAX_CACHE_ENTRIES: usize = 64;
+const PAD_PX: u32 = 2;
+
+#[repr(C)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [u32; 1],
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> i32;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(obj: *mut c_void) -> i32;
+    fn CreateFontW(
+        height: i32,
+        width: i32,
+        escapement: i32,
+        orientation: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike_out: u32,
+        char_set: u32,
+        out_precision: u32,
+        clip_precision: u32,
+        quality: u32,
+        pitch_and_family: u32,
+        face_name: *const u16,
+    ) -> *mut c_void;
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> *mut c_void;
+    fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, len: i32, sz: *mut Size) -> i32;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, len: i32) -> i32;
+}
+
+/// Returns `true` if `text` contains any codepoint outside VISE's built-in ImGui font
+/// ranges (`0x0020..=0x024F` Latin, `0x0400..=0x04FF` Cyrillic, `0x2000..=0x206F`
+/// General Punctuation), such as Chinese, Japanese, or Korean glyphs.
+pub fn needs_canvas_text(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let cp = ch as u32;
+        if cp < 0x20 {
+            return false;
+        }
+        !matches!(cp, 0x0020..=0x024F | 0x0400..=0x04FF | 0x2000..=0x206F)
+    })
+}
+
+fn font_face_for_lang(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Zh => "Microsoft YaHei UI",
+        Lang::Ja => "Yu Gothic UI",
+        Lang::Ko => "Malgun Gothic",
+        _ => "Segoe UI",
+    }
+}
+
+fn gdi_weight(vise_weight: i32) -> i32 {
+    match vise_weight {
+        1 => FW_BOLD,
+        2 => FW_SEMIBOLD,
+        _ => FW_NORMAL,
+    }
+}
+
+fn make_font(size_px: u16, weight: i32, face: &str) -> *mut c_void {
+    let mut face_w: Vec<u16> = face.encode_utf16().collect();
+    face_w.push(0);
+    unsafe {
+        CreateFontW(
+            -(i32::from(size_px.max(8))),
+            0,
+            0,
+            0,
+            gdi_weight(weight),
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE,
+            face_w.as_ptr(),
+        )
+    }
+}
+
+/// Rasterizes `text` into a tightly fitted RGBA8888 white-with-alpha pixel buffer.
+pub fn rasterize_text_rgba(
+    text: &str,
+    size_px: u16,
+    weight: i32,
+    face: &str,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if text.is_empty() {
+        return None;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let len = i32::try_from(utf16.len()).ok()?;
+    let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+    if hdc.is_null() {
+        return None;
+    }
+    let font = make_font(size_px, weight, face);
+    if font.is_null() {
+        unsafe { DeleteDC(hdc) };
+        return None;
+    }
+    let prev_font = unsafe { SelectObject(hdc, font) };
+    let mut sz = Size { cx: 0, cy: 0 };
+    let measured = unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &mut sz) };
+    if measured == 0 || sz.cx <= 0 || sz.cy <= 0 {
+        unsafe {
+            SelectObject(hdc, prev_font);
+            DeleteObject(font);
+            DeleteDC(hdc);
+        }
+        return None;
+    }
+
+    let w = (sz.cx as u32).saturating_add(PAD_PX * 2).min(2048);
+    let h = (sz.cy as u32).saturating_add(PAD_PX * 2).min(512);
+    let bmi = BitmapInfo {
+        header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w as i32,
+            bi_height: -(h as i32),
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        colors: [0],
+    };
+
+    let mut bits: *mut c_void = ptr::null_mut();
+    let bmp = unsafe {
+        CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0)
+    };
+    if bmp.is_null() || bits.is_null() {
+        unsafe {
+            SelectObject(hdc, prev_font);
+            DeleteObject(font);
+            DeleteDC(hdc);
+        }
+        return None;
+    }
+
+    let prev_bmp = unsafe { SelectObject(hdc, bmp) };
+    let pixel_count = (w as usize) * (h as usize);
+    let byte_len = pixel_count * 4;
+    let rgba = unsafe {
+        ptr::write_bytes(bits as *mut u8, 0, byte_len);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, 0x00FF_FFFF);
+        TextOutW(hdc, PAD_PX as i32, PAD_PX as i32, utf16.as_ptr(), len);
+
+        let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
+        let mut out = vec![0u8; byte_len];
+        for i in 0..pixel_count {
+            let base = i * 4;
+            let cov = src[base].max(src[base + 1]).max(src[base + 2]);
+            out[base] = 255;
+            out[base + 1] = 255;
+            out[base + 2] = 255;
+            out[base + 3] = cov;
+        }
+        SelectObject(hdc, prev_bmp);
+        DeleteObject(bmp);
+        SelectObject(hdc, prev_font);
+        DeleteObject(font);
+        DeleteDC(hdc);
+        out
+    };
+
+    Some((w, h, rgba))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CacheKey {
+    text: String,
+    size_px: u16,
+    weight: i32,
+    lang: u8,
+}
+
+struct CachedCanvas {
+    key: CacheKey,
+    canvas_id: u32,
+    w: u32,
+    h: u32,
+}
+
+struct CanvasCache {
+    ctx_key: usize,
+    entries: Vec<CachedCanvas>,
+}
+
+static CACHE: Mutex<CanvasCache> = Mutex::new(CanvasCache {
+    ctx_key: 0,
+    entries: Vec::new(),
+});
+
+/// Measures a CJK/non-Latin string using GDI so modal buttons and cards size accurately.
+pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
+    let lang = crate::lang::current();
+    let px = size_px.round().clamp(8.0, 256.0) as u16;
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(hit) = cache.entries.iter().find(|e| {
+            e.key.size_px == px
+                && e.key.weight == weight
+                && e.key.lang == lang.index()
+                && e.key.text == text
+        }) {
+            return (hit.w as f32, hit.h as f32);
+        }
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let Ok(len) = i32::try_from(utf16.len()) else {
+        return (0.0, size_px);
+    };
+    let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+    if hdc.is_null() {
+        return (0.0, size_px);
+    }
+    let font = make_font(px, weight, font_face_for_lang(lang));
+    if font.is_null() {
+        unsafe { DeleteDC(hdc) };
+        return (0.0, size_px);
+    }
+    let prev = unsafe { SelectObject(hdc, font) };
+    let mut sz = Size { cx: 0, cy: 0 };
+    let ok = unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &mut sz) };
+    unsafe {
+        SelectObject(hdc, prev);
+        DeleteObject(font);
+        DeleteDC(hdc);
+    }
+    if ok != 0 && sz.cx > 0 && sz.cy > 0 {
+        (
+            (sz.cx as u32 + PAD_PX * 2) as f32,
+            (sz.cy as u32 + PAD_PX * 2) as f32,
+        )
+    } else {
+        (0.0, size_px)
+    }
+}
+
+/// Draws `text` via a cached VISE ABI 1.10 RGBA8888 canvas. Returns `true` if drawn.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_text(
+    draw_ctx: *mut c_void,
+    create_canvas: CreateCanvasFn,
+    update_canvas: UpdateCanvasFn,
+    draw_canvas: DrawCanvasFn,
+    text: &str,
+    x: f32,
+    y: f32,
+    size_px: f32,
+    weight: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    align: i32,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let lang = crate::lang::current();
+    let px = size_px.round().clamp(8.0, 256.0) as u16;
+    let ctx_key = draw_ctx as usize;
+
+    let cached = {
+        let Ok(mut cache) = CACHE.lock() else {
+            return false;
+        };
+        if cache.ctx_key != ctx_key {
+            cache.ctx_key = ctx_key;
+            cache.entries.clear();
+        }
+        if let Some(hit) = cache.entries.iter().find(|e| {
+            e.key.size_px == px
+                && e.key.weight == weight
+                && e.key.lang == lang.index()
+                && e.key.text == text
+        }) {
+            Some((hit.canvas_id, hit.w, hit.h))
+        } else {
+            None
+        }
+    };
+
+    let (canvas_id, w, h) = match cached {
+        Some(hit) => hit,
+        None => {
+            let Some((w, h, rgba)) =
+                rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))
+            else {
+                return false;
+            };
+            let id = unsafe { create_canvas(draw_ctx, w, h) };
+            if id == 0 {
+                return false;
+            }
+            let updated =
+                unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
+            if updated == 0 {
+                return false;
+            }
+            if let Ok(mut cache) = CACHE.lock() {
+                if cache.ctx_key == ctx_key {
+                    if cache.entries.len() >= MAX_CACHE_ENTRIES {
+                        cache.entries.remove(0);
+                    }
+                    cache.entries.push(CachedCanvas {
+                        key: CacheKey {
+                            text: text.to_owned(),
+                            size_px: px,
+                            weight,
+                            lang: lang.index(),
+                        },
+                        canvas_id: id,
+                        w,
+                        h,
+                    });
+                }
+            }
+            (id, w, h)
+        }
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let draw_x = match align {
+        1 => (x - wf * 0.5).round(),
+        2 => (x - wf).round(),
+        _ => x.round(),
+    };
+    let draw_y = (y - PAD_PX as f32).round();
+    unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_cjk_and_keeps_latin_cyrillic_on_native_path() {
+        assert!(!needs_canvas_text("Quit Game"));
+        assert!(!needs_canvas_text("Выйти из игры"));
+        assert!(!needs_canvas_text("Sair do jogo — confirmar"));
+        assert!(needs_canvas_text("退出游戏"));
+        assert!(needs_canvas_text("ゲームを終了"));
+        assert!(needs_canvas_text("게임 종료"));
+    }
+
+    #[test]
+    fn rasterizes_chinese_text_into_non_empty_alpha_mask() {
+        let (w, h, rgba) = rasterize_text_rgba("保存并退出", 28, 1, "Microsoft YaHei UI")
+            .expect("rasterize zh");
+        assert!(w > 20 && h >= 20);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        let lit_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 32).count();
+        assert!(
+            lit_pixels > 50,
+            "expected rendered Chinese glyphs, got {lit_pixels} lit pixels"
+        );
+    }
+
+    #[test]
+    fn measures_chinese_text_width() {
+        let (w, h) = measure_text("确认退出游戏？", 32.0, 1);
+        assert!(w > 40.0 && h >= 24.0);
+    }
+}
