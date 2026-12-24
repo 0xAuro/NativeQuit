@@ -112,19 +112,26 @@ const PAUSE_TICK_STALE_MS: u64 = 120;
 /// Cooldown after closing the modal so the same A/Enter/click that dismissed Cancel
 /// cannot immediately re-trigger `on_pause_select`.
 const REOPEN_COOLDOWN_MS: u64 = 350;
+/// Window after a keyboard key press during which opening the Pause Menu entry
+/// is treated as keyboard-initiated even if a controller is connected.
+const RECENT_KB_OPEN_WINDOW_MS: u64 = 600;
+
 fn resolve_opening_gamepad_mode(
     already_init: bool,
     prev_is_pad: bool,
     pad_active: bool,
     pad_connected: bool,
     kb_or_mouse_active: bool,
+    recent_kb: bool,
 ) -> bool {
     if pad_active && !kb_or_mouse_active {
         true
-    } else if kb_or_mouse_active && !pad_active {
+    } else if (kb_or_mouse_active && !pad_active) || recent_kb {
         false
+    } else if pad_connected {
+        true
     } else if !already_init {
-        pad_connected
+        false
     } else {
         prev_is_pad
     }
@@ -216,10 +223,26 @@ struct ViseDrawApi {
 
 static INPUT_IS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
+static LAST_KB_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static CANVAS_ABI_WARN_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
     let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
-    (draw.size as usize) >= min_size
+    let ok = (draw.size as usize) >= min_size
+        && draw.create_canvas.is_some()
+        && draw.update_canvas.is_some()
+        && draw.draw_canvas.is_some();
+    if !ok && !CANVAS_ABI_WARN_LOGGED.swap(true, Ordering::AcqRel) {
+        log::line(&format!(
+            "NativeQuit: VISE canvas API unavailable (draw.size={}, min={}, create={}, update={}, draw={})",
+            draw.size,
+            min_size,
+            draw.create_canvas.is_some(),
+            draw.update_canvas.is_some(),
+            draw.draw_canvas.is_some(),
+        ));
+    }
+    ok
 }
 
 fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
@@ -1195,7 +1218,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .open(saves);
-    let (pad_active, pad_connected) = PAD_POLLER
+    let pad_info = PAD_POLLER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
@@ -1208,20 +1231,34 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         .unwrap_or_else(|e| e.into_inner())
         .reset_on_open();
     let mouse_active = quit_modal::MouseTracker::is_left_button_down_in_foreground();
+    let now_open = monotonic_ms();
+    let last_kb = LAST_KB_INPUT_MS.load(Ordering::Acquire);
+    let recent_kb = last_kb != 0 && now_open.saturating_sub(last_kb) < RECENT_KB_OPEN_WINDOW_MS;
     let already_init = INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel);
     let prev_is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    INPUT_IS_GAMEPAD.store(
-        resolve_opening_gamepad_mode(
-            already_init,
-            prev_is_pad,
-            pad_active,
-            pad_connected,
-            kb_active || mouse_active,
-        ),
-        Ordering::Release,
+    let open_is_pad = resolve_opening_gamepad_mode(
+        already_init,
+        prev_is_pad,
+        pad_info.active,
+        pad_info.connected,
+        kb_active || mouse_active,
+        recent_kb,
     );
+    INPUT_IS_GAMEPAD.store(open_is_pad, Ordering::Release);
+    log::line(&format!(
+        "NativeQuit: modal open input: is_pad={open_is_pad} (sdl={} xi={} sony={} winmm={} pad_active={} kb_active={} mouse_active={} recent_kb={} kind={:?})",
+        pad_info.sdl_connected,
+        pad_info.xi_connected,
+        pad_info.sony_connected,
+        pad_info.winmm_connected,
+        pad_info.active,
+        kb_active,
+        mouse_active,
+        recent_kb,
+        quit_modal::last_gamepad_kind(),
+    ));
     *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadeInPending;
-    LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
+    LAST_OPENED_MS.store(now_open, Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
     MODAL_OPEN.store(true, Ordering::Release);
 
@@ -1259,10 +1296,18 @@ unsafe extern "C" fn on_pause_command(
 }
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
+    if down != 0 && (modifiers & (VISE_KEY_MOD_REPEAT | VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)) == 0
+    {
+        LAST_KB_INPUT_MS.store(monotonic_ms(), Ordering::Release);
+    }
     if !should_handle_key_event(down, modifiers, MODAL_OPEN.load(Ordering::Acquire)) {
         return;
     }
-    INPUT_IS_GAMEPAD.store(false, Ordering::Release);
+    if INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
+        log::line(&format!(
+            "NativeQuit: modal input switched to keyboard via on_key (vk=0x{vk_code:02X})"
+        ));
+    }
     let opened_ms = LAST_OPENED_MS.load(Ordering::Acquire);
     if opened_ms != 0 && monotonic_ms().saturating_sub(opened_ms) < KEY_OPEN_DEBOUNCE_MS {
         return;
@@ -1556,9 +1601,9 @@ unsafe fn draw_modal_prompt(
             let cap_w = if is_circle {
                 cap_h
             } else {
-                (52.0 * scale).round()
+                (44.0 * scale).round()
             };
-            let cap_x = (rx + rw - cap_w - 8.0 * scale).round();
+            let cap_x = (rx + rw - cap_w - 6.0 * scale).round();
             let cap_y = (ry + (rh - cap_h) * 0.5).round();
             let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
             if is_circle {
@@ -1594,7 +1639,7 @@ unsafe fn draw_modal_prompt(
             } else {
                 (0.96, 0.96, 0.99)
             };
-            let ksz = 15.0 * scale;
+            let ksz = (if is_circle { 15.0 } else { 13.0 }) * scale;
             draw_crisp_text(
                 draw,
                 cap_x + cap_w * 0.5,
@@ -1665,11 +1710,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             .unwrap_or_else(|e| e.into_inner())
             .poll(vw, vh);
 
-        if !pad_actions.is_empty() {
-            INPUT_IS_GAMEPAD.store(true, Ordering::Release);
+        if !pad_actions.is_empty() && !INPUT_IS_GAMEPAD.swap(true, Ordering::AcqRel) {
+            log::line(&format!(
+                "NativeQuit: modal input switched to gamepad via pad_poll (kind={:?})",
+                quit_modal::last_gamepad_kind()
+            ));
         }
-        if !key_actions.is_empty() {
-            INPUT_IS_GAMEPAD.store(false, Ordering::Release);
+        if !key_actions.is_empty() && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
+            log::line("NativeQuit: modal input switched to keyboard via key_poll");
         }
 
         let mut st = MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1678,8 +1726,16 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             st.apply(act, now);
         }
         if let Some(m) = mouse {
-            if m.moved || m.clicked {
-                INPUT_IS_GAMEPAD.store(false, Ordering::Release);
+            let opened_ms = LAST_OPENED_MS.load(Ordering::Acquire);
+            let past_open_debounce =
+                opened_ms == 0 || now.saturating_sub(opened_ms) >= KEY_OPEN_DEBOUNCE_MS;
+            if (m.clicked || (m.moved && past_open_debounce))
+                && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel)
+            {
+                log::line(&format!(
+                    "NativeQuit: modal input switched to keyboard via mouse (clicked={} moved={})",
+                    m.clicked, m.moved
+                ));
             }
             let above_sheet = m.y < base_panel_y;
             let hovered = choices
@@ -1991,19 +2047,55 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
         if saving_elapsed.is_some() || after_save {
             // One clock for saving and closing, so the ring does not jump in between.
-            if has_abi_110_canvas(draw) {
-                let size = BUSY_RING_SIZE * scale;
-                busy_ring::draw(
+            let size = BUSY_RING_SIZE * scale;
+            let ring_x = vw - margin_x - size;
+            let ring_y = opt_y + (opt_h - size) * 0.5;
+            let now_ms = monotonic_ms();
+            let drew_canvas = has_abi_110_canvas(draw)
+                && busy_ring::draw(
                     draw.ctx,
                     draw.create_canvas,
                     draw.update_canvas,
                     draw.draw_canvas,
-                    vw - margin_x - size,
-                    opt_y + (opt_h - size) * 0.5,
+                    draw.destroy_canvas,
+                    ring_x,
+                    ring_y,
                     size,
-                    monotonic_ms(),
+                    now_ms,
                     busy_t,
                 );
+            if !drew_canvas {
+                // Vector fallback spinner when the host has no ABI 1.10 canvas support.
+                const DOTS: usize = 12;
+                let cx = ring_x + size * 0.5;
+                let cy = ring_y + size * 0.5;
+                let radius = size * 0.36;
+                let dot_sz = (size * 0.14).max(3.0).round();
+                let head = ((now_ms % busy_ring::TURN_MS) as f32 / busy_ring::TURN_MS as f32)
+                    * (DOTS as f32);
+                for i in 0..DOTS {
+                    let angle = (i as f32) * std::f32::consts::TAU / (DOTS as f32);
+                    let behind = (head - (i as f32)).rem_euclid(DOTS as f32);
+                    let fade = (1.0 - behind / (DOTS as f32 * 0.72)).clamp(0.0, 1.0);
+                    let a = fade * 0.88 * busy_t;
+                    if a <= 0.02 {
+                        continue;
+                    }
+                    let dx = (cx + radius * angle.cos() - dot_sz * 0.5).round();
+                    let dy = (cy + radius * angle.sin() - dot_sz * 0.5).round();
+                    (draw.draw_rect)(
+                        draw.ctx,
+                        dx,
+                        dy,
+                        dot_sz,
+                        dot_sz,
+                        0.98,
+                        0.97,
+                        1.0,
+                        a,
+                        dot_sz * 0.5,
+                    );
+                }
             }
         } else if exiting_elapsed.is_some() {
             (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
@@ -3071,6 +3163,9 @@ pub extern "C" fn vise_plugin_shutdown() {
     update_check::shutdown(join_bg);
     quit_modal::join_prewarm_thread(join_bg);
     crate::cjk_text::reset();
+    button_icons::reset();
+    CANVAS_ABI_WARN_LOGGED.store(false, Ordering::Release);
+    LAST_KB_INPUT_MS.store(0, Ordering::Release);
     close_toast_board();
     REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
@@ -3386,21 +3481,30 @@ mod toast_board_tests {
     fn opening_device_mode_and_key_modifier_filters() {
         // Explicit keyboard/mouse press on open overrides a connected idle controller.
         assert!(!super::resolve_opening_gamepad_mode(
-            false, false, false, true, true
+            false, false, false, true, true, false
         ));
         assert!(!super::resolve_opening_gamepad_mode(
-            true, true, false, true, true
+            true, true, false, true, true, false
+        ));
+        // Recent keyboard press (< 600 ms) also opens in keyboard mode even if Enter was released.
+        assert!(!super::resolve_opening_gamepad_mode(
+            true, true, false, true, false, true
         ));
         // Explicit gamepad button held on open switches back from keyboard mode immediately.
         assert!(super::resolve_opening_gamepad_mode(
-            true, false, true, true, false
+            true, false, true, true, false, false
+        ));
+        // Controller connected with no recent keyboard/mouse input opens in gamepad mode even if
+        // A/Cross was already released before on_pause_select ran and prior mode was keyboard.
+        assert!(super::resolve_opening_gamepad_mode(
+            true, false, false, true, false, false
         ));
         // With neither held on first open, falls back to whether a controller is connected.
         assert!(super::resolve_opening_gamepad_mode(
-            false, false, false, true, false
+            false, false, false, true, false, false
         ));
         assert!(!super::resolve_opening_gamepad_mode(
-            false, false, false, false, false
+            false, false, false, false, false, false
         ));
 
         // Key callback ignores key-up, auto-repeat, Ctrl, and Alt (e.g. Alt+Enter fullscreen).

@@ -628,12 +628,27 @@ impl IconId {
 struct IconCache {
     ctx_key: usize,
     ids: [u32; ICON_COUNT],
+    failed_attempts: [u8; ICON_COUNT],
 }
+
+const MAX_CREATE_RETRIES: u8 = 8;
 
 static CACHE: Mutex<IconCache> = Mutex::new(IconCache {
     ctx_key: 0,
     ids: [0; ICON_COUNT],
+    failed_attempts: [0; ICON_COUNT],
 });
+
+static FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Clears cached icon canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
+pub fn reset() {
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard.ctx_key = 0;
+    guard.ids = [0; ICON_COUNT];
+    guard.failed_attempts = [0; ICON_COUNT];
+    FAILURE_LOGGED.store(false, std::sync::atomic::Ordering::Release);
+}
 
 pub type CreateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> u32;
 pub type UpdateCanvasFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize, u32) -> i32;
@@ -695,16 +710,33 @@ pub unsafe fn draw_icon(
         if guard.ctx_key != ctx_key {
             guard.ctx_key = ctx_key;
             guard.ids = [0; ICON_COUNT];
+            guard.failed_attempts = [0; ICON_COUNT];
         }
-        if guard.ids[idx] == 0 {
+        if guard.ids[idx] == 0 && guard.failed_attempts[idx] < MAX_CREATE_RETRIES {
             let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
             if new_id != 0 {
                 let rgba = decode_rle_rgba(id.rle());
                 if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0
                 {
                     guard.ids[idx] = new_id;
-                } else if let Some(destroy_fn) = destroy_canvas {
-                    unsafe { destroy_fn(ctx, new_id) };
+                    guard.failed_attempts[idx] = 0;
+                } else {
+                    guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+                    if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        crate::log::line(&format!(
+                            "NativeQuit: button icon update_canvas failed (icon={id:?}, cid={new_id})"
+                        ));
+                    }
+                    if let Some(destroy_fn) = destroy_canvas {
+                        unsafe { destroy_fn(ctx, new_id) };
+                    }
+                }
+            } else {
+                guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+                if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    crate::log::line(&format!(
+                        "NativeQuit: button icon create_canvas returned 0 (icon={id:?})"
+                    ));
                 }
             }
         }
@@ -714,7 +746,22 @@ pub unsafe fn draw_icon(
         return false;
     }
     let s = size.round();
-    unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 }
+    if unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
+        true
+    } else {
+        // Canvas ID may have been invalidated by an overlay renderer reset; recreate next frame.
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.ctx_key == ctx_key && guard.ids[idx] == cid {
+            guard.ids[idx] = 0;
+            guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+        }
+        if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            crate::log::line(&format!(
+                "NativeQuit: button icon draw_canvas returned 0 (icon={id:?}, cid={cid})"
+            ));
+        }
+        false
+    }
 }
 
 #[cfg(test)]

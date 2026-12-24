@@ -2,8 +2,9 @@
 //! a dark outline, cut square at its head and fading out towards its tail. It is computed here,
 //! no game picture is used: the game would draw its own one below the VISE overlay.
 
-use crate::button_icons::{CreateCanvasFn, DrawCanvasFn, UpdateCanvasFn};
+use crate::button_icons::{CreateCanvasFn, DestroyCanvasFn, DrawCanvasFn, UpdateCanvasFn};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub const TURN_MS: u64 = 1100;
@@ -25,14 +26,19 @@ struct RingCache {
     id: u32,
     side: u32,
     rgba: Vec<u8>,
+    failed_attempts: u8,
 }
 
-/// Canvas context, id, side in pixels, and reused RGBA scratch buffer.
+const MAX_CREATE_RETRIES: u8 = 8;
+
+/// Canvas context, id, side in pixels, retry count, and reused RGBA scratch buffer.
 static CANVAS: Mutex<Option<RingCache>> = Mutex::new(None);
+static FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Clears the cached canvas handle and scratch buffer on plugin shutdown.
 pub fn reset() {
     *CANVAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    FAILURE_LOGGED.store(false, Ordering::Release);
 }
 
 /// Shade (0..=255) and opacity (0..=1) at a point relative to the centre, in base units.
@@ -80,82 +86,115 @@ fn render_into(side: u32, turn: f32, rgba: &mut Vec<u8>) {
     }
 }
 
-/// Draws the ring in the square at `x`, `y`. Hosts without canvases show no ring.
+/// Draws the ring in the square at `x`, `y`. Returns `true` when drawn via canvas.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn draw(
     ctx: *mut c_void,
     create_canvas: Option<CreateCanvasFn>,
     update_canvas: Option<UpdateCanvasFn>,
     draw_canvas: Option<DrawCanvasFn>,
+    destroy_canvas: Option<DestroyCanvasFn>,
     x: f32,
     y: f32,
     size: f32,
     now_ms: u64,
     alpha: f32,
-) {
+) -> bool {
     let ctx_key = ctx as usize;
     if ctx_key == 0 {
-        return;
+        return false;
     }
     let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
         (create_canvas, update_canvas, draw_canvas)
     else {
-        return;
+        return false;
     };
     let size = size.round().max(1.0);
     let side = size as u32;
     let mut guard = CANVAS.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_recreate = guard
-        .as_ref()
-        .is_none_or(|c| c.ctx_key != ctx_key || c.side != side || c.id == 0);
-    if needs_recreate {
-        let mut rgba = guard.take().map(|c| c.rgba).unwrap_or_default();
+    let cache = guard.get_or_insert_with(|| RingCache {
+        ctx_key,
+        id: 0,
+        side,
+        rgba: Vec::new(),
+        failed_attempts: 0,
+    });
+    if cache.ctx_key != ctx_key {
+        cache.ctx_key = ctx_key;
+        cache.id = 0;
+        cache.side = side;
+        cache.failed_attempts = 0;
+    } else if cache.side != side {
+        if cache.id != 0 {
+            if let Some(destroy_fn) = destroy_canvas {
+                unsafe { destroy_fn(ctx, cache.id) };
+            }
+            cache.id = 0;
+        }
+        cache.side = side;
+        cache.failed_attempts = 0;
+    }
+    if cache.id == 0 {
+        if cache.failed_attempts >= MAX_CREATE_RETRIES {
+            return false;
+        }
         let id = unsafe { create_fn(ctx, side, side) };
         if id == 0 {
-            return;
+            cache.failed_attempts = cache.failed_attempts.saturating_add(1);
+            if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
+                crate::log::line(&format!(
+                    "NativeQuit: busy ring create_canvas returned 0 (side={side})"
+                ));
+            }
+            return false;
         }
-        let needed = (side * side * 4) as usize;
-        if rgba.capacity() < needed {
-            rgba.reserve(needed - rgba.capacity());
-        }
-        *guard = Some(RingCache {
-            ctx_key,
-            id,
-            side,
-            rgba,
-        });
+        cache.id = id;
+        cache.failed_attempts = 0;
     }
-    let Some(cache) = guard.as_mut() else {
-        return;
-    };
     render_into(
         cache.side,
         (now_ms % TURN_MS) as f32 / TURN_MS as f32,
         &mut cache.rgba,
     );
-    unsafe {
-        if update_fn(
+    let updated = unsafe {
+        update_fn(
             ctx,
             cache.id,
             cache.rgba.as_ptr(),
             cache.rgba.len(),
             cache.side * 4,
         ) != 0
-        {
-            draw_fn(
-                ctx,
-                cache.id,
-                x.round(),
-                y.round(),
-                size,
-                size,
-                1.0,
-                1.0,
-                1.0,
-                alpha,
-            );
+    };
+    if !updated {
+        cache.id = 0;
+        cache.failed_attempts = cache.failed_attempts.saturating_add(1);
+        if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
+            crate::log::line("NativeQuit: busy ring update_canvas returned 0");
+        }
+        return false;
+    }
+    let drawn = unsafe {
+        draw_fn(
+            ctx,
+            cache.id,
+            x.round(),
+            y.round(),
+            size,
+            size,
+            1.0,
+            1.0,
+            1.0,
+            alpha,
+        ) != 0
+    };
+    if !drawn {
+        cache.id = 0;
+        cache.failed_attempts = cache.failed_attempts.saturating_add(1);
+        if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
+            crate::log::line("NativeQuit: busy ring draw_canvas returned 0");
         }
     }
+    drawn
 }
 
 #[cfg(test)]
@@ -251,33 +290,35 @@ mod tests {
         // Transient create failure must not permanently disable future frames.
         FAIL_CREATE.store(true, Ordering::Relaxed);
         unsafe {
-            draw(
+            assert!(!draw(
                 ctx1,
                 Some(mock_create),
                 Some(mock_update),
                 Some(mock_draw),
+                None,
                 10.0,
                 20.0,
                 44.0,
                 0,
                 1.0,
-            );
+            ));
         }
         assert_eq!(DRAWN_ID.load(Ordering::Relaxed), 0);
 
         FAIL_CREATE.store(false, Ordering::Relaxed);
         unsafe {
-            draw(
+            assert!(draw(
                 ctx1,
                 Some(mock_create),
                 Some(mock_update),
                 Some(mock_draw),
+                None,
                 10.0,
                 20.0,
                 44.0,
                 100,
                 1.0,
-            );
+            ));
         }
         let first_id = DRAWN_ID.load(Ordering::Relaxed);
         assert_ne!(first_id, 0);
@@ -285,33 +326,35 @@ mod tests {
 
         // Same ctx and size reuses the canvas.
         unsafe {
-            draw(
+            assert!(draw(
                 ctx1,
                 Some(mock_create),
                 Some(mock_update),
                 Some(mock_draw),
+                None,
                 10.0,
                 20.0,
                 44.0,
                 200,
                 1.0,
-            );
+            ));
         }
         assert_eq!(DRAWN_ID.load(Ordering::Relaxed), first_id);
 
         // Resolution change (44px -> 72px) allocates a fresh canvas of the new size.
         unsafe {
-            draw(
+            assert!(draw(
                 ctx1,
                 Some(mock_create),
                 Some(mock_update),
                 Some(mock_draw),
+                None,
                 10.0,
                 20.0,
                 72.0,
                 300,
                 1.0,
-            );
+            ));
         }
         let resized_id = DRAWN_ID.load(Ordering::Relaxed);
         assert_ne!(resized_id, first_id);
@@ -319,17 +362,18 @@ mod tests {
 
         // Draw context recreation allocates a fresh canvas even at the same size.
         unsafe {
-            draw(
+            assert!(draw(
                 ctx2,
                 Some(mock_create),
                 Some(mock_update),
                 Some(mock_draw),
+                None,
                 10.0,
                 20.0,
                 72.0,
                 400,
                 1.0,
-            );
+            ));
         }
         assert_ne!(DRAWN_ID.load(Ordering::Relaxed), resized_id);
         reset();
