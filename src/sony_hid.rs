@@ -30,6 +30,7 @@ const IDLE: Duration = Duration::from_secs(1);
 
 static LATEST: AtomicU16 = AtomicU16::new(0);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
+static REMEMBERED_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -53,9 +54,9 @@ pub fn buttons() -> u16 {
     LATEST.load(Ordering::Acquire)
 }
 
-/// Whether a PlayStation HID pad is currently open.
+/// Whether a PlayStation HID pad is currently open (or was seen before going idle).
 pub fn is_connected() -> bool {
-    CONNECTED.load(Ordering::Acquire)
+    CONNECTED.load(Ordering::Acquire) || REMEMBERED_CONNECTED.load(Ordering::Acquire)
 }
 
 /// Stops the reader, clears cached state, and waits for it (plugin shutdown).
@@ -67,6 +68,7 @@ pub fn stop() {
         let _ = thread.join();
     }
     CONNECTED.store(false, Ordering::Release);
+    REMEMBERED_CONNECTED.store(false, Ordering::Release);
     LATEST.store(0, Ordering::Release);
     *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ACTIVE_SHUTDOWN.store(false, Ordering::Release);
@@ -266,6 +268,7 @@ mod reader {
             if pads.is_empty() && next_scan.is_none_or(|at| Instant::now() >= at) {
                 pads = scan();
                 next_scan = Some(Instant::now() + SCAN);
+                REMEMBERED_CONNECTED.store(!pads.is_empty(), Ordering::Release);
                 if !pads.is_empty() && !logged {
                     logged = true;
                     let names: Vec<String> = pads
@@ -282,7 +285,11 @@ mod reader {
                 }
             }
             pads.retain_mut(Pad::drain);
-            CONNECTED.store(!pads.is_empty(), Ordering::Release);
+            let has_pads = !pads.is_empty();
+            CONNECTED.store(has_pads, Ordering::Release);
+            if has_pads {
+                REMEMBERED_CONNECTED.store(true, Ordering::Release);
+            }
             LATEST.store(
                 pads.iter().fold(0, |all, p| all | p.state),
                 Ordering::Release,

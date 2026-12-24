@@ -284,8 +284,8 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
     *FN.get_or_init(|| unsafe {
         for dll in [
-            b"xinput1_4.dll\0".as_slice(),
             b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
+            b"xinput1_4.dll\0".as_slice(),
             b"xinput1_3.dll\0".as_slice(),
             b"xinput9_1_0.dll\0".as_slice(),
         ] {
@@ -348,11 +348,12 @@ fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
 
 /// Fallback DirectInput/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for DualSense,
 /// DualShock 4, and generic controllers on non-SDL3 ports.
-fn sample_winmm_mask() -> u16 {
+fn sample_winmm_mask() -> (u16, bool) {
     let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
-        return 0;
+        return (0, false);
     };
     let mut mask = 0u16;
+    let mut any_connected = false;
     for idx in 0..4u32 {
         let mut info = JoyInfoEx {
             dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
@@ -362,6 +363,7 @@ fn sample_winmm_mask() -> u16 {
         if unsafe { joy_get_pos_ex(idx, &mut info) } != 0 {
             continue;
         }
+        any_connected = true;
         // Standard HID/DirectInput left stick X (0..=65535, center ~32767)
         if info.dw_xpos < 18_000 {
             mask |= XINPUT_DPAD_LEFT;
@@ -386,7 +388,7 @@ fn sample_winmm_mask() -> u16 {
             mask |= XINPUT_B;
         }
     }
-    mask
+    (mask, any_connected)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,8 +435,11 @@ struct Sdl3GamepadApi {
 }
 
 fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
-    static API: OnceLock<Option<Sdl3GamepadApi>> = OnceLock::new();
-    API.get_or_init(|| unsafe {
+    static API: OnceLock<Sdl3GamepadApi> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    let resolved = unsafe {
         let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
         if h.is_null() {
             return None;
@@ -473,8 +478,8 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
             get_type,
             free: sym!("SDL_free", unsafe extern "C" fn(*mut c_void)),
         })
-    })
-    .as_ref()
+    }?;
+    Some(API.get_or_init(|| resolved))
 }
 
 /// The SDL3 pads, and whether SDL3 lists any. A host may load SDL3 and still keep pads out of it
@@ -589,7 +594,17 @@ fn sample_xinput_mask() -> (u16, bool) {
     (mask, any_connected)
 }
 
-fn sample_combined_mask() -> (u16, bool) {
+#[derive(Clone, Copy, Debug)]
+pub struct GamepadOpenInfo {
+    pub active: bool,
+    pub connected: bool,
+    pub sdl_connected: bool,
+    pub xi_connected: bool,
+    pub sony_connected: bool,
+    pub winmm_connected: bool,
+}
+
+fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
     // stall 30-67 ms each on Windows and cause a noticeable hitch when opening the modal.
@@ -608,13 +623,23 @@ fn sample_combined_mask() -> (u16, bool) {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     let mut mask = sdl_mask | xi_mask | sony_mask;
-    let any_connected = sdl_connected || xi_connected || sony_connected;
+    let primary_connected = sdl_connected || xi_connected || sony_connected;
     // Only fall back to winmm (DirectInput/HID) when neither SDL3, XInput, nor Sony HID sees a controller,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
-    if !any_connected {
-        mask |= sample_winmm_mask();
-    }
-    (mask, any_connected)
+    let winmm_connected = if !primary_connected {
+        let (wm_mask, wm_connected) = sample_winmm_mask();
+        mask |= wm_mask;
+        wm_connected
+    } else {
+        false
+    };
+    (
+        mask,
+        sdl_connected,
+        xi_connected,
+        sony_connected,
+        winmm_connected,
+    )
 }
 
 static PREWARM_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
@@ -665,14 +690,23 @@ impl GamepadPoller {
         }
     }
 
-    /// Snapshots current gamepad state on modal open and returns `(pad_active, any_connected)`.
-    pub fn reset_on_open(&mut self) -> (bool, bool) {
+    /// Snapshots current gamepad state on modal open and returns connection/activity details.
+    pub fn reset_on_open(&mut self) -> GamepadOpenInfo {
         let focused = foreground_own_window().is_some();
-        let (mask, connected) = sample_combined_mask();
+        let (mask, sdl_connected, xi_connected, sony_connected, winmm_connected) =
+            sample_combined_mask();
+        let connected = sdl_connected || xi_connected || sony_connected || winmm_connected;
         self.prev_mask = mask | XINPUT_A;
         self.was_focused = focused;
         self.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(160));
-        (focused && mask != 0, connected)
+        GamepadOpenInfo {
+            active: focused && mask != 0,
+            connected,
+            sdl_connected,
+            xi_connected,
+            sony_connected,
+            winmm_connected,
+        }
     }
 
     fn step_mask(&mut self, mask: u16, focused: bool, now: Instant) -> Vec<ModalAction> {
@@ -716,7 +750,7 @@ impl GamepadPoller {
 
     pub fn poll(&mut self) -> Vec<ModalAction> {
         let focused = foreground_own_window().is_some();
-        let (mask, _) = sample_combined_mask();
+        let (mask, _, _, _, _) = sample_combined_mask();
         self.step_mask(mask, focused, Instant::now())
     }
 }
@@ -813,7 +847,7 @@ impl MouseTracker {
 
     fn update(&mut self, x: f32, y: f32, down: bool) -> MouseSnapshot {
         let moved = match self.last_pos {
-            Some((lx, ly)) => (x - lx).abs() > 1.5 || (y - ly).abs() > 1.5,
+            Some((lx, ly)) => (x - lx).abs() > 4.0 || (y - ly).abs() > 4.0,
             None => false,
         };
         if moved || self.last_pos.is_none() {
@@ -873,8 +907,11 @@ struct Sdl3VirtualPadApi {
 }
 
 fn resolve_sdl3_virtual_pad_api() -> Option<&'static Sdl3VirtualPadApi> {
-    static API: OnceLock<Option<Sdl3VirtualPadApi>> = OnceLock::new();
-    API.get_or_init(|| unsafe {
+    static API: OnceLock<Sdl3VirtualPadApi> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Some(api);
+    }
+    let resolved = unsafe {
         let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
         if h.is_null() {
             return None;
@@ -901,8 +938,8 @@ fn resolve_sdl3_virtual_pad_api() -> Option<&'static Sdl3VirtualPadApi> {
                 unsafe extern "C" fn(*mut c_void, i32, bool) -> bool
             ),
         })
-    })
-    .as_ref()
+    }?;
+    Some(API.get_or_init(|| resolved))
 }
 
 /// Pulses the Start/Menu button on a temporary SDL3 virtual gamepad so hosts that read
