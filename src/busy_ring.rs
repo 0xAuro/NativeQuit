@@ -101,9 +101,6 @@ pub unsafe fn draw(
     alpha: f32,
 ) -> bool {
     let ctx_key = ctx as usize;
-    if ctx_key == 0 {
-        return false;
-    }
     let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
         (create_canvas, update_canvas, draw_canvas)
     else {
@@ -376,6 +373,22 @@ mod tests {
             ));
         }
         assert_ne!(DRAWN_ID.load(Ordering::Relaxed), resized_id);
+
+        // Hosts may pass a null opaque draw context pointer; the canvas API must still run.
+        unsafe {
+            assert!(draw(
+                std::ptr::null_mut(),
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                None,
+                10.0,
+                20.0,
+                72.0,
+                500,
+                1.0,
+            ));
+        }
         reset();
     }
 }

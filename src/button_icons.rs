@@ -696,9 +696,6 @@ pub unsafe fn draw_icon(
     a: f32,
 ) -> bool {
     let ctx_key = ctx as usize;
-    if ctx_key == 0 {
-        return false;
-    }
     let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
         (create_canvas, update_canvas, draw_canvas)
     else {
@@ -953,5 +950,24 @@ mod tests {
             )
         });
         assert_eq!(NEXT_ID.load(Ordering::Relaxed), id_before + 1);
+
+        // Hosts may pass a null opaque draw context pointer; icons must still render.
+        assert!(unsafe {
+            draw_icon(
+                std::ptr::null_mut(),
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw),
+                Some(mock_destroy),
+                IconId::XboxA,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            )
+        });
     }
 }
