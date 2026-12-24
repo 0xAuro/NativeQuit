@@ -231,7 +231,18 @@ pub unsafe fn draw_fallback(
         let dx = cx + radius * cos - d_out * 0.5;
         let dy = cy + radius * sin - d_out * 0.5;
         unsafe {
-            draw_rect(ctx, dx, dy, d_out, d_out, out_shade, out_shade, out_shade, stamp_a, d_out * 0.5);
+            draw_rect(
+                ctx,
+                dx,
+                dy,
+                d_out,
+                d_out,
+                out_shade,
+                out_shade,
+                out_shade,
+                stamp_a,
+                d_out * 0.5,
+            );
         }
     }
     // Pass 2: inner white band on top of the outline.

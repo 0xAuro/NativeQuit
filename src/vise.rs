@@ -2066,7 +2066,15 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 );
             if !drew_canvas {
                 // Continuous outlined arc fallback matching the canvas ring geometry.
-                busy_ring::draw_fallback(draw.ctx, draw.draw_rect, ring_x, ring_y, size, now_ms, busy_t);
+                busy_ring::draw_fallback(
+                    draw.ctx,
+                    draw.draw_rect,
+                    ring_x,
+                    ring_y,
+                    size,
+                    now_ms,
+                    busy_t,
+                );
             }
         } else if exiting_elapsed.is_some() {
             (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
