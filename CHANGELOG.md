@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4](https://github.com/0xAuro/NativeQuit/compare/v0.4.3...v0.4.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **ui:** restore proper loading animation on save and quit ([#81](https://github.com/0xAuro/NativeQuit/issues/81)) ([ec38bed](https://github.com/0xAuro/NativeQuit/commit/ec38bed90d28980d595036c875d78c88fd1618f7))
+
 ## [0.4.3](https://github.com/0xAuro/NativeQuit/compare/v0.4.2...v0.4.3) (2026-12-24)
 
 
