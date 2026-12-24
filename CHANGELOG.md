@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3](https://github.com/0xAuro/NativeQuit/compare/v0.4.2...v0.4.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **audio:** close multi-endpoint, late-session, and hot-reload edge cases ([#75](https://github.com/0xAuro/NativeQuit/issues/75)) ([c20d1c2](https://github.com/0xAuro/NativeQuit/commit/c20d1c28d6fa6c5524273a02b151d294c6776c55))
+* **audio:** harden WASAPI volume restore across exit races, all endpoints, and slow boots ([#74](https://github.com/0xAuro/NativeQuit/issues/74)) ([bd834be](https://github.com/0xAuro/NativeQuit/commit/bd834be091e273567aca7eb0000387e089792e53))
+* **canvas:** refresh overlay canvases across context/DPI changes and allow Sony HID restart ([#77](https://github.com/0xAuro/NativeQuit/issues/77)) ([27e5c6e](https://github.com/0xAuro/NativeQuit/commit/27e5c6e6e6b4ec15ec88456b0e5d461e26881dc9))
+* **config:** atomic INI writes, section-divider sync, and fresh-install alert baseline ([#76](https://github.com/0xAuro/NativeQuit/issues/76)) ([f229316](https://github.com/0xAuro/NativeQuit/commit/f2293160fbefcf1075482d00823460777fbf8360))
+* **modal:** guard unfocused/modifier input, release aborted save page, and join workers ([#78](https://github.com/0xAuro/NativeQuit/issues/78)) ([4cacc71](https://github.com/0xAuro/NativeQuit/commit/4cacc71a2f091aa6ca4258d2514738350599f9c4))
+* **modal:** reliably detect controllers on open and harden overlay canvas fallback ([#80](https://github.com/0xAuro/NativeQuit/issues/80)) ([fc28553](https://github.com/0xAuro/NativeQuit/commit/fc28553b1ac1dfa7fcce07183bb6e3726147fec4))
+* **ui:** signal closing event while saving and exiting ([#69](https://github.com/0xAuro/NativeQuit/issues/69)) ([3288a1b](https://github.com/0xAuro/NativeQuit/commit/3288a1ba9a875e56848eba49781dfbdfd9b08d53))
+
 ## [0.4.2](https://github.com/0xAuro/NativeQuit/compare/v0.4.1...v0.4.2) (2026-12-23)
 
 
