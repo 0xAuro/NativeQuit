@@ -194,6 +194,64 @@ pub unsafe fn draw(
     drawn
 }
 
+/// Draws the matching continuous outlined tapering arc using `draw_rect` stamps
+/// when the host cannot allocate an ABI 1.10 canvas (same geometry and fade as the canvas ring).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_fallback(
+    ctx: *mut c_void,
+    draw_rect: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    x: f32,
+    y: f32,
+    size: f32,
+    now_ms: u64,
+    alpha: f32,
+) {
+    const STEPS: usize = 72;
+    let size = size.round().max(1.0);
+    let unit = size / BASE_SIZE;
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let radius = BAND_RADIUS * unit;
+    let head_deg = (now_ms % TURN_MS) as f32 / TURN_MS as f32 * 360.0;
+    let d_out = (BAND_HALF_WIDTH + OUTLINE) * 2.0 * unit;
+    let d_in = BAND_HALF_WIDTH * 2.0 * unit;
+    let out_shade = OUTLINE_SHADE / 255.0;
+
+    // Pass 1: dark outline band behind the white arc.
+    for i in (0..=STEPS).rev() {
+        let behind = FADE_TO * (i as f32 / STEPS as f32);
+        let tail = ((FADE_TO - behind) / (FADE_TO - FADE_FROM)).clamp(0.0, 1.0);
+        let target_a = OUTLINE_ALPHA * tail * alpha;
+        if target_a <= 0.01 {
+            continue;
+        }
+        // Compensate for overlapping circular stamps so the fade matches the canvas ring.
+        let stamp_a = (1.0 - (1.0 - target_a.min(0.999)).powf(0.32)).clamp(0.0, 1.0);
+        let (sin, cos) = (head_deg - behind).to_radians().sin_cos();
+        let dx = cx + radius * cos - d_out * 0.5;
+        let dy = cy + radius * sin - d_out * 0.5;
+        unsafe {
+            draw_rect(ctx, dx, dy, d_out, d_out, out_shade, out_shade, out_shade, stamp_a, d_out * 0.5);
+        }
+    }
+    // Pass 2: inner white band on top of the outline.
+    for i in (0..=STEPS).rev() {
+        let behind = FADE_TO * (i as f32 / STEPS as f32);
+        let tail = ((FADE_TO - behind) / (FADE_TO - FADE_FROM)).clamp(0.0, 1.0);
+        let target_a = BAND_ALPHA * tail * alpha;
+        if target_a <= 0.01 {
+            continue;
+        }
+        let stamp_a = (1.0 - (1.0 - target_a.min(0.999)).powf(0.32)).clamp(0.0, 1.0);
+        let (sin, cos) = (head_deg - behind).to_radians().sin_cos();
+        let dx = cx + radius * cos - d_in * 0.5;
+        let dy = cy + radius * sin - d_in * 0.5;
+        unsafe {
+            draw_rect(ctx, dx, dy, d_in, d_in, 1.0, 1.0, 1.0, stamp_a, d_in * 0.5);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
