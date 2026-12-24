@@ -2065,37 +2065,8 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     busy_t,
                 );
             if !drew_canvas {
-                // Vector fallback spinner when the host has no ABI 1.10 canvas support.
-                const DOTS: usize = 12;
-                let cx = ring_x + size * 0.5;
-                let cy = ring_y + size * 0.5;
-                let radius = size * 0.36;
-                let dot_sz = (size * 0.14).max(3.0).round();
-                let head = ((now_ms % busy_ring::TURN_MS) as f32 / busy_ring::TURN_MS as f32)
-                    * (DOTS as f32);
-                for i in 0..DOTS {
-                    let angle = (i as f32) * std::f32::consts::TAU / (DOTS as f32);
-                    let behind = (head - (i as f32)).rem_euclid(DOTS as f32);
-                    let fade = (1.0 - behind / (DOTS as f32 * 0.72)).clamp(0.0, 1.0);
-                    let a = fade * 0.88 * busy_t;
-                    if a <= 0.02 {
-                        continue;
-                    }
-                    let dx = (cx + radius * angle.cos() - dot_sz * 0.5).round();
-                    let dy = (cy + radius * angle.sin() - dot_sz * 0.5).round();
-                    (draw.draw_rect)(
-                        draw.ctx,
-                        dx,
-                        dy,
-                        dot_sz,
-                        dot_sz,
-                        0.98,
-                        0.97,
-                        1.0,
-                        a,
-                        dot_sz * 0.5,
-                    );
-                }
+                // Continuous outlined arc fallback matching the canvas ring geometry.
+                busy_ring::draw_fallback(draw.ctx, draw.draw_rect, ring_x, ring_y, size, now_ms, busy_t);
             }
         } else if exiting_elapsed.is_some() {
             (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
