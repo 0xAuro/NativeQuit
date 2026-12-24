@@ -214,13 +214,18 @@ impl KeyboardPoller {
         (mask, !mods_down)
     }
 
-    /// Snapshots keyboard state on modal open and returns whether an open key is currently held.
+    /// Snapshots keyboard state on modal open and returns whether a confirm key
+    /// (`Enter` or `Space`) is currently held.
     pub fn reset_on_open(&mut self) -> bool {
         let (mask, ready) = Self::sample_state();
         self.prev_mask = mask;
         self.was_ready = ready;
         self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
-        ready && mask != 0
+        let confirm_held = unsafe {
+            ((GetAsyncKeyState(VK_RETURN as i32) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(VK_SPACE as i32) as u16 & 0x8000) != 0)
+        };
+        ready && confirm_held
     }
 
     fn step_mask(&mut self, mask: u16, ready: bool, now: Instant) -> Vec<ModalAction> {
@@ -606,13 +611,9 @@ pub struct GamepadOpenInfo {
 
 fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
-    // Skip XInput probing whenever SDL3 already sees a controller: empty XInput slots can
-    // stall 30-67 ms each on Windows and cause a noticeable hitch when opening the modal.
-    let (xi_mask, xi_connected) = if sdl_connected {
-        (0, false)
-    } else {
-        sample_xinput_mask()
-    };
+    // Always merge live XInput alongside SDL3: empty XInput slots are gated by the 2-second
+    // cooldown, while connected Xbox pads read live hardware state with zero SDL pump lag.
+    let (xi_mask, xi_connected) = sample_xinput_mask();
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
     let sony_mask = crate::sony_hid::buttons();
     let sony_connected = crate::sony_hid::is_connected();
