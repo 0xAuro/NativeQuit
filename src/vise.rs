@@ -167,6 +167,116 @@ fn modal_fade_in_progress(elapsed_s: f32) -> f32 {
     let raw_t = (elapsed_s / MODAL_FADE_IN_S).clamp(0.0, 1.0);
     ease_out_cubic(raw_t.max(MODAL_FADE_IN_MIN_T))
 }
+
+fn prompt_icons_for_device(
+    is_pad: bool,
+    kind: quit_modal::GamepadKind,
+) -> (IconId, &'static str, IconId, &'static str) {
+    if is_pad {
+        match kind {
+            quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
+            quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
+            quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
+        }
+    } else {
+        (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudPrewarmStage {
+    WaitInitial,
+    WarmBoldFont,
+    WaitAfterFont,
+    WarmInput,
+    WarmPrimaryIcon,
+    WarmSecondaryIcon,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudPrewarmAction {
+    BoldFont,
+    Input,
+    Icon(IconId),
+}
+
+struct HudPrewarmState {
+    stage: HudPrewarmStage,
+    wait_frames: u8,
+    is_pad: bool,
+    kind: quit_modal::GamepadKind,
+}
+
+impl HudPrewarmState {
+    const fn new() -> Self {
+        Self {
+            stage: HudPrewarmStage::WaitInitial,
+            wait_frames: 2,
+            is_pad: false,
+            kind: quit_modal::GamepadKind::Xbox,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn is_done(&self) -> bool {
+        self.stage == HudPrewarmStage::Done
+    }
+
+    fn set_device(&mut self, is_pad: bool, kind: quit_modal::GamepadKind) {
+        self.is_pad = is_pad;
+        self.kind = kind;
+    }
+
+    fn next_action(&mut self, modal_visible: bool, quitting: bool) -> Option<HudPrewarmAction> {
+        if modal_visible || quitting || self.stage == HudPrewarmStage::Done {
+            return None;
+        }
+        match self.stage {
+            HudPrewarmStage::WaitInitial => {
+                if self.wait_frames > 0 {
+                    self.wait_frames -= 1;
+                    None
+                } else {
+                    self.stage = HudPrewarmStage::WarmBoldFont;
+                    self.next_action(modal_visible, quitting)
+                }
+            }
+            HudPrewarmStage::WarmBoldFont => {
+                self.stage = HudPrewarmStage::WaitAfterFont;
+                self.wait_frames = 2;
+                Some(HudPrewarmAction::BoldFont)
+            }
+            HudPrewarmStage::WaitAfterFont => {
+                if self.wait_frames > 0 {
+                    self.wait_frames -= 1;
+                    None
+                } else {
+                    self.stage = HudPrewarmStage::WarmInput;
+                    self.next_action(modal_visible, quitting)
+                }
+            }
+            HudPrewarmStage::WarmInput => {
+                self.stage = HudPrewarmStage::WarmPrimaryIcon;
+                Some(HudPrewarmAction::Input)
+            }
+            HudPrewarmStage::WarmPrimaryIcon => {
+                let (yes_icon, _, _, _) = prompt_icons_for_device(self.is_pad, self.kind);
+                self.stage = HudPrewarmStage::WarmSecondaryIcon;
+                Some(HudPrewarmAction::Icon(yes_icon))
+            }
+            HudPrewarmStage::WarmSecondaryIcon => {
+                let (_, _, no_icon, _) = prompt_icons_for_device(self.is_pad, self.kind);
+                self.stage = HudPrewarmStage::Done;
+                Some(HudPrewarmAction::Icon(no_icon))
+            }
+            HudPrewarmStage::Done => None,
+        }
+    }
+}
 /// Debounce after opening the modal so the key press that opened it cannot immediately
 /// confirm or dismiss via `on_key`.
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
@@ -601,6 +711,8 @@ static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
 static SAVE_DRIVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static CLOSING_EVENT: AtomicUsize = AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+static HUD_PREWARM_DONE: AtomicBool = AtomicBool::new(false);
+static HUD_PREWARM: Mutex<HudPrewarmState> = Mutex::new(HudPrewarmState::new());
 
 /// Signals a manual-reset named event (`Local\AuroNativeQuitClosing_<pid>`) while
 /// saving/quitting so companion overlays (e.g. `NativeTransmission`'s gauge) stay hidden
@@ -2055,15 +2167,8 @@ unsafe fn render_modal_prompts(
         return;
     }
     let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
-        match quit_modal::last_gamepad_kind() {
-            quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
-            quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
-            quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
-        }
-    } else {
-        (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
-    };
+    let (yes_icon, yes_key, no_icon, no_key) =
+        prompt_icons_for_device(is_pad, quit_modal::last_gamepad_kind());
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         for c in choices {
@@ -2846,6 +2951,47 @@ unsafe fn tick_and_draw_toast(
     unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, state, accent) };
 }
 
+/// Spreads one-time modal resource warmup (VISE bold font atlas rebuild, post-boot SDL3
+/// resolution, and GPU upload of the two active button-prompt canvases) across early idle
+/// `on_hud` frames so the very first modal open is as instant as every subsequent open.
+unsafe fn maybe_prewarm_modal_resources(draw: &ViseDrawApi) {
+    if HUD_PREWARM_DONE.load(Ordering::Acquire)
+        || MODAL_VISIBLE.load(Ordering::Acquire)
+        || QUITTING.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let (action, done) = {
+        let mut st = HUD_PREWARM.lock().unwrap_or_else(PoisonError::into_inner);
+        let action = st.next_action(false, false);
+        (action, st.is_done())
+    };
+    if let Some(act) = action {
+        match act {
+            HudPrewarmAction::BoldFont => {
+                // SAFETY: `draw` is the active VISE draw context for this frame.
+                let _ = unsafe { prompt_label_width(draw, "A", 24.0) };
+            }
+            HudPrewarmAction::Input => {
+                let (is_pad, kind) = quit_modal::prewarm_live_gamepad();
+                HUD_PREWARM
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_device(is_pad, kind);
+            }
+            HudPrewarmAction::Icon(icon) => {
+                // Emit a fully transparent 1x1 quad so VISE allocates the D3D12 texture,
+                // upload buffers, and SRV and flushes them to PIXEL_SHADER_RESOURCE off-modal.
+                // SAFETY: `draw` is the active VISE draw context for this frame.
+                let _ = unsafe { try_draw_icon(draw, icon, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0) };
+            }
+        }
+    }
+    if done {
+        HUD_PREWARM_DONE.store(true, Ordering::Release);
+    }
+}
+
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     if draw.is_null() {
         return;
@@ -2856,6 +3002,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let draw = unsafe { &*draw };
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
+        maybe_prewarm_modal_resources(draw);
         draw_and_update_modal(draw);
     }
     draw_and_update_save();
@@ -3579,6 +3726,11 @@ pub extern "C" fn vise_plugin_shutdown() {
     quit_modal::join_prewarm_thread(join_bg);
     crate::cjk_text::reset();
     button_icons::reset();
+    HUD_PREWARM_DONE.store(false, Ordering::Release);
+    HUD_PREWARM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
     CANVAS_ABI_WARN_LOGGED.store(false, Ordering::Release);
     LAST_KB_INPUT_MS.store(0, Ordering::Release);
     close_toast_board();
@@ -3952,5 +4104,50 @@ mod toast_board_tests {
             1_000,
             1_000 + MODAL_TICK_CLOSE_GRACE_MS
         ));
+    }
+
+    #[test]
+    fn hud_prewarm_paces_bold_font_input_and_active_icons_across_idle_frames() {
+        let mut st = HudPrewarmState::new();
+        // Paused while modal is visible or quitting.
+        assert_eq!(st.next_action(true, false), None);
+        assert_eq!(st.next_action(false, true), None);
+
+        // Waits two initial frames before warming the bold font atlas.
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::BoldFont)
+        );
+
+        // Waits two frames for the host font atlas rebuild, then probes live input.
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), Some(HudPrewarmAction::Input));
+
+        // Pre-warms only the two active prompt icons, one per frame.
+        st.set_device(true, quit_modal::GamepadKind::Xbox);
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::Icon(IconId::XboxA))
+        );
+        assert!(!st.is_done());
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::Icon(IconId::XboxB))
+        );
+        assert!(st.is_done());
+        assert_eq!(st.next_action(false, false), None);
+
+        // Keyboard fallback selects Enter and Esc.
+        assert_eq!(
+            prompt_icons_for_device(false, quit_modal::GamepadKind::Xbox),
+            (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+        );
+        assert_eq!(
+            prompt_icons_for_device(true, quit_modal::GamepadKind::PlayStation),
+            (IconId::PsCross, "X", IconId::PsCircle, "O")
+        );
     }
 }

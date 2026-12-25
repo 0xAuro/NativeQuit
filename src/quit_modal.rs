@@ -710,6 +710,24 @@ pub fn prewarm_input_backends() {
         .ok();
 }
 
+/// Runs a one-shot live gamepad probe once the overlay is active (well after hosts have
+/// finished loading `SDL3.dll`) so `SDL3` exports, gamepad handles, and `GamepadKind` are
+/// already cached before the user opens the confirmation modal for the first time.
+pub fn prewarm_live_gamepad() -> (bool, GamepadKind) {
+    let (_, sdl_connected) = sample_sdl3_mask();
+    let (_, xi_connected) = sample_xinput_mask();
+    let sony_connected = crate::sony_hid::is_connected();
+    if sony_connected && !sdl_connected && !xi_connected {
+        LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
+    } else if xi_connected && !sdl_connected && !sony_connected {
+        LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
+    }
+    (
+        sdl_connected || xi_connected || sony_connected,
+        last_gamepad_kind(),
+    )
+}
+
 /// Joins the background input-prewarm worker on non-quitting plugin unloads before `FreeLibrary`.
 pub fn join_prewarm_thread(join: bool) {
     let handle = PREWARM_THREAD
