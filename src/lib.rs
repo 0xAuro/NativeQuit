@@ -73,6 +73,10 @@ pub unsafe extern "system" fn DllMain(
 ) -> i32 {
     if reason == DLL_PROCESS_ATTACH {
         MODULE_HANDLE.store(module as usize, Ordering::Release);
+        // SAFETY: `module` is the valid HMODULE supplied by the Windows loader on attach.
+        unsafe {
+            windows_sys::Win32::System::LibraryLoader::DisableThreadLibraryCalls(module);
+        }
     }
     1
 }
