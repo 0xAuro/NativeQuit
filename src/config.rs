@@ -424,14 +424,18 @@ pub fn reload_if_changed() {
     refresh_if_changed();
 }
 
-pub fn skip_confirmation_enabled() -> bool {
-    refresh_if_changed();
-    SKIP_CONFIRMATION.load(Ordering::Relaxed)
-}
-
 pub fn save_before_quit_enabled() -> bool {
     refresh_if_changed();
     SAVE_BEFORE_QUIT.load(Ordering::Relaxed)
+}
+
+/// Refreshes `NativeQuit.ini` at most once and returns `(skip_confirmation, save_before_quit)`.
+pub fn modal_open_flags() -> (bool, bool) {
+    refresh_if_changed();
+    (
+        SKIP_CONFIRMATION.load(Ordering::Relaxed),
+        SAVE_BEFORE_QUIT.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

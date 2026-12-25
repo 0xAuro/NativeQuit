@@ -103,6 +103,9 @@ const TOAST_PRIO_FEATURE: u32 = 2;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
+/// Floor applied to the fade-in curve on the very first rendered frame so the modal
+/// appears immediately on click instead of waiting through an invisible alpha = 0 frame.
+const MODAL_FADE_IN_MIN_T: f32 = 0.12;
 const MODAL_FADE_OUT_S: f32 = 0.16;
 /// Prompts out, black in. Shorter than `SAVE_RELEASE_DELAY_MS`, so the screen is covered
 /// before the Pause Menu is asked to close.
@@ -145,6 +148,24 @@ fn should_handle_key_event(down: i32, modifiers: u32, modal_open: bool) -> bool 
     down != 0
         && (modifiers & (VISE_KEY_MOD_REPEAT | VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)) == 0
         && modal_open
+}
+
+fn should_ignore_pause_select(
+    quitting: bool,
+    modal_open: bool,
+    modal_visible: bool,
+    closed_ms: u64,
+    now_ms: u64,
+) -> bool {
+    quitting
+        || modal_open
+        || modal_visible
+        || (closed_ms != 0 && now_ms.saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS)
+}
+
+fn modal_fade_in_progress(elapsed_s: f32) -> f32 {
+    let raw_t = (elapsed_s / MODAL_FADE_IN_S).clamp(0.0, 1.0);
+    ease_out_cubic(raw_t.max(MODAL_FADE_IN_MIN_T))
 }
 /// Debounce after opening the modal so the key press that opened it cannot immediately
 /// confirm or dismiss via `on_key`.
@@ -501,8 +522,6 @@ struct UpdateHintState {
 #[derive(Clone, Copy)]
 enum ModalAnim {
     Hidden,
-    /// Waiting for the first HUD draw frame so the fade-in starts cleanly at t = 0.
-    FadeInPending,
     FadingIn(Instant),
     FadingOut {
         started: Instant,
@@ -1246,7 +1265,7 @@ fn draw_and_update_save() {
     }
 }
 
-fn initialize_modal_open_input(saves: bool) {
+fn initialize_modal_open_input(saves: bool) -> String {
     MODAL_STATE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1278,7 +1297,12 @@ fn initialize_modal_open_input(saves: bool) {
         recent_kb,
     );
     INPUT_IS_GAMEPAD.store(open_is_pad, Ordering::Release);
-    log::line(&format!(
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) =
+        ModalAnim::FadingIn(Instant::now());
+    LAST_OPENED_MS.store(now_open, Ordering::Release);
+    MODAL_VISIBLE.store(true, Ordering::Release);
+    MODAL_OPEN.store(true, Ordering::Release);
+    format!(
         "NativeQuit: modal open input: is_pad={open_is_pad} (sdl={} xi={} sony={} winmm={} pad_active={} kb_active={} mouse_active={} recent_kb={} kind={:?})",
         pad_info.sdl_connected,
         pad_info.xi_connected,
@@ -1289,38 +1313,36 @@ fn initialize_modal_open_input(saves: bool) {
         mouse_active,
         recent_kb,
         quit_modal::last_gamepad_kind(),
-    ));
-    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::FadeInPending;
-    LAST_OPENED_MS.store(now_open, Ordering::Release);
-    MODAL_VISIBLE.store(true, Ordering::Release);
-    MODAL_OPEN.store(true, Ordering::Release);
+    )
 }
 
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
-    if QUITTING.load(Ordering::Acquire) {
-        return 1;
-    }
-    let closed_ms = LAST_CLOSED_MS.load(Ordering::Acquire);
-    if closed_ms != 0 && monotonic_ms().saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS {
+    if should_ignore_pause_select(
+        QUITTING.load(Ordering::Acquire),
+        MODAL_OPEN.load(Ordering::Acquire),
+        MODAL_VISIBLE.load(Ordering::Acquire),
+        LAST_CLOSED_MS.load(Ordering::Acquire),
+        monotonic_ms(),
+    ) {
         return 1;
     }
     if !is_gameplay_paused() {
         return 0;
     }
-    let saves = {
+    if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) {
         let flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
         if flow.is_busy() {
             return 1;
         }
-        config::save_before_quit_enabled()
-    };
+    }
+    let (skip_confirmation, saves) = config::modal_open_flags();
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
     let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
     match select_pause_action(
         is_hud_drawing(),
-        config::skip_confirmation_enabled(),
+        skip_confirmation,
         saves,
         save_failed_before,
     ) {
@@ -1343,7 +1365,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         PauseSelectAction::ShowModal => {}
     }
 
-    initialize_modal_open_input(saves);
+    let open_log = initialize_modal_open_input(saves);
 
     let active_fn = {
         let guard = SESSION
@@ -1359,6 +1381,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
         let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
     }
+    log::line(&open_log);
     1
 }
 
@@ -1960,18 +1983,8 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
             MODAL_VISIBLE.store(false, Ordering::Release);
             None
         }
-        ModalAnim::FadeInPending => {
-            *anim = ModalAnim::FadingIn(Instant::now());
-            Some(ModalAnimFrame {
-                alpha: 0.0,
-                slide_y: 26.0 * scale,
-                render_selected: selected,
-                saving_elapsed: None,
-                exiting_elapsed: None,
-            })
-        }
         ModalAnim::FadingIn(started) => {
-            let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
+            let p = modal_fade_in_progress(started.elapsed().as_secs_f32());
             Some(ModalAnimFrame {
                 alpha: p,
                 slide_y: (1.0 - p) * 26.0 * scale,
@@ -3888,5 +3901,27 @@ mod toast_board_tests {
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_REPEAT, true));
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_ALT, true));
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_CTRL, true));
+    }
+
+    #[test]
+    fn pause_select_reentry_guard_and_immediate_first_frame_fade() {
+        // Already-open, still-visible, quitting, or cooldown selects are ignored.
+        assert!(should_ignore_pause_select(true, false, false, 0, 1000));
+        assert!(should_ignore_pause_select(false, true, false, 0, 1000));
+        assert!(should_ignore_pause_select(false, false, true, 0, 1000));
+        assert!(should_ignore_pause_select(false, false, false, 900, 1000));
+        assert!(!should_ignore_pause_select(false, false, false, 0, 1000));
+        assert!(!should_ignore_pause_select(
+            false,
+            false,
+            false,
+            500,
+            500 + REOPEN_COOLDOWN_MS
+        ));
+
+        // First rendered frame at t=0 is immediately visible instead of alpha=0.
+        let p0 = modal_fade_in_progress(0.0);
+        assert!(p0 > 0.25 && p0 < 0.5);
+        assert!((modal_fade_in_progress(MODAL_FADE_IN_S) - 1.0).abs() < 1e-6);
     }
 }
