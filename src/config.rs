@@ -424,14 +424,18 @@ pub fn reload_if_changed() {
     refresh_if_changed();
 }
 
-pub fn skip_confirmation_enabled() -> bool {
-    refresh_if_changed();
-    SKIP_CONFIRMATION.load(Ordering::Relaxed)
-}
-
 pub fn save_before_quit_enabled() -> bool {
     refresh_if_changed();
     SAVE_BEFORE_QUIT.load(Ordering::Relaxed)
+}
+
+/// Returns cached `(skip_confirmation, save_before_quit)` without synchronous disk I/O
+/// on the Pause Menu click path (background ticks keep these hot-reloaded via `reload_if_changed`).
+pub fn modal_open_flags() -> (bool, bool) {
+    (
+        SKIP_CONFIRMATION.load(Ordering::Relaxed),
+        SAVE_BEFORE_QUIT.load(Ordering::Relaxed),
+    )
 }
 
 #[cfg(test)]

@@ -103,6 +103,9 @@ const TOAST_PRIO_FEATURE: u32 = 2;
 const TOAST_FADE_IN_S: f32 = 0.35;
 const TOAST_FADE_OUT_S: f32 = 0.60;
 const MODAL_FADE_IN_S: f32 = 0.18;
+/// Floor applied to the fade-in curve on the very first rendered frame so the modal
+/// appears immediately on click instead of waiting through an invisible alpha = 0 frame.
+const MODAL_FADE_IN_MIN_T: f32 = 0.12;
 const MODAL_FADE_OUT_S: f32 = 0.16;
 /// Prompts out, black in. Shorter than `SAVE_RELEASE_DELAY_MS`, so the screen is covered
 /// before the Pause Menu is asked to close.
@@ -145,6 +148,134 @@ fn should_handle_key_event(down: i32, modifiers: u32, modal_open: bool) -> bool 
     down != 0
         && (modifiers & (VISE_KEY_MOD_REPEAT | VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)) == 0
         && modal_open
+}
+
+fn should_ignore_pause_select(
+    quitting: bool,
+    modal_open: bool,
+    modal_visible: bool,
+    closed_ms: u64,
+    now_ms: u64,
+) -> bool {
+    quitting
+        || modal_open
+        || modal_visible
+        || (closed_ms != 0 && now_ms.saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS)
+}
+
+fn modal_fade_in_progress(elapsed_s: f32) -> f32 {
+    let raw_t = (elapsed_s / MODAL_FADE_IN_S).clamp(0.0, 1.0);
+    ease_out_cubic(raw_t.max(MODAL_FADE_IN_MIN_T))
+}
+
+fn prompt_icons_for_device(
+    is_pad: bool,
+    kind: quit_modal::GamepadKind,
+) -> (IconId, &'static str, IconId, &'static str) {
+    if is_pad {
+        match kind {
+            quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
+            quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
+            quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
+        }
+    } else {
+        (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudPrewarmStage {
+    WaitInitial,
+    WarmBoldFont,
+    WaitAfterFont,
+    WarmInput,
+    WarmPrimaryIcon,
+    WarmSecondaryIcon,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HudPrewarmAction {
+    BoldFont,
+    Input,
+    Icon(IconId),
+}
+
+struct HudPrewarmState {
+    stage: HudPrewarmStage,
+    wait_frames: u8,
+    is_pad: bool,
+    kind: quit_modal::GamepadKind,
+}
+
+impl HudPrewarmState {
+    const fn new() -> Self {
+        Self {
+            stage: HudPrewarmStage::WaitInitial,
+            wait_frames: 2,
+            is_pad: false,
+            kind: quit_modal::GamepadKind::Xbox,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    fn is_done(&self) -> bool {
+        self.stage == HudPrewarmStage::Done
+    }
+
+    fn set_device(&mut self, is_pad: bool, kind: quit_modal::GamepadKind) {
+        self.is_pad = is_pad;
+        self.kind = kind;
+    }
+
+    fn next_action(&mut self, modal_visible: bool, quitting: bool) -> Option<HudPrewarmAction> {
+        if modal_visible || quitting || self.stage == HudPrewarmStage::Done {
+            return None;
+        }
+        match self.stage {
+            HudPrewarmStage::WaitInitial => {
+                if self.wait_frames > 0 {
+                    self.wait_frames -= 1;
+                    None
+                } else {
+                    self.stage = HudPrewarmStage::WarmBoldFont;
+                    self.next_action(modal_visible, quitting)
+                }
+            }
+            HudPrewarmStage::WarmBoldFont => {
+                self.stage = HudPrewarmStage::WaitAfterFont;
+                self.wait_frames = 2;
+                Some(HudPrewarmAction::BoldFont)
+            }
+            HudPrewarmStage::WaitAfterFont => {
+                if self.wait_frames > 0 {
+                    self.wait_frames -= 1;
+                    None
+                } else {
+                    self.stage = HudPrewarmStage::WarmInput;
+                    self.next_action(modal_visible, quitting)
+                }
+            }
+            HudPrewarmStage::WarmInput => {
+                self.stage = HudPrewarmStage::WarmPrimaryIcon;
+                Some(HudPrewarmAction::Input)
+            }
+            HudPrewarmStage::WarmPrimaryIcon => {
+                let (yes_icon, _, _, _) = prompt_icons_for_device(self.is_pad, self.kind);
+                self.stage = HudPrewarmStage::WarmSecondaryIcon;
+                Some(HudPrewarmAction::Icon(yes_icon))
+            }
+            HudPrewarmStage::WarmSecondaryIcon => {
+                let (_, _, no_icon, _) = prompt_icons_for_device(self.is_pad, self.kind);
+                self.stage = HudPrewarmStage::Done;
+                Some(HudPrewarmAction::Icon(no_icon))
+            }
+            HudPrewarmStage::Done => None,
+        }
+    }
 }
 /// Debounce after opening the modal so the key press that opened it cannot immediately
 /// confirm or dismiss via `on_key`.
@@ -501,8 +632,6 @@ struct UpdateHintState {
 #[derive(Clone, Copy)]
 enum ModalAnim {
     Hidden,
-    /// Waiting for the first HUD draw frame so the fade-in starts cleanly at t = 0.
-    FadeInPending,
     FadingIn(Instant),
     FadingOut {
         started: Instant,
@@ -582,6 +711,8 @@ static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
 static SAVE_DRIVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static CLOSING_EVENT: AtomicUsize = AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
+static HUD_PREWARM_DONE: AtomicBool = AtomicBool::new(false);
+static HUD_PREWARM: Mutex<HudPrewarmState> = Mutex::new(HudPrewarmState::new());
 
 /// Signals a manual-reset named event (`Local\AuroNativeQuitClosing_<pid>`) while
 /// saving/quitting so companion overlays (e.g. `NativeTransmission`'s gauge) stay hidden
@@ -1246,7 +1377,7 @@ fn draw_and_update_save() {
     }
 }
 
-fn initialize_modal_open_input(saves: bool) {
+fn initialize_modal_open_input(saves: bool) -> String {
     MODAL_STATE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -1278,7 +1409,12 @@ fn initialize_modal_open_input(saves: bool) {
         recent_kb,
     );
     INPUT_IS_GAMEPAD.store(open_is_pad, Ordering::Release);
-    log::line(&format!(
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) =
+        ModalAnim::FadingIn(Instant::now());
+    LAST_OPENED_MS.store(now_open, Ordering::Release);
+    MODAL_VISIBLE.store(true, Ordering::Release);
+    MODAL_OPEN.store(true, Ordering::Release);
+    format!(
         "NativeQuit: modal open input: is_pad={open_is_pad} (sdl={} xi={} sony={} winmm={} pad_active={} kb_active={} mouse_active={} recent_kb={} kind={:?})",
         pad_info.sdl_connected,
         pad_info.xi_connected,
@@ -1289,38 +1425,36 @@ fn initialize_modal_open_input(saves: bool) {
         mouse_active,
         recent_kb,
         quit_modal::last_gamepad_kind(),
-    ));
-    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::FadeInPending;
-    LAST_OPENED_MS.store(now_open, Ordering::Release);
-    MODAL_VISIBLE.store(true, Ordering::Release);
-    MODAL_OPEN.store(true, Ordering::Release);
+    )
 }
 
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
-    if QUITTING.load(Ordering::Acquire) {
-        return 1;
-    }
-    let closed_ms = LAST_CLOSED_MS.load(Ordering::Acquire);
-    if closed_ms != 0 && monotonic_ms().saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS {
+    if should_ignore_pause_select(
+        QUITTING.load(Ordering::Acquire),
+        MODAL_OPEN.load(Ordering::Acquire),
+        MODAL_VISIBLE.load(Ordering::Acquire),
+        LAST_CLOSED_MS.load(Ordering::Acquire),
+        monotonic_ms(),
+    ) {
         return 1;
     }
     if !is_gameplay_paused() {
         return 0;
     }
-    let saves = {
+    if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) {
         let flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
         if flow.is_busy() {
             return 1;
         }
-        config::save_before_quit_enabled()
-    };
+    }
+    let (skip_confirmation, saves) = config::modal_open_flags();
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
     let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
     match select_pause_action(
         is_hud_drawing(),
-        config::skip_confirmation_enabled(),
+        skip_confirmation,
         saves,
         save_failed_before,
     ) {
@@ -1343,7 +1477,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         PauseSelectAction::ShowModal => {}
     }
 
-    initialize_modal_open_input(saves);
+    let open_log = initialize_modal_open_input(saves);
 
     let active_fn = {
         let guard = SESSION
@@ -1359,6 +1493,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
         let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
     }
+    log::line(&open_log);
     1
 }
 
@@ -1960,18 +2095,8 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
             MODAL_VISIBLE.store(false, Ordering::Release);
             None
         }
-        ModalAnim::FadeInPending => {
-            *anim = ModalAnim::FadingIn(Instant::now());
-            Some(ModalAnimFrame {
-                alpha: 0.0,
-                slide_y: 26.0 * scale,
-                render_selected: selected,
-                saving_elapsed: None,
-                exiting_elapsed: None,
-            })
-        }
         ModalAnim::FadingIn(started) => {
-            let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
+            let p = modal_fade_in_progress(started.elapsed().as_secs_f32());
             Some(ModalAnimFrame {
                 alpha: p,
                 slide_y: (1.0 - p) * 26.0 * scale,
@@ -2042,15 +2167,8 @@ unsafe fn render_modal_prompts(
         return;
     }
     let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-    let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
-        match quit_modal::last_gamepad_kind() {
-            quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
-            quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
-            quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
-        }
-    } else {
-        (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
-    };
+    let (yes_icon, yes_key, no_icon, no_key) =
+        prompt_icons_for_device(is_pad, quit_modal::last_gamepad_kind());
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         for c in choices {
@@ -2833,6 +2951,47 @@ unsafe fn tick_and_draw_toast(
     unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, state, accent) };
 }
 
+/// Spreads one-time modal resource warmup (VISE bold font atlas rebuild, post-boot SDL3
+/// resolution, and GPU upload of the two active button-prompt canvases) across early idle
+/// `on_hud` frames so the very first modal open is as instant as every subsequent open.
+unsafe fn maybe_prewarm_modal_resources(draw: &ViseDrawApi) {
+    if HUD_PREWARM_DONE.load(Ordering::Acquire)
+        || MODAL_VISIBLE.load(Ordering::Acquire)
+        || QUITTING.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let (action, done) = {
+        let mut st = HUD_PREWARM.lock().unwrap_or_else(PoisonError::into_inner);
+        let action = st.next_action(false, false);
+        (action, st.is_done())
+    };
+    if let Some(act) = action {
+        match act {
+            HudPrewarmAction::BoldFont => {
+                // SAFETY: `draw` is the active VISE draw context for this frame.
+                let _ = unsafe { prompt_label_width(draw, "A", 24.0) };
+            }
+            HudPrewarmAction::Input => {
+                let (is_pad, kind) = quit_modal::prewarm_live_gamepad();
+                HUD_PREWARM
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .set_device(is_pad, kind);
+            }
+            HudPrewarmAction::Icon(icon) => {
+                // Emit a fully transparent 1x1 quad so VISE allocates the D3D12 texture,
+                // upload buffers, and SRV and flushes them to PIXEL_SHADER_RESOURCE off-modal.
+                // SAFETY: `draw` is the active VISE draw context for this frame.
+                let _ = unsafe { try_draw_icon(draw, icon, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0) };
+            }
+        }
+    }
+    if done {
+        HUD_PREWARM_DONE.store(true, Ordering::Release);
+    }
+}
+
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     if draw.is_null() {
         return;
@@ -2843,6 +3002,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     let draw = unsafe { &*draw };
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
+        maybe_prewarm_modal_resources(draw);
         draw_and_update_modal(draw);
     }
     draw_and_update_save();
@@ -3353,13 +3513,32 @@ fn maybe_sync_language() {
     }
 }
 
+const MODAL_TICK_CLOSE_GRACE_MS: u64 = 250;
+
+fn should_tick_close_modal(
+    modal_visible: bool,
+    quitting: bool,
+    saving_panel: bool,
+    opened_ms: u64,
+    now_ms: u64,
+) -> bool {
+    modal_visible
+        && !quitting
+        && !saving_panel
+        && (opened_ms == 0 || now_ms.saturating_sub(opened_ms) >= MODAL_TICK_CLOSE_GRACE_MS)
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
-    LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
+    let now = monotonic_ms();
+    LAST_TICK_MS.store(now, Ordering::Relaxed);
     tick_save_flow();
-    if MODAL_VISIBLE.load(Ordering::Acquire)
-        && !QUITTING.load(Ordering::Acquire)
-        && !is_saving_panel()
-    {
+    if should_tick_close_modal(
+        MODAL_VISIBLE.load(Ordering::Acquire),
+        QUITTING.load(Ordering::Acquire),
+        is_saving_panel(),
+        LAST_OPENED_MS.load(Ordering::Acquire),
+        now,
+    ) {
         *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
         close_modal_now();
     }
@@ -3547,6 +3726,11 @@ pub extern "C" fn vise_plugin_shutdown() {
     quit_modal::join_prewarm_thread(join_bg);
     crate::cjk_text::reset();
     button_icons::reset();
+    HUD_PREWARM_DONE.store(false, Ordering::Release);
+    HUD_PREWARM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
     CANVAS_ABI_WARN_LOGGED.store(false, Ordering::Release);
     LAST_KB_INPUT_MS.store(0, Ordering::Release);
     close_toast_board();
@@ -3888,5 +4072,82 @@ mod toast_board_tests {
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_REPEAT, true));
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_ALT, true));
         assert!(!should_handle_key_event(1, VISE_KEY_MOD_CTRL, true));
+    }
+
+    #[test]
+    fn pause_select_reentry_guard_and_immediate_first_frame_fade() {
+        // Already-open, still-visible, quitting, or cooldown selects are ignored.
+        assert!(should_ignore_pause_select(true, false, false, 0, 1000));
+        assert!(should_ignore_pause_select(false, true, false, 0, 1000));
+        assert!(should_ignore_pause_select(false, false, true, 0, 1000));
+        assert!(should_ignore_pause_select(false, false, false, 900, 1000));
+        assert!(!should_ignore_pause_select(false, false, false, 0, 1000));
+        assert!(!should_ignore_pause_select(
+            false,
+            false,
+            false,
+            500,
+            500 + REOPEN_COOLDOWN_MS
+        ));
+
+        // First rendered frame at t=0 is immediately visible instead of alpha=0.
+        let p0 = modal_fade_in_progress(0.0);
+        assert!(p0 > 0.25 && p0 < 0.5);
+        assert!((modal_fade_in_progress(MODAL_FADE_IN_S) - 1.0).abs() < 1e-6);
+
+        // A stray script tick right after opening never immediately blinks the modal shut.
+        assert!(!should_tick_close_modal(true, false, false, 1_000, 1_100));
+        assert!(should_tick_close_modal(
+            true,
+            false,
+            false,
+            1_000,
+            1_000 + MODAL_TICK_CLOSE_GRACE_MS
+        ));
+    }
+
+    #[test]
+    fn hud_prewarm_paces_bold_font_input_and_active_icons_across_idle_frames() {
+        let mut st = HudPrewarmState::new();
+        // Paused while modal is visible or quitting.
+        assert_eq!(st.next_action(true, false), None);
+        assert_eq!(st.next_action(false, true), None);
+
+        // Waits two initial frames before warming the bold font atlas.
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::BoldFont)
+        );
+
+        // Waits two frames for the host font atlas rebuild, then probes live input.
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), None);
+        assert_eq!(st.next_action(false, false), Some(HudPrewarmAction::Input));
+
+        // Pre-warms only the two active prompt icons, one per frame.
+        st.set_device(true, quit_modal::GamepadKind::Xbox);
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::Icon(IconId::XboxA))
+        );
+        assert!(!st.is_done());
+        assert_eq!(
+            st.next_action(false, false),
+            Some(HudPrewarmAction::Icon(IconId::XboxB))
+        );
+        assert!(st.is_done());
+        assert_eq!(st.next_action(false, false), None);
+
+        // Keyboard fallback selects Enter and Esc.
+        assert_eq!(
+            prompt_icons_for_device(false, quit_modal::GamepadKind::Xbox),
+            (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
+        );
+        assert_eq!(
+            prompt_icons_for_device(true, quit_modal::GamepadKind::PlayStation),
+            (IconId::PsCross, "X", IconId::PsCircle, "O")
+        );
     }
 }
