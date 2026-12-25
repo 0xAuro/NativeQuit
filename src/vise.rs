@@ -533,6 +533,7 @@ const SAVE_DRIVER_INTERVAL_MS: u64 = 50;
 static LAST_CLOSED_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_OPENED_MS: AtomicU64 = AtomicU64::new(0);
 static SAVE_FLOW: Mutex<SaveFlow> = Mutex::new(SaveFlow::new());
+static SAVE_FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The panel on screen saves before it quits.
 static MODAL_SAVES: AtomicBool = AtomicBool::new(false);
 /// Holds pause-page ownership and swallows the confirming A/Enter press for a brief window
@@ -542,6 +543,7 @@ const SAVE_RELEASE_DELAY_MS: u64 = 240;
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 /// When the last save could not be confirmed; the notice about it is on screen since then.
 static SAVE_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+static SAVE_FAILED_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// Set by a failed save so the next "Quit Game" shows the panel even with
 /// `skip_confirmation`: it is the only way to reach "Quit without saving".
 static SAVE_FAILED_ONCE: AtomicBool = AtomicBool::new(false);
@@ -762,15 +764,25 @@ fn board_target_y_in(
             e.height_px = height_px;
         }
     }
-    let mut active: Vec<ToastBoardEntry> = board
-        .entries
-        .iter()
-        .copied()
-        .filter(|e| e.active != 0)
-        .collect();
-    active.sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
+    let mut active = [ToastBoardEntry {
+        active: 0,
+        priority: 0,
+        owner_key: 0,
+        started_ms: 0,
+        heartbeat_ms: 0,
+        height_px: 0.0,
+        _pad: 0,
+    }; MAX_VISIBLE_TOASTS];
+    let mut count = 0usize;
+    for &e in &board.entries {
+        if e.active != 0 && count < MAX_VISIBLE_TOASTS {
+            active[count] = e;
+            count += 1;
+        }
+    }
+    active[..count].sort_by_key(|e| (e.priority, e.started_ms, e.owner_key));
     let mut y = base_y;
-    for e in active {
+    for e in &active[..count] {
         if e.owner_key == owner_key {
             break;
         }
@@ -1060,6 +1072,7 @@ fn start_save_then_quit(release_page: bool) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .start(now);
+    SAVE_FLOW_ACTIVE.store(true, Ordering::Release);
     if !hud_drawing {
         drive_save_without_hud();
     }
@@ -1143,8 +1156,12 @@ fn is_saving_panel() -> bool {
 
 /// Script-thread side of the save sequence.
 fn tick_save_flow() {
+    if !SAVE_FLOW_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let mut flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
     if !flow.is_busy() {
+        SAVE_FLOW_ACTIVE.store(false, Ordering::Release);
         return;
     }
     flow.on_script_tick(
@@ -1173,15 +1190,26 @@ fn tick_save_flow() {
 
 /// Frame side of the save sequence: leaves the Pause Menu and quits once the save is written.
 fn draw_and_update_save() {
-    let now = monotonic_ms();
     let release_at = SAVE_PENDING_RELEASE_MS.load(Ordering::Acquire);
+    let flow_active = SAVE_FLOW_ACTIVE.load(Ordering::Acquire);
+    if release_at == 0 && !flow_active {
+        return;
+    }
+    let now = monotonic_ms();
     if release_at != 0 && now >= release_at {
         SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
         release_pause_page_to_host();
     }
+    if !flow_active {
+        return;
+    }
     let action = {
         let mut flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
-        flow.on_frame(now, is_gameplay_paused())
+        let act = flow.on_frame(now, is_gameplay_paused());
+        if !flow.is_busy() {
+            SAVE_FLOW_ACTIVE.store(false, Ordering::Release);
+        }
+        act
     };
     match action {
         FrameAction::None => {}
@@ -1208,6 +1236,7 @@ fn draw_and_update_save() {
                 release_pause_page_to_host();
             }
             *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            SAVE_FAILED_VISIBLE.store(true, Ordering::Release);
             SAVE_FAILED_ONCE.store(true, Ordering::Release);
             if is_saving_panel() {
                 *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
@@ -1287,6 +1316,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     };
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
     let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
     match select_pause_action(
         is_hud_drawing(),
@@ -2326,16 +2356,17 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .choices;
-    let (choices, choice_scale) = if offers_choices {
+    let (choices_storage, choice_scale) = if offers_choices {
         // SAFETY: `draw` is the active VISE draw context for this frame.
         let (arr, cs) =
             unsafe { layout_choices(draw, vw - geom.margin_x, geom.content_max_w, geom.scale) };
-        (Vec::from(arr), cs)
+        (Some(arr), cs)
     } else {
-        (Vec::new(), geom.scale)
+        (None, geom.scale)
     };
+    let choices = choices_storage.as_ref().map_or(&[][..], |a| a.as_slice());
     let inter = if MODAL_OPEN.load(Ordering::Acquire) {
-        poll_modal_input(&geom, &choices)
+        poll_modal_input(&geom, choices)
     } else {
         ModalFrameInteraction::default_cancel()
     };
@@ -2348,7 +2379,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         render_modal_sheet(
             draw,
             &geom,
-            &choices,
+            choices,
             choice_scale,
             offers_choices,
             &frame,
@@ -2361,14 +2392,19 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 /// Tells the player that the save was refused and how to leave anyway. Same look as the
 /// confirmation panel, without taking any input: the game is running again.
 unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
+    if !SAVE_FAILED_VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
     let elapsed = {
         let mut guard = SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(started) = *guard else {
+            SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
             return;
         };
         let elapsed = started.elapsed().as_secs_f32();
         if elapsed >= SAVE_FAILED_NOTICE_S {
             *guard = None;
+            SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
             return;
         }
         elapsed
@@ -2883,15 +2919,15 @@ unsafe fn show_hud_hint(
 
 /// The game's own hint box in place of `draw_save_failed_notice` when no overlay is drawn.
 fn maybe_show_save_failed_hint() {
-    if is_hud_drawing() {
+    if is_hud_drawing() || !SAVE_FAILED_VISIBLE.load(Ordering::Acquire) {
         return;
     }
-    if SAVE_FAILED
+    let taken = SAVE_FAILED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take()
-        .is_none()
-    {
+        .take();
+    SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
+    if taken.is_none() {
         return;
     }
     let (host, invoke_native) = {
@@ -3497,6 +3533,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     close_closing_event();
     *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
     *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();
+    SAVE_FLOW_ACTIVE.store(false, Ordering::Release);
     *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *VISE_TOAST_STATE
         .lock()
@@ -3519,6 +3556,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     LAST_HUD_MS.store(0, Ordering::Release);
     SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
     SAVE_FAILED_ONCE.store(false, Ordering::Release);
     PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
     LANG_FAILURE_LOGGED.store(false, Ordering::Release);

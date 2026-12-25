@@ -364,15 +364,27 @@ fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     })
 }
 
+static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+
 /// Fallback `DirectInput`/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for `DualSense`,
 /// `DualShock 4`, and generic controllers on non-SDL3 ports.
 fn sample_winmm_mask() -> (u16, bool) {
     let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
         return (0, false);
     };
+    let now_ms = xinput_now_ms();
     let mut mask = 0u16;
     let mut any_connected = false;
     for idx in 0..4u32 {
+        let next = WINMM_NEXT_PROBE_MS[idx as usize].load(Ordering::Relaxed);
+        if !should_probe_xinput_slot(now_ms, next) {
+            continue;
+        }
         let mut info = JoyInfoEx {
             dw_size: size_of::<JoyInfoEx>() as u32,
             dw_flags: JOY_RETURNALL,
@@ -380,8 +392,13 @@ fn sample_winmm_mask() -> (u16, bool) {
         };
         // SAFETY: `info` has `dw_size` set to `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
         if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
+            WINMM_NEXT_PROBE_MS[idx as usize].store(
+                now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
+                Ordering::Relaxed,
+            );
             continue;
         }
+        WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
         any_connected = true;
         // Standard HID/DirectInput left stick X (0..=65535, center ~32767)
         if info.dw_xpos < 18_000 {
