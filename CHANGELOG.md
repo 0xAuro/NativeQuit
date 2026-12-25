@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5](https://github.com/0xAuro/NativeQuit/compare/v0.4.4...v0.4.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **modal:** eliminate open hiccup and ignore overlay windows on clean exit ([#92](https://github.com/0xAuro/NativeQuit/issues/92)) ([1fd6a20](https://github.com/0xAuro/NativeQuit/commit/1fd6a20ca91c7345d98af281da9aa3426e1e74b8))
+* **ui:** match fallback busy ring to native outlined arc ([#85](https://github.com/0xAuro/NativeQuit/issues/85)) ([8502154](https://github.com/0xAuro/NativeQuit/commit/8502154b8646f874b6d42e9ade5393aad14b5920))
+
+
+### Performance Improvements
+
+* guard idle save locks, backoff empty winmm slots, and disable thread DLL calls ([#91](https://github.com/0xAuro/NativeQuit/issues/91)) ([9ec2a16](https://github.com/0xAuro/NativeQuit/commit/9ec2a1623ad50e2f9951a73daabbf0bf5799263a))
+
 ## [0.4.4](https://github.com/0xAuro/NativeQuit/compare/v0.4.3...v0.4.4) (2026-12-24)
 
 
