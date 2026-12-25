@@ -429,9 +429,9 @@ pub fn save_before_quit_enabled() -> bool {
     SAVE_BEFORE_QUIT.load(Ordering::Relaxed)
 }
 
-/// Refreshes `NativeQuit.ini` at most once and returns `(skip_confirmation, save_before_quit)`.
+/// Returns cached `(skip_confirmation, save_before_quit)` without synchronous disk I/O
+/// on the Pause Menu click path (background ticks keep these hot-reloaded via `reload_if_changed`).
 pub fn modal_open_flags() -> (bool, bool) {
-    refresh_if_changed();
     (
         SKIP_CONFIRMATION.load(Ordering::Relaxed),
         SAVE_BEFORE_QUIT.load(Ordering::Relaxed),

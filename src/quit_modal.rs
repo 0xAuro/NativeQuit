@@ -18,9 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LBUTTON, VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GWL_EXSTYLE, GWL_STYLE,
-    SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_TOOLWINDOW, WS_MINIMIZE,
+    EnumWindows, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWL_STYLE, SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZE,
 };
 
 use crate::log;
@@ -654,8 +655,13 @@ fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     // cooldown, while connected Xbox pads read live hardware state with zero SDL pump lag.
     let (xi_mask, xi_connected) = sample_xinput_mask();
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
-    let sony_mask = crate::sony_hid::buttons();
-    let sony_connected = crate::sony_hid::is_connected();
+    // Skip waking/spawning the HID enumerator thread when an Xbox/XInput pad is already active
+    // and startup prewarm did not see a PlayStation pad, avoiding a modal-open hitch.
+    let (sony_mask, sony_connected) = if !xi_connected || crate::sony_hid::is_connected() {
+        (crate::sony_hid::buttons(), crate::sony_hid::is_connected())
+    } else {
+        (0, false)
+    };
     if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
     } else if (xi_mask != 0 && sdl_mask == 0) || (xi_connected && !sdl_connected && !sony_connected)
@@ -1969,7 +1975,11 @@ struct WindowSearch {
 }
 
 fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> Option<i64> {
-    if (style & WS_CHILD) != 0 || (ex_style & WS_EX_TOOLWINDOW) != 0 {
+    // Reject child, tool, and transparent/layered/no-activate overlay windows so full-screen
+    // trainer or HUD overlays in the same process never shadow the real game window.
+    const OVERLAY_EX_MASK: u32 =
+        WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+    if (style & WS_CHILD) != 0 || (ex_style & OVERLAY_EX_MASK) != 0 {
         return None;
     }
     // Minimized top-level windows report an iconic ~160x28 rect at (-32000, -32000);
@@ -1997,9 +2007,9 @@ unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BO
     1
 }
 
-/// Remembers the largest visible top-level window of this process: the game's
-/// own window (windowed, borderless fullscreen, or minimized). Tool and child windows
-/// are skipped so we do not target helper or overlay windows instead of the title.
+/// Remembers the largest visible root-owner top-level window of this process: the game's
+/// own window (windowed, borderless fullscreen, or minimized). Child, tool, owned, and
+/// overlay windows are skipped so we never target an overlay window instead of the title.
 unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> BOOL {
     // SAFETY: `find_game_window` passes a live mutable `WindowSearch` pointer via `search_param`,
     // and `EnumWindows` executes synchronously on the same stack frame.
@@ -2007,7 +2017,10 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> 
         let search = &mut *(search_param as *mut WindowSearch);
         let mut win_pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &raw mut win_pid);
-        if win_pid != search.pid || IsWindowVisible(hwnd) == 0 {
+        if win_pid != search.pid
+            || IsWindowVisible(hwnd) == 0
+            || GetAncestor(hwnd, GA_ROOTOWNER) != hwnd
+        {
             return 1;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -2035,6 +2048,40 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> 
 }
 
 fn find_game_window() -> Option<HWND> {
+    // Prefer the process's own visible root foreground window first (exact target of Alt+F4),
+    // skipping child/tool/overlay windows.
+    if let Some(fg) = foreground_own_window() {
+        // SAFETY: `fg` belongs to our process and Win32 window queries are read-only.
+        let fg_area = unsafe {
+            if IsWindowVisible(fg) != 0 && GetAncestor(fg, GA_ROOTOWNER) == fg {
+                let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(fg, &raw mut rect) != 0 {
+                    candidate_window_area(
+                        style,
+                        ex_style,
+                        i64::from(rect.right - rect.left),
+                        i64::from(rect.bottom - rect.top),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(area) = fg_area {
+            LAST_GAME_WINDOW.store(fg as isize, Ordering::Relaxed);
+            LAST_GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
+            return Some(fg);
+        }
+    }
     // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let pid = unsafe { GetCurrentProcessId() };
     let mut search = WindowSearch {
@@ -2330,7 +2377,8 @@ mod tests {
     fn keyboard_and_gamepad_pollers_suppress_unfocused_modifier_and_refocus_edges() {
         use super::{
             candidate_window_area, scale_client_to_viewport, GamepadPoller, KeyboardPoller,
-            WS_CHILD, WS_EX_TOOLWINDOW, WS_MINIMIZE, XINPUT_A, XINPUT_B,
+            WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+            WS_MINIMIZE, XINPUT_A, XINPUT_B,
         };
         use std::time::{Duration, Instant};
 
@@ -2375,5 +2423,12 @@ mod tests {
         assert_eq!(candidate_window_area(0, 0, 160, 28), None);
         assert_eq!(candidate_window_area(WS_CHILD, 0, 1920, 1080), None);
         assert_eq!(candidate_window_area(0, WS_EX_TOOLWINDOW, 1920, 1080), None);
+        // Full-viewport transparent, layered, or no-activate overlays must never shadow the game window.
+        assert_eq!(
+            candidate_window_area(0, WS_EX_TRANSPARENT, 2560, 1440),
+            None
+        );
+        assert_eq!(candidate_window_area(0, WS_EX_NOACTIVATE, 2560, 1440), None);
+        assert_eq!(candidate_window_area(0, WS_EX_LAYERED, 2560, 1440), None);
     }
 }

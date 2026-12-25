@@ -3366,13 +3366,32 @@ fn maybe_sync_language() {
     }
 }
 
+const MODAL_TICK_CLOSE_GRACE_MS: u64 = 250;
+
+fn should_tick_close_modal(
+    modal_visible: bool,
+    quitting: bool,
+    saving_panel: bool,
+    opened_ms: u64,
+    now_ms: u64,
+) -> bool {
+    modal_visible
+        && !quitting
+        && !saving_panel
+        && (opened_ms == 0 || now_ms.saturating_sub(opened_ms) >= MODAL_TICK_CLOSE_GRACE_MS)
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
-    LAST_TICK_MS.store(monotonic_ms(), Ordering::Relaxed);
+    let now = monotonic_ms();
+    LAST_TICK_MS.store(now, Ordering::Relaxed);
     tick_save_flow();
-    if MODAL_VISIBLE.load(Ordering::Acquire)
-        && !QUITTING.load(Ordering::Acquire)
-        && !is_saving_panel()
-    {
+    if should_tick_close_modal(
+        MODAL_VISIBLE.load(Ordering::Acquire),
+        QUITTING.load(Ordering::Acquire),
+        is_saving_panel(),
+        LAST_OPENED_MS.load(Ordering::Acquire),
+        now,
+    ) {
         *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
         close_modal_now();
     }
@@ -3923,5 +3942,15 @@ mod toast_board_tests {
         let p0 = modal_fade_in_progress(0.0);
         assert!(p0 > 0.25 && p0 < 0.5);
         assert!((modal_fade_in_progress(MODAL_FADE_IN_S) - 1.0).abs() < 1e-6);
+
+        // A stray script tick right after opening never immediately blinks the modal shut.
+        assert!(!should_tick_close_modal(true, false, false, 1_000, 1_100));
+        assert!(should_tick_close_modal(
+            true,
+            false,
+            false,
+            1_000,
+            1_000 + MODAL_TICK_CLOSE_GRACE_MS
+        ));
     }
 }
