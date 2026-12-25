@@ -2,8 +2,8 @@
 //! native-style confirmation modal, and optional startup update toast.
 
 use std::ffi::{c_void, CString};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -116,6 +116,10 @@ const REOPEN_COOLDOWN_MS: u64 = 350;
 /// is treated as keyboard-initiated even if a controller is connected.
 const RECENT_KB_OPEN_WINDOW_MS: u64 = 600;
 
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "pure truth-table helper over independent input detection flags"
+)]
 fn resolve_opening_gamepad_mode(
     already_init: bool,
     prev_is_pad: bool,
@@ -227,7 +231,7 @@ static LAST_KB_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static CANVAS_ABI_WARN_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
-    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + std::mem::size_of::<usize>();
+    let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + size_of::<usize>();
     let ok = (draw.size as usize) >= min_size
         && draw.create_canvas.is_some()
         && draw.update_canvas.is_some()
@@ -246,11 +250,14 @@ fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
 }
 
 fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
-    let min_size = std::mem::offset_of!(ViseDrawApi, pop_clip_rect) + std::mem::size_of::<usize>();
+    let min_size = std::mem::offset_of!(ViseDrawApi, pop_clip_rect) + size_of::<usize>();
     (draw.size as usize) >= min_size
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "thin forwarding wrapper over VISE icon draw parameters"
+)]
 unsafe fn try_draw_icon(
     d: &ViseDrawApi,
     id: IconId,
@@ -265,6 +272,7 @@ unsafe fn try_draw_icon(
     if !has_abi_110_canvas(d) {
         return false;
     }
+    // SAFETY: `d` is the active VISE draw API verified to expose ABI 1.10 canvas callbacks.
     unsafe {
         button_icons::draw_icon(
             d.ctx,
@@ -285,7 +293,10 @@ unsafe fn try_draw_icon(
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE ABI 1.10 draw_rect_gradient signature"
+)]
 unsafe fn try_draw_gradient(
     draw: &ViseDrawApi,
     x: f32,
@@ -302,15 +313,15 @@ unsafe fn try_draw_gradient(
     a1: f32,
     direction: i32,
 ) -> bool {
-    let min_size =
-        std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + std::mem::size_of::<usize>();
+    let min_size = std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + size_of::<usize>();
     if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_rect_gradient {
+            // SAFETY: `draw.size` confirms `draw_rect_gradient` is present for this frame.
             unsafe {
                 f(
                     draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
-                )
-            };
+                );
+            }
             return true;
         }
     }
@@ -319,7 +330,10 @@ unsafe fn try_draw_gradient(
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
 /// falling back to scaled `draw_text` on older hosts.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE draw_text_px FFI callback parameters"
+)]
 unsafe fn draw_crisp_text(
     draw: &ViseDrawApi,
     x: f32,
@@ -336,12 +350,15 @@ unsafe fn draw_crisp_text(
     let sx = x.round();
     let sy = y.round();
     if !text.data.is_null() && text.len > 0 {
+        // SAFETY: `text` is a valid `ViseStrView` borrowed from a live Rust `&str`.
         let slice = unsafe { std::slice::from_raw_parts(text.data, text.len) };
         if let Ok(s) = std::str::from_utf8(slice) {
             if crate::cjk_text::needs_canvas_text(s) && has_abi_110_canvas(draw) {
                 if let (Some(create), Some(update), Some(draw_c)) =
                     (draw.create_canvas, draw.update_canvas, draw.draw_canvas)
                 {
+                    // SAFETY: `draw` is the active VISE draw context with verified ABI 1.10 canvas
+                    // callbacks.
                     if unsafe {
                         crate::cjk_text::draw_text(
                             draw.ctx,
@@ -367,10 +384,10 @@ unsafe fn draw_crisp_text(
             }
         }
     }
-    let min_size =
-        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
     if (draw.size as usize) >= min_size {
         if let Some(f) = draw.draw_text_px {
+            // SAFETY: `draw.size` confirms `draw_text_px` is present for this frame.
             unsafe {
                 f(
                     draw.ctx,
@@ -384,11 +401,12 @@ unsafe fn draw_crisp_text(
                     b,
                     a,
                     align,
-                )
-            };
+                );
+            }
             return;
         }
     }
+    // SAFETY: `draw.draw_text` is part of the base VISE draw ABI and `text` is valid UTF-8.
     unsafe { (draw.draw_text)(draw.ctx, sx, sy, text, size_px / 16.0, r, g, b, a, align) };
 }
 
@@ -498,14 +516,14 @@ enum ModalAnim {
     },
 }
 
-static SESSION: std::sync::OnceLock<Mutex<Option<HostSession>>> = std::sync::OnceLock::new();
+static SESSION: OnceLock<Mutex<Option<HostSession>>> = OnceLock::new();
 static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
-static TICK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static TICK_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
+static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 /// When the host last drew our HUD callback. A host can accept the registration and still
 /// never draw it (VISE with `frame_gen_compat = safe` keeps its overlay off).
@@ -554,17 +572,17 @@ struct ToastBoard {
 
 struct ToastBoardHandle {
     mutex: usize,
-    _mapping: usize,
+    mapping: usize,
     board: usize,
 }
 
 static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
 static SAVE_DRIVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-static CLOSING_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CLOSING_EVENT: AtomicUsize = AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
 
 /// Signals a manual-reset named event (`Local\AuroNativeQuitClosing_<pid>`) while
-/// saving/quitting so companion overlays (e.g. NativeTransmission's gauge) stay hidden
+/// saving/quitting so companion overlays (e.g. `NativeTransmission`'s gauge) stay hidden
 /// behind the black saving screen instead of popping back in when the Pause Menu closes.
 fn set_closing_event(active: bool) {
     let mut handle = CLOSING_EVENT.load(Ordering::Acquire);
@@ -572,23 +590,28 @@ fn set_closing_event(active: bool) {
         if !active {
             return;
         }
-        let pid = unsafe { GetCurrentProcessId() };
-        let name: Vec<u16> = format!("Local\\AuroNativeQuitClosing_{pid}\0")
-            .encode_utf16()
-            .collect();
-        let created = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize };
+        // SAFETY: `GetCurrentProcessId` is always safe and `name` is NUL-terminated UTF-16.
+        let created = unsafe {
+            let pid = GetCurrentProcessId();
+            let name: Vec<u16> = format!("Local\\AuroNativeQuitClosing_{pid}\0")
+                .encode_utf16()
+                .collect();
+            CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) as usize
+        };
         if created == 0 {
             return;
         }
         match CLOSING_EVENT.compare_exchange(0, created, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => handle = created,
             Err(existing) => {
+                // SAFETY: `created` lost the CAS race and is exclusively owned here.
                 unsafe { CloseHandle(created as HANDLE) };
                 handle = existing;
             }
         }
     }
     if handle != 0 {
+        // SAFETY: `handle` is a live manual-reset event stored in `CLOSING_EVENT`.
         unsafe {
             if active {
                 SetEvent(handle as HANDLE);
@@ -602,6 +625,7 @@ fn set_closing_event(active: bool) {
 fn close_closing_event() {
     let handle = CLOSING_EVENT.swap(0, Ordering::AcqRel);
     if handle != 0 {
+        // SAFETY: ownership of `handle` was transferred via `swap(0)`.
         unsafe {
             ResetEvent(handle as HANDLE);
             CloseHandle(handle as HANDLE);
@@ -612,57 +636,62 @@ fn close_closing_event() {
 fn open_toast_board() -> Option<ToastBoardHandle> {
     const PAGE_READWRITE: u32 = 0x04;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
-    let pid = unsafe { GetCurrentProcessId() };
-    let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
-        .encode_utf16()
-        .collect();
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr()) };
-    if mutex.is_null() {
-        return None;
-    }
-    let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
-        .encode_utf16()
-        .collect();
-    let size = std::mem::size_of::<ToastBoard>() as u32;
+    let size = size_of::<ToastBoard>() as u32;
     let invalid = -1isize as HANDLE;
-    let mapping = unsafe {
-        CreateFileMappingW(
+    // SAFETY: creates a process-scoped named mutex + pagefile mapping sized to `ToastBoard`,
+    // cleaning up partial handles on any failure path.
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let lock_name: Vec<u16> = format!("Local\\AuroViseToastBoardLock_{pid}\0")
+            .encode_utf16()
+            .collect();
+        let mutex = CreateMutexW(std::ptr::null(), 0, lock_name.as_ptr());
+        if mutex.is_null() {
+            return None;
+        }
+        let map_name: Vec<u16> = format!("Local\\AuroViseToastBoard_{pid}\0")
+            .encode_utf16()
+            .collect();
+        let mapping = CreateFileMappingW(
             invalid,
             std::ptr::null(),
             PAGE_READWRITE,
             0,
             size,
             map_name.as_ptr(),
-        )
-    };
-    if mapping.is_null() {
-        unsafe { CloseHandle(mutex) };
-        return None;
-    }
-    let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
-    if ptr.is_null() {
-        unsafe {
+        );
+        if mapping.is_null() {
+            CloseHandle(mutex);
+            return None;
+        }
+        let ptr = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
+        if ptr.is_null() {
             CloseHandle(mapping);
             CloseHandle(mutex);
+            return None;
         }
-        return None;
+        Some(ToastBoardHandle {
+            mutex: mutex as usize,
+            mapping: mapping as usize,
+            board: ptr as usize,
+        })
     }
-    Some(ToastBoardHandle {
-        mutex: mutex as usize,
-        _mapping: mapping as usize,
-        board: ptr as usize,
-    })
 }
 
 fn close_toast_board() {
-    let prev = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let prev = TOAST_BOARD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(h) = prev {
+        // SAFETY: `h` holds the exclusively owned view, mapping, and mutex handles created by
+        // `open_toast_board`.
         unsafe {
             if h.board != 0 {
                 UnmapViewOfFile(h.board as *const c_void);
             }
-            if h._mapping != 0 {
-                CloseHandle(h._mapping as HANDLE);
+            if h.mapping != 0 {
+                CloseHandle(h.mapping as HANDLE);
             }
             if h.mutex != 0 {
                 CloseHandle(h.mutex as HANDLE);
@@ -761,21 +790,25 @@ fn board_release_in(board: &mut ToastBoard, owner_key: u64) {
 fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
-    let mut guard = TOAST_BOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = TOAST_BOARD.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.is_none() {
         *guard = open_toast_board();
     }
     let h = guard.as_ref()?;
-    let wait = unsafe { WaitForSingleObject(h.mutex as HANDLE, 50) };
-    if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-        return None;
+    // SAFETY: `h.mutex` serializes cross-plugin access to the `ToastBoard` shared memory view
+    // `h.board` (sized to `size_of::<ToastBoard>()`), and is always released before returning.
+    unsafe {
+        let wait = WaitForSingleObject(h.mutex as HANDLE, 50);
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            return None;
+        }
+        let now_ms = GetTickCount64();
+        let board = &mut *(h.board as *mut ToastBoard);
+        board_expire_stale(board, now_ms);
+        let result = f(board, now_ms);
+        ReleaseMutex(h.mutex as HANDLE);
+        Some(result)
     }
-    let now_ms = unsafe { GetTickCount64() };
-    let board = unsafe { &mut *(h.board as *mut ToastBoard) };
-    board_expire_stale(board, now_ms);
-    let result = f(board, now_ms);
-    unsafe { ReleaseMutex(h.mutex as HANDLE) };
-    Some(result)
 }
 
 fn board_try_acquire(owner_key: u64, priority: u32, initial_height: f32) -> bool {
@@ -858,11 +891,15 @@ fn host_ptr<T>(host: *const ViseHostHeader, byte_off: usize) -> Option<T> {
     if host.is_null() {
         return None;
     }
-    let size = unsafe { (*host).size } as usize;
-    if size < byte_off + std::mem::size_of::<T>() {
-        return None;
+    // SAFETY: `host` is a valid VISE host API table header; we check `size` before reading `T`
+    // at `byte_off` via `read_unaligned`.
+    unsafe {
+        let size = (*host).size as usize;
+        if size < byte_off + size_of::<T>() {
+            return None;
+        }
+        Some(host.cast::<u8>().add(byte_off).cast::<T>().read_unaligned())
     }
-    Some(unsafe { ((host as *const u8).add(byte_off) as *const T).read_unaligned() })
 }
 
 fn static_view(s: &'static str) -> ViseStrView {
@@ -905,6 +942,10 @@ enum PauseSelectAction {
     QuitWithoutSaving,
 }
 
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "pure decision matrix over four independent pause-selection flags"
+)]
 fn select_pause_action(
     hud_drawing: bool,
     skip_confirmation: bool,
@@ -938,6 +979,7 @@ fn emit_log(host: Option<usize>, level: i32, msg: &str) {
     };
     let host_ptr_raw = host_addr as *const ViseHostHeader;
     if let Some(log_fn) = host_ptr::<ViseLogFn>(host_ptr_raw, 16) {
+        // SAFETY: `host_ptr_raw` is the active VISE host table and `msg` outlives the call.
         unsafe {
             log_fn((*host_ptr_raw).ctx, level, view_of(msg));
         }
@@ -949,7 +991,7 @@ fn release_pause_page_to_host() {
     let close_ctx = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         guard.as_ref().and_then(|g| g.as_ref()).and_then(|s| {
             s.pause_entry.map(|entry| {
                 (
@@ -963,11 +1005,14 @@ fn release_pause_page_to_host() {
     };
     if let Some((host, entry, set_active, return_entry)) = close_ctx {
         let host_ptr_raw = host as *const ViseHostHeader;
-        if let Some(f) = set_active {
-            let _ = unsafe { f((*host_ptr_raw).ctx, entry, 0) };
-        }
-        if let Some(f) = return_entry {
-            let _ = unsafe { f((*host_ptr_raw).ctx, entry) };
+        // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE session.
+        unsafe {
+            if let Some(f) = set_active {
+                let _ = f((*host_ptr_raw).ctx, entry, 0);
+            }
+            if let Some(f) = return_entry {
+                let _ = f((*host_ptr_raw).ctx, entry);
+            }
         }
     }
 }
@@ -984,7 +1029,7 @@ fn start_modal_close(selected: ModalButton) {
     // and cannot leak through to exit the Pause Menu.
     MODAL_OPEN.store(false, Ordering::Release);
     LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
-    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadingOut {
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::FadingOut {
         started: Instant::now(),
         selected,
     };
@@ -996,7 +1041,7 @@ fn start_modal_close(selected: ModalButton) {
 fn start_save_then_quit(release_page: bool) {
     let now = monotonic_ms();
     set_closing_event(true);
-    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Saving(Instant::now());
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Saving(Instant::now());
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
     if release_page {
@@ -1013,7 +1058,7 @@ fn start_save_then_quit(release_page: bool) {
     log::line("NativeQuit: saving before quitting");
     SAVE_FLOW
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .start(now);
     if !hud_drawing {
         drive_save_without_hud();
@@ -1026,7 +1071,7 @@ fn drive_save_without_hud() {
     log::line("NativeQuit: the host draws no overlay, saving without the panel");
     let prev = SAVE_DRIVER_THREAD
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(h) = prev {
         let _ = h.join();
@@ -1046,13 +1091,15 @@ fn drive_save_without_hud() {
             }
         })
         .ok();
-    *SAVE_DRIVER_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
+    *SAVE_DRIVER_THREAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = spawned;
 }
 
 fn join_save_driver_thread(join: bool) {
     let handle = SAVE_DRIVER_THREAD
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take();
     if join {
         if let Some(h) = handle {
@@ -1066,7 +1113,7 @@ fn call_native(hash: u64) -> Option<u64> {
     let (host, invoke) = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         let session = guard.as_ref().and_then(|g| g.as_ref())?;
         (
             session.host as *const ViseHostHeader,
@@ -1074,28 +1121,29 @@ fn call_native(hash: u64) -> Option<u64> {
         )
     };
     let mut call = ViseNativeCtx {
-        size: std::mem::size_of::<ViseNativeCtx>() as u32,
+        size: size_of::<ViseNativeCtx>() as u32,
         arg_count: 0,
         return_count: 0,
         flags: 0,
         args: [0; 32],
         returns: [0; 4],
     };
-    let status = unsafe { invoke((*host).ctx, hash, &mut call) };
+    // SAFETY: invoked on the VISE script thread with a valid `ViseNativeCtx` struct.
+    let status = unsafe { invoke((*host).ctx, hash, &raw mut call) };
     (status == VISE_OK && call.return_count >= 1).then_some(call.returns[0])
 }
 
 /// The panel is only showing the progress of a save: it takes no input.
 fn is_saving_panel() -> bool {
     matches!(
-        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()),
+        *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner),
         ModalAnim::Saving(_)
     )
 }
 
 /// Script-thread side of the save sequence.
 fn tick_save_flow() {
-    let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
     if !flow.is_busy() {
         return;
     }
@@ -1132,7 +1180,7 @@ fn draw_and_update_save() {
         release_pause_page_to_host();
     }
     let action = {
-        let mut flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
         flow.on_frame(now, is_gameplay_paused())
     };
     match action {
@@ -1145,7 +1193,7 @@ fn draw_and_update_save() {
             log::line("NativeQuit: save written");
             QUITTING.store(true, Ordering::Release);
             set_closing_event(true);
-            *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
+            *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
                 started: Instant::now(),
                 selected: ModalButton::Quit,
             };
@@ -1159,78 +1207,34 @@ fn draw_and_update_save() {
             if SAVE_PENDING_RELEASE_MS.swap(0, Ordering::AcqRel) != 0 {
                 release_pause_page_to_host();
             }
-            *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             SAVE_FAILED_ONCE.store(true, Ordering::Release);
             if is_saving_panel() {
-                *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+                *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
                 MODAL_VISIBLE.store(false, Ordering::Release);
             }
         }
     }
 }
 
-unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
-    if QUITTING.load(Ordering::Acquire) {
-        return 1;
-    }
-    let closed_ms = LAST_CLOSED_MS.load(Ordering::Acquire);
-    if closed_ms != 0 && monotonic_ms().saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS {
-        return 1;
-    }
-    if !is_gameplay_paused() {
-        return 0;
-    }
-    let saves = {
-        let flow = SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner());
-        if flow.is_busy() {
-            return 1;
-        }
-        config::save_before_quit_enabled()
-    };
-    MODAL_SAVES.store(saves, Ordering::Release);
-    *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
-    match select_pause_action(
-        is_hud_drawing(),
-        config::skip_confirmation_enabled(),
-        saves,
-        save_failed_before,
-    ) {
-        PauseSelectAction::SaveAndQuit => {
-            start_save_then_quit(false);
-            return 1;
-        }
-        PauseSelectAction::QuitWithoutSaving => {
-            QUITTING.store(true, Ordering::Release);
-            set_closing_event(true);
-            MODAL_OPEN.store(false, Ordering::Release);
-            *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
-                started: Instant::now(),
-                selected: ModalButton::Quit,
-            };
-            MODAL_VISIBLE.store(true, Ordering::Release);
-            quit_modal::request_clean_exit();
-            return 1;
-        }
-        PauseSelectAction::ShowModal => {}
-    }
+fn initialize_modal_open_input(saves: bool) {
     MODAL_STATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .open(saves);
     let pad_info = PAD_POLLER
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .reset_on_open();
     let kb_active = KEY_POLLER
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .reset_on_open();
     MOUSE_TRACKER
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .reset_on_open();
-    let mouse_active = quit_modal::MouseTracker::is_left_button_down_in_foreground();
+    let mouse_active = MouseTracker::is_left_button_down_in_foreground();
     let now_open = monotonic_ms();
     let last_kb = LAST_KB_INPUT_MS.load(Ordering::Acquire);
     let recent_kb = last_kb != 0 && now_open.saturating_sub(last_kb) < RECENT_KB_OPEN_WINDOW_MS;
@@ -1257,15 +1261,64 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         recent_kb,
         quit_modal::last_gamepad_kind(),
     ));
-    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::FadeInPending;
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::FadeInPending;
     LAST_OPENED_MS.store(now_open, Ordering::Release);
     MODAL_VISIBLE.store(true, Ordering::Release);
     MODAL_OPEN.store(true, Ordering::Release);
+}
+
+unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
+    if QUITTING.load(Ordering::Acquire) {
+        return 1;
+    }
+    let closed_ms = LAST_CLOSED_MS.load(Ordering::Acquire);
+    if closed_ms != 0 && monotonic_ms().saturating_sub(closed_ms) < REOPEN_COOLDOWN_MS {
+        return 1;
+    }
+    if !is_gameplay_paused() {
+        return 0;
+    }
+    let saves = {
+        let flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
+        if flow.is_busy() {
+            return 1;
+        }
+        config::save_before_quit_enabled()
+    };
+    MODAL_SAVES.store(saves, Ordering::Release);
+    *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let save_failed_before = SAVE_FAILED_ONCE.swap(false, Ordering::AcqRel);
+    match select_pause_action(
+        is_hud_drawing(),
+        config::skip_confirmation_enabled(),
+        saves,
+        save_failed_before,
+    ) {
+        PauseSelectAction::SaveAndQuit => {
+            start_save_then_quit(false);
+            return 1;
+        }
+        PauseSelectAction::QuitWithoutSaving => {
+            QUITTING.store(true, Ordering::Release);
+            set_closing_event(true);
+            MODAL_OPEN.store(false, Ordering::Release);
+            *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
+                started: Instant::now(),
+                selected: ModalButton::Quit,
+            };
+            MODAL_VISIBLE.store(true, Ordering::Release);
+            quit_modal::request_clean_exit();
+            return 1;
+        }
+        PauseSelectAction::ShowModal => {}
+    }
+
+    initialize_modal_open_input(saves);
 
     let active_fn = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         guard
             .as_ref()
             .and_then(|g| g.as_ref())
@@ -1273,6 +1326,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     };
     if let Some((host, set_active)) = active_fn {
         let host_ptr_raw = host as *const ViseHostHeader;
+        // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
         let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
     }
     1
@@ -1286,13 +1340,10 @@ unsafe extern "C" fn on_pause_command(
     // Swallow Pause Menu commands while the modal is visible, and also during the brief
     // post-confirm window of "Save and quit" so the confirming A/Enter press cannot leak
     // into a Pause Menu submenu before we release the page and send Esc.
-    if MODAL_VISIBLE.load(Ordering::Acquire)
-        && (!is_saving_panel() || SAVE_PENDING_RELEASE_MS.load(Ordering::Acquire) != 0)
-    {
-        1
-    } else {
-        0
-    }
+    i32::from(
+        MODAL_VISIBLE.load(Ordering::Acquire)
+            && (!is_saving_panel() || SAVE_PENDING_RELEASE_MS.load(Ordering::Acquire) != 0),
+    )
 }
 
 unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifiers: u32) {
@@ -1315,7 +1366,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
     if let Some(action) = quit_modal::action_from_vk(vk_code) {
         MODAL_STATE
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .apply(action, monotonic_ms());
     }
 }
@@ -1340,7 +1391,10 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
 
 /// Draws a horizontal rule that fades smoothly from left to right using ABI 1.10
 /// `draw_rect_gradient` when available, with a multi-slice fallback on older hosts.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches VISE draw rectangle geometry and RGBA color parameters"
+)]
 unsafe fn draw_fading_rule(
     draw: &ViseDrawApi,
     x: f32,
@@ -1352,8 +1406,10 @@ unsafe fn draw_fading_rule(
     b: f32,
     max_alpha: f32,
 ) {
+    const SEGMENTS: usize = 24;
     let sy = y.round();
     let sh = h.max(1.0).round();
+    // SAFETY: `draw` is the active VISE draw context for this frame.
     if unsafe {
         try_draw_gradient(
             draw,
@@ -1374,7 +1430,6 @@ unsafe fn draw_fading_rule(
     } {
         return;
     }
-    const SEGMENTS: usize = 24;
     let seg_w = w / (SEGMENTS as f32);
     for i in 0..SEGMENTS {
         let t = (i as f32 + 0.5) / (SEGMENTS as f32);
@@ -1385,6 +1440,7 @@ unsafe fn draw_fading_rule(
         let sx = (x + (i as f32) * seg_w).round();
         let next_x = (x + ((i + 1) as f32) * seg_w).round();
         let sw = (next_x - sx).max(1.0);
+        // SAFETY: `draw` is the active VISE draw context for this frame.
         unsafe {
             (draw.draw_rect)(draw.ctx, sx, sy, sw, sh, r, g, b, a, 0.0);
         }
@@ -1407,14 +1463,15 @@ unsafe fn layout_choices(
     scale: f32,
 ) -> ([Choice; 3], f32) {
     let strings = crate::lang::strings();
-    let w_cancel =
-        unsafe { prompt_label_width(draw, strings.cancel, PROMPT_LABEL_PX * scale) } + 72.0 * scale;
-    let w_save =
-        unsafe { prompt_label_width(draw, strings.save_and_quit, PROMPT_LABEL_PX * scale) }
-            + 72.0 * scale;
-    let w_plain =
-        unsafe { prompt_label_width(draw, strings.quit_without_saving, PROMPT_LABEL_PX * scale) }
-            + 72.0 * scale;
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    let (w_cancel, w_save, w_plain) = unsafe {
+        (
+            prompt_label_width(draw, strings.cancel, PROMPT_LABEL_PX * scale) + 72.0 * scale,
+            prompt_label_width(draw, strings.save_and_quit, PROMPT_LABEL_PX * scale) + 72.0 * scale,
+            prompt_label_width(draw, strings.quit_without_saving, PROMPT_LABEL_PX * scale)
+                + 72.0 * scale,
+        )
+    };
     let gap = 12.0 * scale;
     let total = w_cancel + w_save + w_plain + gap * 2.0;
     let fit = if total > avail_w && total > 1.0 {
@@ -1425,6 +1482,7 @@ unsafe fn layout_choices(
     let ps = scale * fit;
     let mut end = right;
     let mut place = |button, label: &'static str| {
+        // SAFETY: `draw` is the active VISE draw context for this frame.
         let w = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * ps) } + 72.0 * ps;
         let x = end - w;
         end = x - 12.0 * ps;
@@ -1456,33 +1514,33 @@ unsafe fn fit_text_px(
         crate::cjk_text::measure_text(text, target_px, weight).0
     } else {
         let (mut mw, mut mh) = (0.0f32, 0.0f32);
-        let min_size =
-            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
-        if (draw.size as usize) >= min_size {
-            if let Some(f) = draw.measure_text_px {
-                unsafe {
-                    f(
-                        draw.ctx,
-                        view_of(text),
-                        target_px.round(),
-                        weight,
-                        &mut mw,
-                        &mut mh,
-                    )
-                };
-                mw
-            } else {
-                unsafe {
-                    (draw.measure_text)(draw.ctx, view_of(text), target_px / 16.0, &mut mw, &mut mh)
-                };
-                mw
-            }
+        let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
+        let sized = if (draw.size as usize) >= min_size {
+            draw.measure_text_px
         } else {
-            unsafe {
-                (draw.measure_text)(draw.ctx, view_of(text), target_px / 16.0, &mut mw, &mut mh)
-            };
-            mw
+            None
+        };
+        // SAFETY: `draw` is the active VISE draw context and `mw`/`mh` are valid stack outputs.
+        unsafe {
+            match sized {
+                Some(f) => f(
+                    draw.ctx,
+                    view_of(text),
+                    target_px.round(),
+                    weight,
+                    &raw mut mw,
+                    &raw mut mh,
+                ),
+                None => (draw.measure_text)(
+                    draw.ctx,
+                    view_of(text),
+                    target_px / 16.0,
+                    &raw mut mw,
+                    &raw mut mh,
+                ),
+            }
         }
+        mw
     };
     if w > max_w {
         (target_px * (max_w / w)).max(min_px)
@@ -1496,13 +1554,13 @@ unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f
         return crate::cjk_text::measure_text(label, size_px, VISE_FONT_BOLD).0;
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
-    let min_size =
-        std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
+    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
     let sized = if (draw.size as usize) >= min_size {
         draw.measure_text_px
     } else {
         None
     };
+    // SAFETY: `draw` is the active VISE draw context and `w`/`h` are valid stack outputs.
     unsafe {
         match sized {
             Some(f) => f(
@@ -1510,12 +1568,16 @@ unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f
                 static_view(label),
                 size_px.round(),
                 VISE_FONT_BOLD,
-                &mut w,
-                &mut h,
+                &raw mut w,
+                &raw mut h,
             ),
-            None => {
-                (draw.measure_text)(draw.ctx, static_view(label), size_px / 16.0, &mut w, &mut h)
-            }
+            None => (draw.measure_text)(
+                draw.ctx,
+                static_view(label),
+                size_px / 16.0,
+                &raw mut w,
+                &raw mut h,
+            ),
         }
     }
     w
@@ -1523,9 +1585,88 @@ unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f
 
 const PROMPT_LABEL_PX: f32 = 23.0;
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "draws a fallback keycap/button badge using modal prompt geometry"
+)]
+unsafe fn draw_modal_prompt_fallback_badge(
+    draw: &ViseDrawApi,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    fallback_key: &'static str,
+    is_circle: bool,
+    scale: f32,
+    alpha: f32,
+) {
+    let cap_h = (28.0 * scale).round();
+    let cap_w = if is_circle {
+        cap_h
+    } else {
+        (44.0 * scale).round()
+    };
+    let cap_x = (rx + rw - cap_w - 6.0 * scale).round();
+    let cap_y = (ry + (rh - cap_h) * 0.5).round();
+    let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        if is_circle {
+            (draw.draw_rect)(
+                draw.ctx,
+                cap_x,
+                cap_y,
+                cap_w,
+                cap_h,
+                0.98,
+                0.97,
+                1.0,
+                0.96 * alpha,
+                radius,
+            );
+        } else {
+            (draw.draw_rect_outline)(
+                draw.ctx,
+                cap_x,
+                cap_y,
+                cap_w,
+                cap_h,
+                0.96,
+                0.95,
+                0.99,
+                0.85 * alpha,
+                radius,
+                (1.5 * scale).max(1.0),
+            );
+        }
+        let (kr, kg, kb) = if is_circle {
+            (0.10, 0.08, 0.14)
+        } else {
+            (0.96, 0.96, 0.99)
+        };
+        let ksz = (if is_circle { 15.0 } else { 13.0 }) * scale;
+        draw_crisp_text(
+            draw,
+            cap_x + cap_w * 0.5,
+            cap_y + (cap_h - ksz) * 0.5 - 0.5 * scale,
+            static_view(fallback_key),
+            ksz,
+            VISE_FONT_BOLD,
+            kr,
+            kg,
+            kb,
+            alpha,
+            VISE_TEXT_ALIGN_CENTER,
+        );
+    }
+}
+
 /// Draws a native bottom-sheet confirmation prompt (`LABEL [ICON]`) using real embedded
 /// Kenney/@thyaguster button icons (falling back to a crisp badge on VISE < ABI 1.10).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "draws a modal action prompt with explicit box geometry, icon, and highlight state"
+)]
 unsafe fn draw_modal_prompt(
     draw: &ViseDrawApi,
     x: f32,
@@ -1544,9 +1685,16 @@ unsafe fn draw_modal_prompt(
     let ry = y.round();
     let rw = w.round();
     let rh = h.round();
+    let icon_sz = (36.0 * scale).round();
+    let icon_x = (rx + rw - icon_sz - 10.0 * scale).round();
+    let icon_y = (ry + (rh - icon_sz) * 0.5).round();
+    let label_size = PROMPT_LABEL_PX * scale;
+    let label_x = icon_x - 10.0 * scale;
+    let label_y = ry + (rh - label_size) * 0.5 - 1.0 * scale;
 
-    if hovered {
-        unsafe {
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        if hovered {
             (draw.draw_rect)(
                 draw.ctx,
                 rx,
@@ -1560,16 +1708,6 @@ unsafe fn draw_modal_prompt(
                 4.0 * scale,
             );
         }
-    }
-
-    let icon_sz = (36.0 * scale).round();
-    let icon_x = (rx + rw - icon_sz - 10.0 * scale).round();
-    let icon_y = (ry + (rh - icon_sz) * 0.5).round();
-    let label_size = PROMPT_LABEL_PX * scale;
-    let label_x = icon_x - 10.0 * scale;
-    let label_y = ry + (rh - label_size) * 0.5 - 1.0 * scale;
-
-    unsafe {
         draw_crisp_text(
             draw,
             label_x,
@@ -1597,130 +1735,113 @@ unsafe fn draw_modal_prompt(
             1.0,
             (if hovered { 1.0 } else { 0.96 }) * alpha,
         ) {
-            let cap_h = (28.0 * scale).round();
-            let cap_w = if is_circle {
-                cap_h
-            } else {
-                (44.0 * scale).round()
-            };
-            let cap_x = (rx + rw - cap_w - 6.0 * scale).round();
-            let cap_y = (ry + (rh - cap_h) * 0.5).round();
-            let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
-            if is_circle {
-                (draw.draw_rect)(
-                    draw.ctx,
-                    cap_x,
-                    cap_y,
-                    cap_w,
-                    cap_h,
-                    0.98,
-                    0.97,
-                    1.0,
-                    0.96 * alpha,
-                    radius,
-                );
-            } else {
-                (draw.draw_rect_outline)(
-                    draw.ctx,
-                    cap_x,
-                    cap_y,
-                    cap_w,
-                    cap_h,
-                    0.96,
-                    0.95,
-                    0.99,
-                    0.85 * alpha,
-                    radius,
-                    (1.5 * scale).max(1.0),
-                );
-            }
-            let (kr, kg, kb) = if is_circle {
-                (0.10, 0.08, 0.14)
-            } else {
-                (0.96, 0.96, 0.99)
-            };
-            let ksz = (if is_circle { 15.0 } else { 13.0 }) * scale;
-            draw_crisp_text(
+            draw_modal_prompt_fallback_badge(
                 draw,
-                cap_x + cap_w * 0.5,
-                cap_y + (cap_h - ksz) * 0.5 - 0.5 * scale,
-                static_view(fallback_key),
-                ksz,
-                VISE_FONT_BOLD,
-                kr,
-                kg,
-                kb,
+                rx,
+                ry,
+                rw,
+                rh,
+                fallback_key,
+                is_circle,
+                scale,
                 alpha,
-                VISE_TEXT_ALIGN_CENTER,
             );
         }
     }
 }
 
-unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
-    if !MODAL_VISIBLE.load(Ordering::Acquire) {
-        return;
+struct ModalGeometry {
+    vw: f32,
+    vh: f32,
+    scale: f32,
+    base_panel_y: f32,
+    panel_h: f32,
+    margin_x: f32,
+    content_max_w: f32,
+    opt_h: f32,
+    opt_y: f32,
+    opt_w: f32,
+    yes_x: f32,
+    no_x: f32,
+}
+
+impl ModalGeometry {
+    fn from_viewport(vw: f32, vh: f32) -> Self {
+        let scale = (vh / 1080.0).min(vw / 1920.0).clamp(0.55, 1.65);
+        let base_panel_y = (vh * (757.0 / 1080.0)).round();
+        let panel_h = vh - base_panel_y;
+        let margin_x = 67.0 * scale;
+        let content_max_w = (vw - margin_x * 2.0).max(160.0);
+        let opt_h = 48.0 * scale;
+        let opt_y = vh - 76.0 * scale;
+        let opt_w = 132.0 * scale;
+        let opt_gap = 12.0 * scale;
+        let no_x = vw - margin_x - opt_w;
+        let yes_x = no_x - opt_gap - opt_w;
+        Self {
+            vw,
+            vh,
+            scale,
+            base_panel_y,
+            panel_h,
+            margin_x,
+            content_max_w,
+            opt_h,
+            opt_y,
+            opt_w,
+            yes_x,
+            no_x,
+        }
     }
-    let vw = draw.viewport_width;
-    let vh = draw.viewport_height;
-    if vw < 320.0 || vh < 240.0 {
-        return;
+}
+
+struct ModalFrameInteraction {
+    selected: ModalButton,
+    hover_yes: bool,
+    hover_no: bool,
+    hover_cancel: bool,
+}
+
+impl ModalFrameInteraction {
+    const fn default_cancel() -> Self {
+        Self {
+            selected: ModalButton::Cancel,
+            hover_yes: false,
+            hover_no: false,
+            hover_cancel: false,
+        }
     }
+}
 
-    let interactive = MODAL_OPEN.load(Ordering::Acquire);
-    let scale = (vh / 1080.0).min(vw / 1920.0).clamp(0.55, 1.65);
-
-    // Native bottom-sheet confirmation geometry (matches native 1080p proportions)
-    let base_panel_y = (vh * (757.0 / 1080.0)).round();
-    let panel_h = vh - base_panel_y;
-    let margin_x = 67.0 * scale;
-    let content_max_w = (vw - margin_x * 2.0).max(160.0);
-
-    // Bottom-right native prompts: YES [A]   NO [B] (auto-adapts to Xbox / PlayStation / Nintendo / Keyboard)
-    let opt_h = 48.0 * scale;
-    let opt_y = vh - 76.0 * scale;
-    let opt_w = 132.0 * scale;
-    let opt_gap = 12.0 * scale;
-    let no_x = vw - margin_x - opt_w;
-    let yes_x = no_x - opt_gap - opt_w;
-
-    let offers_choices = MODAL_STATE
+fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInteraction {
+    let mut out = ModalFrameInteraction::default_cancel();
+    let pad_actions = PAD_POLLER
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .choices;
-    let (choices, choice_scale) = if offers_choices {
-        let (arr, cs) = unsafe { layout_choices(draw, vw - margin_x, content_max_w, scale) };
-        (Vec::from(arr), cs)
-    } else {
-        (Vec::new(), scale)
-    };
+        .unwrap_or_else(PoisonError::into_inner)
+        .poll();
+    let key_actions = KEY_POLLER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .poll();
+    let mouse = MOUSE_TRACKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .poll(geom.vw, geom.vh);
 
-    let mut selected = ModalButton::Cancel;
-    let mut hover_yes = false;
-    let mut hover_no = false;
-    let mut hover_cancel = false;
+    if !pad_actions.is_empty() && !INPUT_IS_GAMEPAD.swap(true, Ordering::AcqRel) {
+        log::line(&format!(
+            "NativeQuit: modal input switched to gamepad via pad_poll (kind={:?})",
+            quit_modal::last_gamepad_kind()
+        ));
+    }
+    if !key_actions.is_empty() && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
+        log::line("NativeQuit: modal input switched to keyboard via key_poll");
+    }
+
     let mut trigger_quit = false;
     let mut trigger_close = false;
-
-    if interactive {
-        let pad_actions = PAD_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
-        let key_actions = KEY_POLLER.lock().unwrap_or_else(|e| e.into_inner()).poll();
-        let mouse = MOUSE_TRACKER
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .poll(vw, vh);
-
-        if !pad_actions.is_empty() && !INPUT_IS_GAMEPAD.swap(true, Ordering::AcqRel) {
-            log::line(&format!(
-                "NativeQuit: modal input switched to gamepad via pad_poll (kind={:?})",
-                quit_modal::last_gamepad_kind()
-            ));
-        }
-        if !key_actions.is_empty() && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
-            log::line("NativeQuit: modal input switched to keyboard via key_poll");
-        }
-
-        let mut st = MODAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut st = MODAL_STATE.lock().unwrap_or_else(PoisonError::into_inner);
         let now = monotonic_ms();
         for act in pad_actions.into_iter().chain(key_actions) {
             st.apply(act, now);
@@ -1737,13 +1858,13 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     m.clicked, m.moved
                 ));
             }
-            let above_sheet = m.y < base_panel_y;
+            let above_sheet = m.y < geom.base_panel_y;
             let hovered = choices
                 .iter()
-                .find(|c| hit(m.x, m.y, c.x, opt_y, c.w, opt_h))
+                .find(|c| hit(m.x, m.y, c.x, geom.opt_y, c.w, geom.opt_h))
                 .map(|c| c.button);
             if st.choices {
-                hover_cancel = hovered == Some(ModalButton::Cancel);
+                out.hover_cancel = hovered == Some(ModalButton::Cancel);
                 match hovered {
                     Some(button) if m.clicked => st.choose(button),
                     Some(button) if m.moved && button != ModalButton::Cancel => {
@@ -1753,18 +1874,18 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     _ => {}
                 }
             } else {
-                hover_yes = hit(m.x, m.y, yes_x, opt_y, opt_w, opt_h);
-                hover_no = hit(m.x, m.y, no_x, opt_y, opt_w, opt_h);
-            }
-            if m.clicked && !st.choices {
-                if hover_yes {
-                    st.choose(ModalButton::Quit);
-                } else if hover_no || above_sheet {
-                    st.choose(ModalButton::Cancel);
+                out.hover_yes = hit(m.x, m.y, geom.yes_x, geom.opt_y, geom.opt_w, geom.opt_h);
+                out.hover_no = hit(m.x, m.y, geom.no_x, geom.opt_y, geom.opt_w, geom.opt_h);
+                if m.clicked {
+                    if out.hover_yes {
+                        st.choose(ModalButton::Quit);
+                    } else if out.hover_no || above_sheet {
+                        st.choose(ModalButton::Cancel);
+                    }
                 }
             }
         }
-        selected = st.selected;
+        out.selected = st.selected;
         match st.take_outcome() {
             ModalOutcome::None => {}
             ModalOutcome::Close => trigger_close = true,
@@ -1783,207 +1904,134 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         QUITTING.store(true, Ordering::Release);
         set_closing_event(true);
         MODAL_OPEN.store(false, Ordering::Release);
-        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Exiting {
+        *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
             started: Instant::now(),
-            selected,
+            selected: out.selected,
         };
         quit_modal::request_clean_exit();
     } else if trigger_close {
-        start_modal_close(selected);
+        start_modal_close(out.selected);
     }
+    out
+}
 
-    let saves = MODAL_SAVES.load(Ordering::Acquire);
-    let mut saving_elapsed = None;
-    let (alpha, slide_y, render_selected, exiting_elapsed) = {
-        let mut anim = MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner());
-        match *anim {
-            ModalAnim::Hidden => {
+struct ModalAnimFrame {
+    alpha: f32,
+    slide_y: f32,
+    render_selected: ModalButton,
+    saving_elapsed: Option<f32>,
+    exiting_elapsed: Option<f32>,
+}
+
+fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFrame> {
+    let mut anim = MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner);
+    match *anim {
+        ModalAnim::Hidden => {
+            MODAL_VISIBLE.store(false, Ordering::Release);
+            None
+        }
+        ModalAnim::FadeInPending => {
+            *anim = ModalAnim::FadingIn(Instant::now());
+            Some(ModalAnimFrame {
+                alpha: 0.0,
+                slide_y: 26.0 * scale,
+                render_selected: selected,
+                saving_elapsed: None,
+                exiting_elapsed: None,
+            })
+        }
+        ModalAnim::FadingIn(started) => {
+            let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
+            Some(ModalAnimFrame {
+                alpha: p,
+                slide_y: (1.0 - p) * 26.0 * scale,
+                render_selected: selected,
+                saving_elapsed: None,
+                exiting_elapsed: None,
+            })
+        }
+        ModalAnim::FadingOut {
+            started,
+            selected: snap,
+        } => {
+            let t = started.elapsed().as_secs_f32() / MODAL_FADE_OUT_S;
+            if t >= 1.0 {
+                *anim = ModalAnim::Hidden;
                 MODAL_VISIBLE.store(false, Ordering::Release);
-                return;
-            }
-            ModalAnim::FadeInPending => {
-                *anim = ModalAnim::FadingIn(Instant::now());
-                (0.0, 26.0 * scale, selected, None)
-            }
-            ModalAnim::FadingIn(started) => {
-                let p = ease_out_cubic(started.elapsed().as_secs_f32() / MODAL_FADE_IN_S);
-                (p, (1.0 - p) * 26.0 * scale, selected, None)
-            }
-            ModalAnim::FadingOut {
-                started,
-                selected: snap,
-            } => {
-                let t = started.elapsed().as_secs_f32() / MODAL_FADE_OUT_S;
-                if t >= 1.0 {
-                    *anim = ModalAnim::Hidden;
-                    MODAL_VISIBLE.store(false, Ordering::Release);
-                    drop(anim);
-                    if !QUITTING.load(Ordering::Acquire) {
-                        release_pause_page_to_host();
-                    }
-                    return;
+                drop(anim);
+                if !QUITTING.load(Ordering::Acquire) {
+                    release_pause_page_to_host();
                 }
-                let p = 1.0 - ease_out_cubic(t);
-                (p, (1.0 - p) * 20.0 * scale, snap, None)
+                return None;
             }
-            ModalAnim::Saving(started) => {
-                saving_elapsed = Some(started.elapsed().as_secs_f32());
-                (1.0, 0.0, ModalButton::Quit, None)
-            }
-            ModalAnim::Exiting {
-                started,
-                selected: snap,
-            } => (1.0, 0.0, snap, Some(started.elapsed().as_secs_f32())),
+            let p = 1.0 - ease_out_cubic(t);
+            Some(ModalAnimFrame {
+                alpha: p,
+                slide_y: (1.0 - p) * 20.0 * scale,
+                render_selected: snap,
+                saving_elapsed: None,
+                exiting_elapsed: None,
+            })
         }
-    };
+        ModalAnim::Saving(started) => Some(ModalAnimFrame {
+            alpha: 1.0,
+            slide_y: 0.0,
+            render_selected: ModalButton::Quit,
+            saving_elapsed: Some(started.elapsed().as_secs_f32()),
+            exiting_elapsed: None,
+        }),
+        ModalAnim::Exiting {
+            started,
+            selected: snap,
+        } => Some(ModalAnimFrame {
+            alpha: 1.0,
+            slide_y: 0.0,
+            render_selected: snap,
+            saving_elapsed: None,
+            exiting_elapsed: Some(started.elapsed().as_secs_f32()),
+        }),
+    }
+}
 
-    let strings = crate::lang::strings();
-
-    // "Save and quit" keeps the same panel until the window closes: a busy indicator replaces
-    // the prompts, and everything above the panel turns black before the Pause Menu leaves,
-    // so the moment the game runs to write its save is not seen. A plain quit has nothing to
-    // report: the whole screen turns black.
-    let closing_elapsed = saving_elapsed.or(exiting_elapsed);
-    let after_save = exiting_elapsed.is_some() && saves;
-    let busy_t = match closing_elapsed {
-        Some(_) if after_save => 1.0,
-        Some(elapsed) => ease_out_cubic(elapsed / CLOSING_FADE_S),
-        None => 0.0,
-    };
-    let prompts_alpha = alpha * (1.0 - busy_t);
-
-    let panel_y = (base_panel_y + slide_y).round();
-    let draw_opt_y = opt_y + slide_y;
-    let scrim_alpha = 0.38 * alpha + 0.62 * busy_t;
-    // The question is answered once the save starts: name the choice instead.
-    let title = if saving_elapsed.is_some() || after_save {
-        strings.save_and_quit
-    } else {
-        strings.modal_title
-    };
-    let body = if saving_elapsed.is_some() || after_save {
-        strings.saving
-    } else if offers_choices {
-        match render_selected {
-            ModalButton::Quit => strings.save_body,
-            ModalButton::QuitWithoutSaving => strings.modal_body,
-            ModalButton::Cancel => strings.save_body,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "draws modal bottom-right choice prompts and yes/no fallback buttons"
+)]
+unsafe fn render_modal_prompts(
+    draw: &ViseDrawApi,
+    geom: &ModalGeometry,
+    choices: &[Choice],
+    choice_scale: f32,
+    offers_choices: bool,
+    frame: &ModalAnimFrame,
+    inter: &ModalFrameInteraction,
+    draw_opt_y: f32,
+    prompts_alpha: f32,
+) {
+    if prompts_alpha <= 0.0 {
+        return;
+    }
+    let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
+        match quit_modal::last_gamepad_kind() {
+            quit_modal::GamepadKind::PlayStation => (IconId::PsCross, "X", IconId::PsCircle, "O"),
+            quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
+            quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
         }
     } else {
-        strings.modal_body
+        (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
     };
-
+    // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
-        // Subtle dim scrim above the bottom sheet so the Pause Menu remains visible behind it.
-        if panel_y > 0.0 {
-            (draw.draw_rect)(
-                draw.ctx,
-                0.0,
-                0.0,
-                vw,
-                panel_y,
-                0.03,
-                0.03,
-                0.06,
-                scrim_alpha,
-                0.0,
-            );
-        }
-
-        // Full-width dark slate bottom sheet (#1F1F2D)
-        (draw.draw_rect)(
-            draw.ctx,
-            0.0,
-            panel_y,
-            vw,
-            (panel_h + 32.0 * scale).round(),
-            0.122,
-            0.122,
-            0.176,
-            (0.98 + 0.02 * busy_t) * alpha,
-            0.0,
-        );
-
-        // Crisp 1px top border (#4E4660)
-        (draw.draw_rect)(
-            draw.ctx, 0.0, panel_y, vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0,
-        );
-
-        // Left-aligned uppercase title
-        draw_crisp_text(
-            draw,
-            margin_x,
-            panel_y + 36.0 * scale,
-            static_view(title),
-            48.0 * scale,
-            VISE_FONT_BOLD,
-            0.97,
-            0.97,
-            0.99,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
-
-        // Fading accent pink horizontal rule (#F06EA0 -> transparent)
-        let rule_w = (680.0 * scale).min(vw - margin_x * 2.0);
-        draw_fading_rule(
-            draw,
-            margin_x,
-            panel_y + 104.0 * scale,
-            rule_w,
-            2.0 * scale,
-            0.94,
-            0.43,
-            0.63,
-            0.85 * alpha,
-        );
-
-        // Left-aligned body text (auto-fitted to viewport width in verbose languages)
-        let body_px = fit_text_px(
-            draw,
-            body,
-            24.0 * scale,
-            (15.0 * scale).max(11.0),
-            content_max_w,
-            VISE_FONT_REGULAR,
-        );
-        draw_crisp_text(
-            draw,
-            margin_x,
-            panel_y + 132.0 * scale,
-            static_view(body),
-            body_px,
-            VISE_FONT_REGULAR,
-            0.86,
-            0.86,
-            0.91,
-            0.96 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
-        );
-
-        // Bottom-right native prompts with real auto-detected button icons
-        let is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
-        let (yes_icon, yes_key, no_icon, no_key) = if is_pad {
-            match quit_modal::last_gamepad_kind() {
-                quit_modal::GamepadKind::PlayStation => {
-                    (IconId::PsCross, "X", IconId::PsCircle, "O")
-                }
-                quit_modal::GamepadKind::Nintendo => (IconId::SwitchB, "B", IconId::SwitchA, "A"),
-                quit_modal::GamepadKind::Xbox => (IconId::XboxA, "A", IconId::XboxB, "B"),
-            }
-        } else {
-            (IconId::KeyEnter, "Enter", IconId::KeyEsc, "Esc")
-        };
-        let show_prompts = prompts_alpha > 0.0;
-        for c in choices.iter().filter(|_| show_prompts) {
-            let focused = c.button == render_selected && c.button != ModalButton::Cancel;
+        for c in choices {
+            let focused = c.button == frame.render_selected && c.button != ModalButton::Cancel;
             if focused {
                 (draw.draw_rect)(
                     draw.ctx,
                     c.x.round(),
-                    (draw_opt_y + opt_h).round(),
+                    (draw_opt_y + geom.opt_h).round(),
                     c.w.round(),
-                    (3.0 * scale).round(),
+                    (3.0 * geom.scale).round(),
                     0.94,
                     0.43,
                     0.63,
@@ -1998,13 +2046,13 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
             } else {
                 (None, "")
             };
-            let highlight = focused || (c.button == ModalButton::Cancel && hover_cancel);
+            let highlight = focused || (c.button == ModalButton::Cancel && inter.hover_cancel);
             draw_modal_prompt(
                 draw,
                 c.x,
                 draw_opt_y,
                 c.w,
-                opt_h,
+                geom.opt_h,
                 c.label,
                 icon,
                 key,
@@ -2014,42 +2062,53 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                 prompts_alpha,
             );
         }
-        if show_prompts && !offers_choices {
+        if !offers_choices {
+            let strings = crate::lang::strings();
             draw_modal_prompt(
                 draw,
-                yes_x,
+                geom.yes_x,
                 draw_opt_y,
-                opt_w,
-                opt_h,
-                crate::lang::strings().yes,
+                geom.opt_w,
+                geom.opt_h,
+                strings.yes,
                 Some(yes_icon),
                 yes_key,
                 is_pad,
-                hover_yes,
-                scale,
+                inter.hover_yes,
+                geom.scale,
                 prompts_alpha,
             );
             draw_modal_prompt(
                 draw,
-                no_x,
+                geom.no_x,
                 draw_opt_y,
-                opt_w,
-                opt_h,
-                crate::lang::strings().no,
+                geom.opt_w,
+                geom.opt_h,
+                strings.no,
                 Some(no_icon),
                 no_key,
                 is_pad,
-                hover_no,
-                scale,
+                inter.hover_no,
+                geom.scale,
                 prompts_alpha,
             );
         }
+    }
+}
 
-        if saving_elapsed.is_some() || after_save {
-            // One clock for saving and closing, so the ring does not jump in between.
-            let size = BUSY_RING_SIZE * scale;
-            let ring_x = vw - margin_x - size;
-            let ring_y = opt_y + (opt_h - size) * 0.5;
+unsafe fn render_modal_closing_overlay(
+    draw: &ViseDrawApi,
+    geom: &ModalGeometry,
+    showing_saving: bool,
+    exiting: bool,
+    busy_t: f32,
+) {
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        if showing_saving {
+            let size = BUSY_RING_SIZE * geom.scale;
+            let ring_x = geom.vw - geom.margin_x - size;
+            let ring_y = geom.opt_y + (geom.opt_h - size) * 0.5;
             let now_ms = monotonic_ms();
             let drew_canvas = has_abi_110_canvas(draw)
                 && busy_ring::draw(
@@ -2065,7 +2124,6 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     busy_t,
                 );
             if !drew_canvas {
-                // Continuous outlined arc fallback matching the canvas ring geometry.
                 busy_ring::draw_fallback(
                     draw.ctx,
                     draw.draw_rect,
@@ -2076,9 +2134,227 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
                     busy_t,
                 );
             }
-        } else if exiting_elapsed.is_some() {
-            (draw.draw_rect)(draw.ctx, 0.0, 0.0, vw, vh, 0.0, 0.0, 0.0, busy_t, 0.0);
+        } else if exiting {
+            (draw.draw_rect)(
+                draw.ctx, 0.0, 0.0, geom.vw, geom.vh, 0.0, 0.0, 0.0, busy_t, 0.0,
+            );
         }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "draws modal backdrop scrim, slate sheet, rule, and title/body typography"
+)]
+unsafe fn render_modal_backdrop_and_copy(
+    draw: &ViseDrawApi,
+    geom: &ModalGeometry,
+    panel_y: f32,
+    scrim_alpha: f32,
+    busy_t: f32,
+    alpha: f32,
+    title: &'static str,
+    body: &'static str,
+) {
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        if panel_y > 0.0 {
+            (draw.draw_rect)(
+                draw.ctx,
+                0.0,
+                0.0,
+                geom.vw,
+                panel_y,
+                0.03,
+                0.03,
+                0.06,
+                scrim_alpha,
+                0.0,
+            );
+        }
+        (draw.draw_rect)(
+            draw.ctx,
+            0.0,
+            panel_y,
+            geom.vw,
+            (geom.panel_h + 32.0 * geom.scale).round(),
+            0.122,
+            0.122,
+            0.176,
+            (0.98 + 0.02 * busy_t) * alpha,
+            0.0,
+        );
+        (draw.draw_rect)(
+            draw.ctx, 0.0, panel_y, geom.vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0,
+        );
+        draw_crisp_text(
+            draw,
+            geom.margin_x,
+            panel_y + 36.0 * geom.scale,
+            static_view(title),
+            48.0 * geom.scale,
+            VISE_FONT_BOLD,
+            0.97,
+            0.97,
+            0.99,
+            alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+        let rule_w = (680.0 * geom.scale).min(geom.vw - geom.margin_x * 2.0);
+        draw_fading_rule(
+            draw,
+            geom.margin_x,
+            panel_y + 104.0 * geom.scale,
+            rule_w,
+            2.0 * geom.scale,
+            0.94,
+            0.43,
+            0.63,
+            0.85 * alpha,
+        );
+        let body_px = fit_text_px(
+            draw,
+            body,
+            24.0 * geom.scale,
+            (15.0 * geom.scale).max(11.0),
+            geom.content_max_w,
+            VISE_FONT_REGULAR,
+        );
+        draw_crisp_text(
+            draw,
+            geom.margin_x,
+            panel_y + 132.0 * geom.scale,
+            static_view(body),
+            body_px,
+            VISE_FONT_REGULAR,
+            0.86,
+            0.86,
+            0.91,
+            0.96 * alpha,
+            VISE_TEXT_ALIGN_LEFT,
+        );
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders modal sheet backdrop, typography, prompts, and busy ring from precomputed frame state"
+)]
+unsafe fn render_modal_sheet(
+    draw: &ViseDrawApi,
+    geom: &ModalGeometry,
+    choices: &[Choice],
+    choice_scale: f32,
+    offers_choices: bool,
+    frame: &ModalAnimFrame,
+    inter: &ModalFrameInteraction,
+    saves: bool,
+) {
+    let strings = crate::lang::strings();
+    let closing_elapsed = frame.saving_elapsed.or(frame.exiting_elapsed);
+    let after_save = frame.exiting_elapsed.is_some() && saves;
+    let busy_t = match closing_elapsed {
+        Some(_) if after_save => 1.0,
+        Some(elapsed) => ease_out_cubic(elapsed / CLOSING_FADE_S),
+        None => 0.0,
+    };
+    let prompts_alpha = frame.alpha * (1.0 - busy_t);
+    let panel_y = (geom.base_panel_y + frame.slide_y).round();
+    let draw_opt_y = geom.opt_y + frame.slide_y;
+    let scrim_alpha = 0.38 * frame.alpha + 0.62 * busy_t;
+    let showing_saving = frame.saving_elapsed.is_some() || after_save;
+    let title = if showing_saving {
+        strings.save_and_quit
+    } else {
+        strings.modal_title
+    };
+    let body = if showing_saving {
+        strings.saving
+    } else if offers_choices {
+        match frame.render_selected {
+            ModalButton::Quit | ModalButton::Cancel => strings.save_body,
+            ModalButton::QuitWithoutSaving => strings.modal_body,
+        }
+    } else {
+        strings.modal_body
+    };
+
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        render_modal_backdrop_and_copy(
+            draw,
+            geom,
+            panel_y,
+            scrim_alpha,
+            busy_t,
+            frame.alpha,
+            title,
+            body,
+        );
+        render_modal_prompts(
+            draw,
+            geom,
+            choices,
+            choice_scale,
+            offers_choices,
+            frame,
+            inter,
+            draw_opt_y,
+            prompts_alpha,
+        );
+        render_modal_closing_overlay(
+            draw,
+            geom,
+            showing_saving,
+            frame.exiting_elapsed.is_some(),
+            busy_t,
+        );
+    }
+}
+
+unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
+    if !MODAL_VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
+    let vw = draw.viewport_width;
+    let vh = draw.viewport_height;
+    if vw < 320.0 || vh < 240.0 {
+        return;
+    }
+    let geom = ModalGeometry::from_viewport(vw, vh);
+    let offers_choices = MODAL_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .choices;
+    let (choices, choice_scale) = if offers_choices {
+        // SAFETY: `draw` is the active VISE draw context for this frame.
+        let (arr, cs) =
+            unsafe { layout_choices(draw, vw - geom.margin_x, geom.content_max_w, geom.scale) };
+        (Vec::from(arr), cs)
+    } else {
+        (Vec::new(), geom.scale)
+    };
+    let inter = if MODAL_OPEN.load(Ordering::Acquire) {
+        poll_modal_input(&geom, &choices)
+    } else {
+        ModalFrameInteraction::default_cancel()
+    };
+    let Some(frame) = advance_modal_anim(geom.scale, inter.selected) else {
+        return;
+    };
+    let saves = MODAL_SAVES.load(Ordering::Acquire);
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        render_modal_sheet(
+            draw,
+            &geom,
+            &choices,
+            choice_scale,
+            offers_choices,
+            &frame,
+            &inter,
+            saves,
+        );
     }
 }
 
@@ -2086,7 +2362,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 /// confirmation panel, without taking any input: the game is running again.
 unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
     let elapsed = {
-        let mut guard = SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(started) = *guard else {
             return;
         };
@@ -2110,6 +2386,7 @@ unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
     let h = (132.0 * scale).round();
     let y = (vh - h + (1.0 - alpha) * 26.0 * scale).round();
     let strings = crate::lang::strings();
+    // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         (draw.draw_rect)(
             draw.ctx,
@@ -2172,25 +2449,56 @@ unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
     }
 }
 
-unsafe fn draw_toast_card(
+struct ToastLayout {
+    s: f32,
+    title: String,
+    timer_text: String,
+    line1: String,
+    line2: String,
+    line3: Option<String>,
+    th: f32,
+    l1h: f32,
+    l2h: f32,
+    accent_w: f32,
+    pad_x: f32,
+    pad_y: f32,
+    gap: f32,
+    card_w: f32,
+    card_h: f32,
+}
+
+unsafe fn measure_toast_text(
+    d: &ViseDrawApi,
+    text: &str,
+    px: f32,
+    font: i32,
+    fallback_scale: f32,
+) -> (f32, f32) {
+    if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(d) {
+        return crate::cjk_text::measure_text(text, px, font);
+    }
+    let (mut w, mut h) = (0.0f32, 0.0f32);
+    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
+    if (d.size as usize) >= min_size {
+        if let Some(f) = d.measure_text_px {
+            // SAFETY: `d` is the active VISE draw context and `w`/`h` are valid stack outputs.
+            unsafe { f(d.ctx, view_of(text), px, font, &raw mut w, &raw mut h) };
+            return (w.max(0.0), h.max(px));
+        }
+    }
+    // SAFETY: `d` is the active VISE draw context and `w`/`h` are valid stack outputs.
+    unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &raw mut w, &raw mut h) };
+    (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
+}
+
+unsafe fn compute_toast_layout(
     d: &ViseDrawApi,
     notice: &update_check::UpdateNotice,
     elapsed_s: f32,
     total_s: f32,
-    state: &Mutex<Option<ToastActiveState>>,
-    accent: (f32, f32, f32),
-) {
-    let alpha = toast_alpha(elapsed_s, total_s);
-    if alpha <= 0.001 {
-        return;
-    }
-
-    let vw = d.viewport_width;
-    let vh = d.viewport_height;
-    if vw < 320.0 || vh < 240.0 {
-        return;
-    }
-
+    vw: f32,
+    vh: f32,
+) -> ToastLayout {
     let s = (vh / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
     let (line1, line2) = notice.toast_lines();
@@ -2202,36 +2510,18 @@ unsafe fn draw_toast_card(
         crate::lang::strings().toast_timer,
         &[("{seconds}", seconds_text.as_str())],
     );
-
-    let title_px = 19.5 * s;
-    let timer_px = 14.5 * s;
-    let body_px = 17.0 * s;
-    let sub_px = 15.0 * s;
-
-    let measure_px = |text: &str, px: f32, font: i32, fallback_scale: f32| -> (f32, f32) {
-        if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(d) {
-            return crate::cjk_text::measure_text(text, px, font);
-        }
-        let (mut w, mut h) = (0.0f32, 0.0f32);
-        let min_size =
-            std::mem::offset_of!(ViseDrawApi, measure_text_px) + std::mem::size_of::<usize>();
-        if (d.size as usize) >= min_size {
-            if let Some(f) = d.measure_text_px {
-                unsafe { f(d.ctx, view_of(text), px, font, &mut w, &mut h) };
-                return (w.max(0.0), h.max(px));
-            }
-        }
-        unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &mut w, &mut h) };
-        (w.max(0.0) * 1.18, h.max(14.0 * fallback_scale))
-    };
-
-    let (tw, th) = measure_px(&title, title_px, VISE_FONT_BOLD, 1.08 * s);
-    let (tmw, _) = measure_px(&timer_text, timer_px, VISE_FONT_REGULAR, 0.84 * s);
-    let (l1w, l1h) = measure_px(&line1, body_px, VISE_FONT_REGULAR, 0.94 * s);
-    let (l2w, l2h) = measure_px(&line2, sub_px, VISE_FONT_REGULAR, 0.84 * s);
-    let (l3w, l3h) = match line3.as_deref() {
-        Some(text) => measure_px(text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
-        None => (0.0, 0.0),
+    // SAFETY: `d` is the active VISE draw context for this frame.
+    let ((tw, th), (tmw, _), (l1w, l1h), (l2w, l2h), (l3w, l3h)) = unsafe {
+        (
+            measure_toast_text(d, &title, 19.5 * s, VISE_FONT_BOLD, 1.08 * s),
+            measure_toast_text(d, &timer_text, 14.5 * s, VISE_FONT_REGULAR, 0.84 * s),
+            measure_toast_text(d, &line1, 17.0 * s, VISE_FONT_REGULAR, 0.94 * s),
+            measure_toast_text(d, &line2, 15.0 * s, VISE_FONT_REGULAR, 0.84 * s),
+            match line3.as_deref() {
+                Some(text) => measure_toast_text(d, text, 13.5 * s, VISE_FONT_REGULAR, 0.78 * s),
+                None => (0.0, 0.0),
+            },
+        )
     };
 
     let accent_w = 4.0 * s;
@@ -2247,85 +2537,36 @@ unsafe fn draw_toast_card(
         0.0
     };
     let card_h = pad_y * 2.0 + th + gap + l1h + gap * 0.7 + l2h + extra_h;
+    ToastLayout {
+        s,
+        title,
+        timer_text,
+        line1,
+        line2,
+        line3,
+        th,
+        l1h,
+        l2h,
+        accent_w,
+        pad_x,
+        pad_y,
+        gap,
+        card_w,
+        card_h,
+    }
+}
 
-    let base_y = (vh * 0.34).max(24.0 * s);
-    let x = 28.0 * s;
-    let y = {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut() {
-            Some(st) => st.advance_y(card_h, base_y, TOAST_GAP_PX * s),
-            None => base_y,
-        }
-    };
-    let rounding = 8.0 * s;
-
+unsafe fn draw_toast_text_lines(d: &ViseDrawApi, l: &ToastLayout, x: f32, y: f32, alpha: f32) {
+    let tx = x + l.accent_w + l.pad_x;
+    let mut ty = y + l.pad_y;
+    // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe {
-        // Dark translucent backdrop (identical to NativeFirstPerson)
-        (d.draw_rect)(
-            d.ctx,
-            x,
-            y,
-            card_w,
-            card_h,
-            0.07,
-            0.08,
-            0.11,
-            0.88 * alpha,
-            rounding,
-        );
-        // Subtle border
-        (d.draw_rect_outline)(
-            d.ctx,
-            x,
-            y,
-            card_w,
-            card_h,
-            1.0,
-            1.0,
-            1.0,
-            0.14 * alpha,
-            rounding,
-            1.0 * s,
-        );
-        // Left accent bar
-        (d.draw_rect)(
-            d.ctx,
-            x,
-            y,
-            accent_w,
-            card_h,
-            accent.0,
-            accent.1,
-            accent.2,
-            0.95 * alpha,
-            2.0 * s,
-        );
-
-        let clipped = if has_abi_110_clip(d) {
-            if let (Some(push), Some(_)) = (d.push_clip_rect, d.pop_clip_rect) {
-                push(
-                    d.ctx,
-                    (x + accent_w).round(),
-                    y.round(),
-                    (card_w - accent_w - pad_x * 0.5).max(1.0).round(),
-                    card_h.round(),
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        let tx = x + accent_w + pad_x;
-        let mut ty = y + pad_y;
         draw_crisp_text(
             d,
             tx,
             ty,
-            view_of(&title),
-            19.5 * s,
+            view_of(&l.title),
+            19.5 * l.s,
             VISE_FONT_BOLD,
             0.98,
             0.98,
@@ -2335,10 +2576,10 @@ unsafe fn draw_toast_card(
         );
         draw_crisp_text(
             d,
-            x + card_w - pad_x,
-            ty + 2.0 * s,
-            view_of(&timer_text),
-            14.5 * s,
+            x + l.card_w - l.pad_x,
+            ty + 2.0 * l.s,
+            view_of(&l.timer_text),
+            14.5 * l.s,
             VISE_FONT_REGULAR,
             0.66,
             0.73,
@@ -2346,13 +2587,13 @@ unsafe fn draw_toast_card(
             0.90 * alpha,
             VISE_TEXT_ALIGN_RIGHT,
         );
-        ty += th + gap;
+        ty += l.th + l.gap;
         draw_crisp_text(
             d,
             tx,
             ty,
-            view_of(&line1),
-            17.0 * s,
+            view_of(&l.line1),
+            17.0 * l.s,
             VISE_FONT_REGULAR,
             0.86,
             0.89,
@@ -2360,13 +2601,13 @@ unsafe fn draw_toast_card(
             alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
-        ty += l1h + gap * 0.7;
+        ty += l.l1h + l.gap * 0.7;
         draw_crisp_text(
             d,
             tx,
             ty,
-            view_of(&line2),
-            15.0 * s,
+            view_of(&l.line2),
+            15.0 * l.s,
             VISE_FONT_REGULAR,
             0.66,
             0.73,
@@ -2374,14 +2615,14 @@ unsafe fn draw_toast_card(
             0.92 * alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
-        if let Some(ref text) = line3 {
-            ty += l2h + gap * 0.7;
+        if let Some(ref text) = l.line3 {
+            ty += l.l2h + l.gap * 0.7;
             draw_crisp_text(
                 d,
                 tx,
                 ty,
                 view_of(text),
-                13.5 * s,
+                13.5 * l.s,
                 VISE_FONT_REGULAR,
                 0.88,
                 0.76,
@@ -2390,6 +2631,102 @@ unsafe fn draw_toast_card(
                 VISE_TEXT_ALIGN_LEFT,
             );
         }
+    }
+}
+
+unsafe fn draw_toast_card(
+    d: &ViseDrawApi,
+    notice: &update_check::UpdateNotice,
+    elapsed_s: f32,
+    total_s: f32,
+    state: &Mutex<Option<ToastActiveState>>,
+    accent: (f32, f32, f32),
+) {
+    let alpha = toast_alpha(elapsed_s, total_s);
+    if alpha <= 0.001 || d.viewport_width < 320.0 || d.viewport_height < 240.0 {
+        return;
+    }
+    // SAFETY: `d` is the active VISE draw context for this frame.
+    let l = unsafe {
+        compute_toast_layout(
+            d,
+            notice,
+            elapsed_s,
+            total_s,
+            d.viewport_width,
+            d.viewport_height,
+        )
+    };
+    let base_y = (d.viewport_height * 0.34).max(24.0 * l.s);
+    let x = 28.0 * l.s;
+    let y = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(st) => st.advance_y(l.card_h, base_y, TOAST_GAP_PX * l.s),
+            None => base_y,
+        }
+    };
+    let rounding = 8.0 * l.s;
+
+    // SAFETY: `d` is the active VISE draw context for this frame; any pushed clip rect is popped.
+    unsafe {
+        (d.draw_rect)(
+            d.ctx,
+            x,
+            y,
+            l.card_w,
+            l.card_h,
+            0.07,
+            0.08,
+            0.11,
+            0.88 * alpha,
+            rounding,
+        );
+        (d.draw_rect_outline)(
+            d.ctx,
+            x,
+            y,
+            l.card_w,
+            l.card_h,
+            1.0,
+            1.0,
+            1.0,
+            0.14 * alpha,
+            rounding,
+            1.0 * l.s,
+        );
+        (d.draw_rect)(
+            d.ctx,
+            x,
+            y,
+            l.accent_w,
+            l.card_h,
+            accent.0,
+            accent.1,
+            accent.2,
+            0.95 * alpha,
+            2.0 * l.s,
+        );
+
+        let clipped = if has_abi_110_clip(d) {
+            if let (Some(push), Some(_)) = (d.push_clip_rect, d.pop_clip_rect) {
+                push(
+                    d.ctx,
+                    (x + l.accent_w).round(),
+                    y.round(),
+                    (l.card_w - l.accent_w - l.pad_x * 0.5).max(1.0).round(),
+                    l.card_h.round(),
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        draw_toast_text_lines(d, &l, x, y, alpha);
+
         if clipped {
             if let Some(pop) = d.pop_clip_rect {
                 pop(d.ctx);
@@ -2398,7 +2735,10 @@ unsafe fn draw_toast_card(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "coordinates toast slot acquisition, lifetime callbacks, and rendering per toast channel"
+)]
 unsafe fn tick_and_draw_toast(
     d: &ViseDrawApi,
     notice: Option<update_check::UpdateNotice>,
@@ -2428,17 +2768,18 @@ unsafe fn tick_and_draw_toast(
         85.0 * s
     };
     let (elapsed_s, first_show) = {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         let first = guard.is_none();
-        if first {
+        let st = if let Some(st) = guard.as_ref() {
+            st
+        } else {
             let Some(acquired) = ToastActiveState::try_acquire(owner_key, priority, initial_h)
             else {
                 // All 4 cross-mod toast slots are occupied (or reserved for waiting update alerts).
                 return;
             };
-            *guard = Some(acquired);
-        }
-        let st = guard.as_ref().unwrap();
+            guard.insert(acquired)
+        };
         (st.started.elapsed().as_secs_f32(), first)
     };
     if first_show {
@@ -2448,10 +2789,11 @@ unsafe fn tick_and_draw_toast(
     }
     if elapsed_s >= total_s {
         clear();
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = None;
         return;
     }
     let accent = notice.toast_accent();
+    // SAFETY: `d` is the active VISE draw context for this frame.
     unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, state, accent) };
 }
 
@@ -2461,15 +2803,17 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     }
     LAST_HUD_MS.store(monotonic_ms(), Ordering::Release);
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
+    // SAFETY: VISE passes a valid `ViseDrawApi` pointer for the duration of `on_hud`.
     let draw = unsafe { &*draw };
+    // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         draw_and_update_modal(draw);
     }
     draw_and_update_save();
-    unsafe { draw_save_failed_notice(draw) };
-
-    if update_check::has_pending_vise() {
-        unsafe {
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        draw_save_failed_notice(draw);
+        if update_check::has_pending_vise() {
             tick_and_draw_toast(
                 draw,
                 update_check::peek_pending_vise(),
@@ -2481,9 +2825,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 TOAST_PRIO_VISE,
             );
         }
-    }
-    if update_check::has_pending_mod() {
-        unsafe {
+        if update_check::has_pending_mod() {
             tick_and_draw_toast(
                 draw,
                 update_check::peek_pending_mod(),
@@ -2495,9 +2837,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
                 TOAST_PRIO_MOD,
             );
         }
-    }
-    if feature_alert::has_pending() {
-        unsafe {
+        if feature_alert::has_pending() {
             tick_and_draw_toast(
                 draw,
                 feature_alert::peek_pending(),
@@ -2526,7 +2866,7 @@ unsafe fn show_hud_hint(
         return false;
     };
     let mut ctx = ViseNativeCtx {
-        size: std::mem::size_of::<ViseNativeCtx>() as u32,
+        size: size_of::<ViseNativeCtx>() as u32,
         arg_count: 7,
         return_count: 0,
         flags: 0,
@@ -2536,7 +2876,8 @@ unsafe fn show_hud_hint(
     ctx.args[0] = title_c.as_ptr() as u64;
     ctx.args[1] = body_c.as_ptr() as u64;
     ctx.args[2] = u64::from(seconds.to_bits());
-    let status = unsafe { invoke((*host).ctx, VISE_SHOW_HINT_HASH, &mut ctx) };
+    // SAFETY: `host` is the active VISE host table and `title_c`/`body_c` outlive the invoke call.
+    let status = unsafe { invoke((*host).ctx, VISE_SHOW_HINT_HASH, &raw mut ctx) };
     status == VISE_OK && ctx.return_count >= 1 && (ctx.returns[0] as u32) != 0
 }
 
@@ -2547,7 +2888,7 @@ fn maybe_show_save_failed_hint() {
     }
     if SAVE_FAILED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take()
         .is_none()
     {
@@ -2556,7 +2897,7 @@ fn maybe_show_save_failed_hint() {
     let (host, invoke_native) = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
             return;
         };
@@ -2564,6 +2905,7 @@ fn maybe_show_save_failed_hint() {
     };
     if let Some(invoke) = invoke_native {
         let strings = crate::lang::strings();
+        // SAFETY: invoked on the VISE script tick with valid session `host` and `invoke`.
         let _ = unsafe {
             show_hud_hint(
                 host,
@@ -2581,7 +2923,7 @@ fn maybe_show_update_hint(dt: f64) {
         return;
     }
     let should_try = {
-        let mut st = HINT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = HINT_STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if dt.is_finite() && dt > 0.0 {
             st.elapsed_s += dt.min(0.25);
         }
@@ -2602,7 +2944,7 @@ fn maybe_show_update_hint(dt: f64) {
     let (host, invoke_native) = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
             return;
         };
@@ -2614,13 +2956,14 @@ fn maybe_show_update_hint(dt: f64) {
     };
     let title = notice.hint_title();
     let body = notice.hint_body();
+    // SAFETY: invoked on the VISE script tick with valid session `host` and `invoke`.
     if unsafe { show_hud_hint(host, invoke, &title, &body, UPDATE_HINT_SECONDS) } {
         update_check::clear_pending();
         return;
     }
     if HINT_STATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .attempts
         >= UPDATE_HINT_MAX_ATTEMPTS
     {
@@ -2666,7 +3009,7 @@ fn ensure_pause_entry_registered() -> bool {
     let mut guard = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     let Some(session) = guard.as_mut() else {
         return false;
     };
@@ -2680,7 +3023,7 @@ fn ensure_pause_entry_registered() -> bool {
         return false;
     };
     let mut desc = VisePauseEntryDesc {
-        size: std::mem::size_of::<VisePauseEntryDesc>() as u32,
+        size: size_of::<VisePauseEntryDesc>() as u32,
         flags: 0,
         label: static_view(crate::lang::strings().pause_label),
         on_select: on_pause_select,
@@ -2694,8 +3037,9 @@ fn ensure_pause_entry_registered() -> bool {
         id: 0,
         generation: 0,
     };
-    let st = register_pause_entry_with_fallback(&mut desc, |d| unsafe {
-        reg_pause((*host_ptr_raw).ctx, d, &mut handle)
+    let st = register_pause_entry_with_fallback(&mut desc, |d| {
+        // SAFETY: `host_ptr_raw` is the active VISE host table and `d`/`handle` are valid structs.
+        unsafe { reg_pause((*host_ptr_raw).ctx, &raw const *d, &raw mut handle) }
     });
     PAUSE_ENTRY_DONE.store(true, Ordering::Release);
     if st == VISE_OK {
@@ -2739,7 +3083,7 @@ fn sync_pause_entry_label() {
         let mut guard = SESSION
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(session) = guard.as_mut() else {
             return;
         };
@@ -2752,6 +3096,7 @@ fn sync_pause_entry_label() {
         };
         // Keep the entry that is on screen if the host refuses to remove it,
         // rather than ending up with two entries in the list.
+        // SAFETY: `host` and `entry` belong to the active VISE session.
         let status = unsafe { unreg((*host).ctx, entry) };
         if status != VISE_OK {
             if !PAUSE_SWAP_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2834,7 +3179,7 @@ fn read_game_language(log_failure: bool) -> bool {
     let (host_addr, invoke) = {
         let guard = SESSION
             .get()
-            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(session) = guard.as_ref().and_then(|g| g.as_ref()) else {
             return false;
         };
@@ -2848,18 +3193,19 @@ fn read_game_language(log_failure: bool) -> bool {
     };
     let host_raw = host_addr as *const ViseHostHeader;
     let mut call = ViseNativeCtx {
-        size: std::mem::size_of::<ViseNativeCtx>() as u32,
+        size: size_of::<ViseNativeCtx>() as u32,
         arg_count: 0,
         return_count: 0,
         flags: 0,
         args: [0; 32],
         returns: [0; 4],
     };
+    // SAFETY: called on the VISE script fiber/tick with a valid `ViseNativeCtx`.
     let status = unsafe {
         invoke(
             (*host_raw).ctx,
             crate::lang::GET_CURRENT_LANGUAGE_HASH,
-            &mut call,
+            &raw mut call,
         )
     };
     if status != VISE_OK || call.return_count < 1 {
@@ -2932,7 +3278,7 @@ unsafe extern "C" fn on_script(_user: *mut c_void) {
         let host_addr = {
             let guard = SESSION
                 .get()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
             match guard.as_ref().and_then(|g| g.as_ref()) {
                 Some(session) => session.host,
                 None => break,
@@ -2942,7 +3288,8 @@ unsafe extern "C" fn on_script(_user: *mut c_void) {
         let Some(script_wait) = host_ptr::<ViseScriptWaitFn>(host_raw, SCRIPT_WAIT_OFF) else {
             break;
         };
-        if script_wait((*host_raw).ctx, wait_ms) != VISE_OK {
+        // SAFETY: `on_script` is a registered VISE script fiber and no locks are held across yield.
+        if unsafe { script_wait((*host_raw).ctx, wait_ms) } != VISE_OK {
             break;
         }
     }
@@ -2977,7 +3324,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         && !QUITTING.load(Ordering::Acquire)
         && !is_saving_panel()
     {
-        *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
+        *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
         close_modal_now();
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2989,6 +3336,42 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     }
     maybe_show_update_hint(dt);
     maybe_show_save_failed_hint();
+}
+
+unsafe fn register_language_script_fiber(host: *const ViseHostHeader) {
+    SHUTTING_DOWN.store(false, Ordering::Release);
+    match host_ptr::<ViseRegisterScriptFn>(host, REGISTER_SCRIPT_OFF) {
+        None => emit_log(
+            Some(host as usize),
+            VISE_LOG_WARN,
+            "NativeQuit: the host exposes no script fiber, language polling runs on the plugin tick",
+        ),
+        Some(reg_script) => {
+            let mut s = ViseHandle {
+                id: 0,
+                generation: 0,
+            };
+            // SAFETY: `host` is valid during `vise_plugin_init` and `on_script` matches the ABI.
+            let st = unsafe { reg_script((*host).ctx, on_script, std::ptr::null_mut(), &raw mut s) };
+            if st == VISE_OK {
+                SCRIPT_FIBER_ACTIVE.store(true, Ordering::Release);
+                let mut guard = SESSION
+                    .get()
+                    .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
+                if let Some(session) = guard.as_mut().and_then(|g| g.as_mut()) {
+                    session.script = Some(s);
+                }
+            } else {
+                emit_log(
+                    Some(host as usize),
+                    VISE_LOG_WARN,
+                    &format!(
+                        "NativeQuit: register_script returned {st}, language polling runs on the plugin tick"
+                    ),
+                );
+            }
+        }
+    }
 }
 
 /// VISE plugin initialization entrypoint.
@@ -3003,6 +3386,7 @@ pub unsafe extern "C" fn vise_plugin_init(
     if host.is_null() || info.is_null() {
         return VISE_ERR_INVALID_ARG;
     }
+    // SAFETY: caller guarantees `host` is a valid, aligned `ViseHostHeader` pointer.
     if unsafe { (*host).abi_major } != VISE_ABI_MAJOR {
         return VISE_ERR_ABI_MISMATCH;
     }
@@ -3023,8 +3407,9 @@ pub unsafe extern "C" fn vise_plugin_init(
 
     crate::ensure_runtime_init();
 
+    // SAFETY: caller guarantees `info` points to a writable `VisePluginInfo` struct.
     unsafe {
-        (*info).size = std::mem::size_of::<VisePluginInfo>() as u32;
+        (*info).size = size_of::<VisePluginInfo>() as u32;
         (*info).abi_major = VISE_ABI_MAJOR;
         (*info).abi_minor = 5;
         (*info).name = static_view("NativeQuit");
@@ -3036,7 +3421,15 @@ pub unsafe extern "C" fn vise_plugin_init(
         id: 0,
         generation: 0,
     };
-    let st = unsafe { register_tick((*host).ctx, on_tick, std::ptr::null_mut(), &mut tick_handle) };
+    // SAFETY: `host` is valid for registration and `on_tick` matches `ViseTickFn`.
+    let st = unsafe {
+        register_tick(
+            (*host).ctx,
+            on_tick,
+            std::ptr::null_mut(),
+            &raw mut tick_handle,
+        )
+    };
     if st != VISE_OK && st != VISE_ERR_ALREADY_REGISTERED {
         return VISE_ERR_NOT_SUPPORTED;
     }
@@ -3047,7 +3440,8 @@ pub unsafe extern "C" fn vise_plugin_init(
             id: 0,
             generation: 0,
         };
-        if unsafe { reg_hud((*host).ctx, on_hud, std::ptr::null_mut(), &mut h) } == VISE_OK {
+        // SAFETY: `host` is valid for registration and `on_hud` matches `ViseHudFn`.
+        if unsafe { reg_hud((*host).ctx, on_hud, std::ptr::null_mut(), &raw mut h) } == VISE_OK {
             hud_handle = Some(h);
             HUD_ACTIVE.store(true, Ordering::Release);
         }
@@ -3059,7 +3453,8 @@ pub unsafe extern "C" fn vise_plugin_init(
             id: 0,
             generation: 0,
         };
-        if unsafe { reg_key((*host).ctx, on_key, std::ptr::null_mut(), &mut k) } == VISE_OK {
+        // SAFETY: `host` is valid for registration and `on_key` matches `ViseKeyFn`.
+        if unsafe { reg_key((*host).ctx, on_key, std::ptr::null_mut(), &raw mut k) } == VISE_OK {
             key_handle = Some(k);
         }
     }
@@ -3067,7 +3462,7 @@ pub unsafe extern "C" fn vise_plugin_init(
     *SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(HostSession {
+        .unwrap_or_else(PoisonError::into_inner) = Some(HostSession {
         host: host as usize,
         invoke_native,
         set_pause_page_active,
@@ -3080,38 +3475,8 @@ pub unsafe extern "C" fn vise_plugin_init(
     });
 
     // The fiber reads the session, so it is only started once the session is in place.
-    SHUTTING_DOWN.store(false, Ordering::Release);
-    match host_ptr::<ViseRegisterScriptFn>(host, REGISTER_SCRIPT_OFF) {
-        None => emit_log(
-            Some(host as usize),
-            VISE_LOG_WARN,
-            "NativeQuit: the host exposes no script fiber, language polling runs on the plugin tick",
-        ),
-        Some(reg_script) => {
-            let mut s = ViseHandle {
-                id: 0,
-                generation: 0,
-            };
-            let st = unsafe { reg_script((*host).ctx, on_script, std::ptr::null_mut(), &mut s) };
-            if st == VISE_OK {
-                SCRIPT_FIBER_ACTIVE.store(true, Ordering::Release);
-                let mut guard = SESSION
-                    .get()
-                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                if let Some(session) = guard.as_mut().and_then(|g| g.as_mut()) {
-                    session.script = Some(s);
-                }
-            } else {
-                emit_log(
-                    Some(host as usize),
-                    VISE_LOG_WARN,
-                    &format!(
-                        "NativeQuit: register_script returned {st}, language polling runs on the plugin tick"
-                    ),
-                );
-            }
-        }
-    }
+    // SAFETY: `host` remains valid for the duration of `vise_plugin_init`.
+    unsafe { register_language_script_fiber(host) };
 
     emit_log(Some(host as usize), VISE_LOG_INFO, "NativeQuit: init OK");
     VISE_OK
@@ -3130,13 +3495,15 @@ pub extern "C" fn vise_plugin_shutdown() {
     MODAL_VISIBLE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
     close_closing_event();
-    *MODAL_ANIM.lock().unwrap_or_else(|e| e.into_inner()) = ModalAnim::Hidden;
-    *SAVE_FLOW.lock().unwrap_or_else(|e| e.into_inner()) = SaveFlow::new();
-    *TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *VISE_TOAST_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
+    *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();
+    *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *VISE_TOAST_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     *FEATURE_TOAST_STATE
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = None;
+        .unwrap_or_else(PoisonError::into_inner) = None;
     let join_bg = !QUITTING.load(Ordering::Acquire);
     join_save_driver_thread(join_bg);
     update_check::shutdown(join_bg);
@@ -3151,7 +3518,7 @@ pub extern "C" fn vise_plugin_shutdown() {
     LAST_TICK_MS.store(0, Ordering::Release);
     LAST_HUD_MS.store(0, Ordering::Release);
     SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
-    *SAVE_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     SAVE_FAILED_ONCE.store(false, Ordering::Release);
     PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
     LANG_FAILURE_LOGGED.store(false, Ordering::Release);
@@ -3161,31 +3528,36 @@ pub extern "C" fn vise_plugin_shutdown() {
     busy_ring::reset();
     let session = SESSION
         .get()
-        .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+        .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take());
     if let Some(s) = session {
         let host = s.host as *const ViseHostHeader;
-        if let Some(script) = s.script {
-            if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
-                let _ = unsafe { unreg((*host).ctx, script) };
+        // SAFETY: `host` and all stored handles come from the session registered in
+        // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
+        unsafe {
+            if let Some(script) = s.script {
+                if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF)
+                {
+                    let _ = unreg((*host).ctx, script);
+                }
             }
-        }
-        if let Some(entry) = s.pause_entry {
-            if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
-                let _ = unsafe { unreg((*host).ctx, entry) };
+            if let Some(entry) = s.pause_entry {
+                if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
+                    let _ = unreg((*host).ctx, entry);
+                }
             }
-        }
-        if let Some(key) = s.key {
-            if let Some(unreg) = host_ptr::<ViseUnregisterKeyFn>(host, 176) {
-                let _ = unsafe { unreg((*host).ctx, key) };
+            if let Some(key) = s.key {
+                if let Some(unreg) = host_ptr::<ViseUnregisterKeyFn>(host, 176) {
+                    let _ = unreg((*host).ctx, key);
+                }
             }
-        }
-        if let Some(hud) = s.hud {
-            if let Some(unreg) = host_ptr::<ViseUnregisterHudFn>(host, 160) {
-                let _ = unsafe { unreg((*host).ctx, hud) };
+            if let Some(hud) = s.hud {
+                if let Some(unreg) = host_ptr::<ViseUnregisterHudFn>(host, 160) {
+                    let _ = unreg((*host).ctx, hud);
+                }
             }
-        }
-        if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
-            let _ = unsafe { unreg((*host).ctx, s.tick) };
+            if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
+                let _ = unreg((*host).ctx, s.tick);
+            }
         }
     }
 }
@@ -3308,19 +3680,19 @@ mod toast_board_tests {
         }
     }
 
-    fn make_test_pause_desc() -> super::VisePauseEntryDesc {
-        unsafe extern "C" fn dummy_select(_: *mut core::ffi::c_void, _: super::ViseHandle) -> i32 {
-            super::VISE_OK
+    fn make_test_pause_desc() -> VisePauseEntryDesc {
+        unsafe extern "C" fn dummy_select(_: *mut c_void, _: ViseHandle) -> i32 {
+            VISE_OK
         }
-        super::VisePauseEntryDesc {
-            size: core::mem::size_of::<super::VisePauseEntryDesc>() as u32,
+        VisePauseEntryDesc {
+            size: size_of::<VisePauseEntryDesc>() as u32,
             flags: 0,
-            label: super::static_view("Quit Game"),
+            label: static_view("Quit Game"),
             on_select: dummy_select,
             on_command: None,
             user: core::ptr::null_mut(),
-            icon_kind: super::VISE_PAUSE_ICON_STOCK,
-            icon_index: super::VISE_PAUSE_ICON_QUIT,
+            icon_kind: VISE_PAUSE_ICON_STOCK,
+            icon_index: VISE_PAUSE_ICON_QUIT,
             icon_key: 0,
         }
     }
@@ -3329,17 +3701,14 @@ mod toast_board_tests {
     fn pause_entry_prefers_top_level_with_quit_icon() {
         let mut desc = make_test_pause_desc();
         let mut attempts = Vec::new();
-        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+        let st = register_pause_entry_with_fallback(&mut desc, |d| {
             attempts.push((d.flags, d.icon_index));
-            super::VISE_OK
+            VISE_OK
         });
-        assert_eq!(st, super::VISE_OK);
+        assert_eq!(st, VISE_OK);
         assert_eq!(
             attempts,
-            vec![(
-                super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
-                super::VISE_PAUSE_ICON_QUIT
-            )]
+            vec![(VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL, VISE_PAUSE_ICON_QUIT)]
         );
     }
 
@@ -3347,46 +3716,40 @@ mod toast_board_tests {
     fn pause_entry_falls_back_when_top_level_or_quit_icon_rejected() {
         let mut desc = make_test_pause_desc();
         let mut attempts = Vec::new();
-        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+        let st = register_pause_entry_with_fallback(&mut desc, |d| {
             attempts.push((d.flags, d.icon_index));
             if d.flags != 0 {
-                super::VISE_ERR_INVALID_ARG
+                VISE_ERR_INVALID_ARG
             } else {
-                super::VISE_OK
+                VISE_OK
             }
         });
-        assert_eq!(st, super::VISE_OK);
+        assert_eq!(st, VISE_OK);
         assert_eq!(
             attempts,
             vec![
-                (
-                    super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
-                    super::VISE_PAUSE_ICON_QUIT
-                ),
-                (0, super::VISE_PAUSE_ICON_QUIT),
+                (VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL, VISE_PAUSE_ICON_QUIT),
+                (0, VISE_PAUSE_ICON_QUIT),
             ]
         );
 
         let mut desc2 = make_test_pause_desc();
         let mut attempts2 = Vec::new();
-        let st2 = super::register_pause_entry_with_fallback(&mut desc2, |d| {
+        let st2 = register_pause_entry_with_fallback(&mut desc2, |d| {
             attempts2.push((d.flags, d.icon_index));
-            if d.flags == 0 && d.icon_index == super::VISE_PAUSE_ICON_GAME {
-                super::VISE_OK
+            if d.flags == 0 && d.icon_index == VISE_PAUSE_ICON_GAME {
+                VISE_OK
             } else {
-                super::VISE_ERR_NOT_SUPPORTED
+                VISE_ERR_NOT_SUPPORTED
             }
         });
-        assert_eq!(st2, super::VISE_OK);
+        assert_eq!(st2, VISE_OK);
         assert_eq!(
             attempts2,
             vec![
-                (
-                    super::VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL,
-                    super::VISE_PAUSE_ICON_QUIT
-                ),
-                (0, super::VISE_PAUSE_ICON_QUIT),
-                (0, super::VISE_PAUSE_ICON_GAME),
+                (VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL, VISE_PAUSE_ICON_QUIT),
+                (0, VISE_PAUSE_ICON_QUIT),
+                (0, VISE_PAUSE_ICON_GAME),
             ]
         );
     }
@@ -3395,26 +3758,20 @@ mod toast_board_tests {
     fn pause_entry_stops_on_non_compat_error() {
         let mut desc = make_test_pause_desc();
         let mut attempts = Vec::new();
-        let st = super::register_pause_entry_with_fallback(&mut desc, |d| {
+        let st = register_pause_entry_with_fallback(&mut desc, |d| {
             attempts.push((d.flags, d.icon_index));
-            super::VISE_ERR_ALREADY_REGISTERED
+            VISE_ERR_ALREADY_REGISTERED
         });
-        assert_eq!(st, super::VISE_ERR_ALREADY_REGISTERED);
+        assert_eq!(st, VISE_ERR_ALREADY_REGISTERED);
         assert_eq!(attempts.len(), 1);
     }
 
     #[test]
     fn hud_drawing_staleness_window() {
-        assert!(!super::is_hud_drawing_at(0, 500));
-        assert!(super::is_hud_drawing_at(1_000, 1_000));
-        assert!(super::is_hud_drawing_at(
-            1_000,
-            1_000 + super::HUD_STALE_MS - 1
-        ));
-        assert!(!super::is_hud_drawing_at(
-            1_000,
-            1_000 + super::HUD_STALE_MS
-        ));
+        assert!(!is_hud_drawing_at(0, 500));
+        assert!(is_hud_drawing_at(1_000, 1_000));
+        assert!(is_hud_drawing_at(1_000, 1_000 + HUD_STALE_MS - 1));
+        assert!(!is_hud_drawing_at(1_000, 1_000 + HUD_STALE_MS));
     }
 
     #[test]
@@ -3423,35 +3780,35 @@ mod toast_board_tests {
 
         // With working overlay: normal confirmation modal unless skip_confirmation is on.
         assert_eq!(
-            super::select_pause_action(true, false, true, false),
+            select_pause_action(true, false, true, false),
             PauseSelectAction::ShowModal
         );
         assert_eq!(
-            super::select_pause_action(true, true, true, false),
+            select_pause_action(true, true, true, false),
             PauseSelectAction::SaveAndQuit
         );
         assert_eq!(
-            super::select_pause_action(true, true, false, false),
+            select_pause_action(true, true, false, false),
             PauseSelectAction::QuitWithoutSaving
         );
         // After a refused save with overlay, show the modal even with skip_confirmation.
         assert_eq!(
-            super::select_pause_action(true, true, true, true),
+            select_pause_action(true, true, true, true),
             PauseSelectAction::ShowModal
         );
 
         // Without overlay: never open an unseen modal; save on first press, quit without
         // saving on the second press after a refused save.
         assert_eq!(
-            super::select_pause_action(false, false, true, false),
+            select_pause_action(false, false, true, false),
             PauseSelectAction::SaveAndQuit
         );
         assert_eq!(
-            super::select_pause_action(false, false, true, true),
+            select_pause_action(false, false, true, true),
             PauseSelectAction::QuitWithoutSaving
         );
         assert_eq!(
-            super::select_pause_action(false, false, false, false),
+            select_pause_action(false, false, false, false),
             PauseSelectAction::QuitWithoutSaving
         );
     }
@@ -3459,51 +3816,39 @@ mod toast_board_tests {
     #[test]
     fn opening_device_mode_and_key_modifier_filters() {
         // Explicit keyboard/mouse press on open overrides a connected idle controller.
-        assert!(!super::resolve_opening_gamepad_mode(
+        assert!(!resolve_opening_gamepad_mode(
             false, false, false, true, true, false
         ));
-        assert!(!super::resolve_opening_gamepad_mode(
+        assert!(!resolve_opening_gamepad_mode(
             true, true, false, true, true, false
         ));
         // Recent keyboard press (< 600 ms) also opens in keyboard mode even if Enter was released.
-        assert!(!super::resolve_opening_gamepad_mode(
+        assert!(!resolve_opening_gamepad_mode(
             true, true, false, true, false, true
         ));
         // Explicit gamepad button held on open switches back from keyboard mode immediately.
-        assert!(super::resolve_opening_gamepad_mode(
+        assert!(resolve_opening_gamepad_mode(
             true, false, true, true, false, false
         ));
         // Controller connected with no recent keyboard/mouse input opens in gamepad mode even if
         // A/Cross was already released before on_pause_select ran and prior mode was keyboard.
-        assert!(super::resolve_opening_gamepad_mode(
+        assert!(resolve_opening_gamepad_mode(
             true, false, false, true, false, false
         ));
         // With neither held on first open, falls back to whether a controller is connected.
-        assert!(super::resolve_opening_gamepad_mode(
+        assert!(resolve_opening_gamepad_mode(
             false, false, false, true, false, false
         ));
-        assert!(!super::resolve_opening_gamepad_mode(
+        assert!(!resolve_opening_gamepad_mode(
             false, false, false, false, false, false
         ));
 
         // Key callback ignores key-up, auto-repeat, Ctrl, and Alt (e.g. Alt+Enter fullscreen).
-        assert!(super::should_handle_key_event(1, 0, true));
-        assert!(!super::should_handle_key_event(0, 0, true));
-        assert!(!super::should_handle_key_event(1, 0, false));
-        assert!(!super::should_handle_key_event(
-            1,
-            super::VISE_KEY_MOD_REPEAT,
-            true
-        ));
-        assert!(!super::should_handle_key_event(
-            1,
-            super::VISE_KEY_MOD_ALT,
-            true
-        ));
-        assert!(!super::should_handle_key_event(
-            1,
-            super::VISE_KEY_MOD_CTRL,
-            true
-        ));
+        assert!(should_handle_key_event(1, 0, true));
+        assert!(!should_handle_key_event(0, 0, true));
+        assert!(!should_handle_key_event(1, 0, false));
+        assert!(!should_handle_key_event(1, VISE_KEY_MOD_REPEAT, true));
+        assert!(!should_handle_key_event(1, VISE_KEY_MOD_ALT, true));
+        assert!(!should_handle_key_event(1, VISE_KEY_MOD_CTRL, true));
     }
 }

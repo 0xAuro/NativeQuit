@@ -37,7 +37,9 @@ static FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Clears the cached canvas handle and scratch buffer on plugin shutdown.
 pub fn reset() {
-    *CANVAS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *CANVAS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     FAILURE_LOGGED.store(false, Ordering::Release);
 }
 
@@ -87,7 +89,10 @@ fn render_into(side: u32, turn: f32, rgba: &mut Vec<u8>) {
 }
 
 /// Draws the ring in the square at `x`, `y`. Returns `true` when drawn via canvas.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE canvas FFI callback parameters alongside geometry and alpha"
+)]
 pub unsafe fn draw(
     ctx: *mut c_void,
     create_canvas: Option<CreateCanvasFn>,
@@ -106,41 +111,46 @@ pub unsafe fn draw(
     else {
         return false;
     };
-    let size = size.round().max(1.0);
-    let side = size as u32;
-    let mut guard = CANVAS.lock().unwrap_or_else(|e| e.into_inner());
+    let pixel_size = size.round().max(1.0);
+    let dim_px = pixel_size as u32;
+    let mut guard = CANVAS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = guard.get_or_insert_with(|| RingCache {
         ctx_key,
         id: 0,
-        side,
+        side: dim_px,
         rgba: Vec::new(),
         failed_attempts: 0,
     });
     if cache.ctx_key != ctx_key {
         cache.ctx_key = ctx_key;
         cache.id = 0;
-        cache.side = side;
+        cache.side = dim_px;
         cache.failed_attempts = 0;
-    } else if cache.side != side {
+    } else if cache.side != dim_px {
         if cache.id != 0 {
             if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `ctx` and `destroy_fn` are provided by the active VISE draw callback and
+                // `cache.id` was created on this context.
                 unsafe { destroy_fn(ctx, cache.id) };
             }
             cache.id = 0;
         }
-        cache.side = side;
+        cache.side = dim_px;
         cache.failed_attempts = 0;
     }
     if cache.id == 0 {
         if cache.failed_attempts >= MAX_CREATE_RETRIES {
             return false;
         }
-        let id = unsafe { create_fn(ctx, side, side) };
+        // SAFETY: `ctx` and `create_fn` are valid for the active draw callback.
+        let id = unsafe { create_fn(ctx, dim_px, dim_px) };
         if id == 0 {
             cache.failed_attempts = cache.failed_attempts.saturating_add(1);
             if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
                 crate::log::line(&format!(
-                    "NativeQuit: busy ring create_canvas returned 0 (side={side})"
+                    "NativeQuit: busy ring create_canvas returned 0 (side={dim_px})"
                 ));
             }
             return false;
@@ -153,6 +163,8 @@ pub unsafe fn draw(
         (now_ms % TURN_MS) as f32 / TURN_MS as f32,
         &mut cache.rgba,
     );
+    // SAFETY: `cache.rgba` holds `cache.side * cache.side * 4` initialized bytes and `cache.id`
+    // is a live canvas created on `ctx`.
     let updated = unsafe {
         update_fn(
             ctx,
@@ -170,14 +182,15 @@ pub unsafe fn draw(
         }
         return false;
     }
+    // SAFETY: `ctx`, `draw_fn`, and `cache.id` are valid for this draw frame.
     let drawn = unsafe {
         draw_fn(
             ctx,
             cache.id,
             x.round(),
             y.round(),
-            size,
-            size,
+            pixel_size,
+            pixel_size,
             1.0,
             1.0,
             1.0,
@@ -196,7 +209,10 @@ pub unsafe fn draw(
 
 /// Draws the matching continuous outlined tapering arc using `draw_rect` stamps
 /// when the host cannot allocate an ABI 1.10 canvas (same geometry and fade as the canvas ring).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches VISE fallback draw callback parameters alongside ring geometry"
+)]
 pub unsafe fn draw_fallback(
     ctx: *mut c_void,
     draw_rect: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
@@ -230,6 +246,7 @@ pub unsafe fn draw_fallback(
         let (sin, cos) = (head_deg - behind).to_radians().sin_cos();
         let dx = cx + radius * cos - d_out * 0.5;
         let dy = cy + radius * sin - d_out * 0.5;
+        // SAFETY: `ctx` and `draw_rect` are valid for the active VISE draw callback.
         unsafe {
             draw_rect(
                 ctx,
@@ -257,6 +274,7 @@ pub unsafe fn draw_fallback(
         let (sin, cos) = (head_deg - behind).to_radians().sin_cos();
         let dx = cx + radius * cos - d_in * 0.5;
         let dy = cy + radius * sin - d_in * 0.5;
+        // SAFETY: `ctx` and `draw_rect` are valid for the active VISE draw callback.
         unsafe {
             draw_rect(ctx, dx, dy, d_in, d_in, 1.0, 1.0, 1.0, stamp_a, d_in * 0.5);
         }
@@ -349,115 +367,55 @@ mod tests {
             1
         }
 
+        let draw_mock = |ctx: *mut c_void, size: f32, now_ms: u64| {
+            // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+            unsafe {
+                draw(
+                    ctx,
+                    Some(mock_create),
+                    Some(mock_update),
+                    Some(mock_draw),
+                    None,
+                    10.0,
+                    20.0,
+                    size,
+                    now_ms,
+                    1.0,
+                )
+            }
+        };
+
         reset();
         let ctx1 = 0x100usize as *mut c_void;
         let ctx2 = 0x200usize as *mut c_void;
 
         // Transient create failure must not permanently disable future frames.
         FAIL_CREATE.store(true, Ordering::Relaxed);
-        unsafe {
-            assert!(!draw(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                44.0,
-                0,
-                1.0,
-            ));
-        }
+        assert!(!draw_mock(ctx1, 44.0, 0));
         assert_eq!(DRAWN_ID.load(Ordering::Relaxed), 0);
 
         FAIL_CREATE.store(false, Ordering::Relaxed);
-        unsafe {
-            assert!(draw(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                44.0,
-                100,
-                1.0,
-            ));
-        }
+        assert!(draw_mock(ctx1, 44.0, 100));
         let first_id = DRAWN_ID.load(Ordering::Relaxed);
         assert_ne!(first_id, 0);
         assert_eq!(LAST_SIDE.load(Ordering::Relaxed), 44);
 
         // Same ctx and size reuses the canvas.
-        unsafe {
-            assert!(draw(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                44.0,
-                200,
-                1.0,
-            ));
-        }
+        assert!(draw_mock(ctx1, 44.0, 200));
         assert_eq!(DRAWN_ID.load(Ordering::Relaxed), first_id);
 
         // Resolution change (44px -> 72px) allocates a fresh canvas of the new size.
-        unsafe {
-            assert!(draw(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                72.0,
-                300,
-                1.0,
-            ));
-        }
+        assert!(draw_mock(ctx1, 72.0, 300));
         let resized_id = DRAWN_ID.load(Ordering::Relaxed);
         assert_ne!(resized_id, first_id);
         assert_eq!(LAST_SIDE.load(Ordering::Relaxed), 72);
 
         // Draw context recreation allocates a fresh canvas even at the same size.
-        unsafe {
-            assert!(draw(
-                ctx2,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                72.0,
-                400,
-                1.0,
-            ));
-        }
+        assert!(draw_mock(ctx2, 72.0, 400));
         assert_ne!(DRAWN_ID.load(Ordering::Relaxed), resized_id);
 
         // Hosts may pass a null opaque draw context pointer; the canvas API must still run.
-        unsafe {
-            assert!(draw(
-                std::ptr::null_mut(),
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                None,
-                10.0,
-                20.0,
-                72.0,
-                500,
-                1.0,
-            ));
-        }
+        assert!(draw_mock(std::ptr::null_mut(), 72.0, 500));
         reset();
     }
 }

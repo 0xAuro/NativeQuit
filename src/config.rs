@@ -103,33 +103,10 @@ fn collapse_duplicate_blank_lines(lines: &mut Vec<String>) {
     });
 }
 
-/// Returns a new file body with any missing template keys inserted in canonical template order
-/// and explicitly deprecated keys pruned (preserving all existing lines, comments, and values
-/// untouched), or `None` when already up to date.
-fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<IniSync> {
-    let has_bom = existing.starts_with('\u{FEFF}');
-    let body = existing.trim_start_matches('\u{FEFF}');
-    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-
-    let mut lines: Vec<String> = body
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
-
-    let any_missing = INI_TEMPLATE.iter().any(|(key, _)| {
-        !lines
-            .iter()
-            .any(|l| key_on_line(l).as_deref() == Some(*key))
-    });
-    let any_deprecated = deprecated_keys.iter().any(|dep| {
-        lines
-            .iter()
-            .any(|l| key_on_line(l).as_deref() == Some(*dep))
-    });
-    if !any_missing && !any_deprecated {
-        return None;
-    }
-
+fn prune_deprecated_keys(
+    lines: &mut Vec<String>,
+    deprecated_keys: &[&'static str],
+) -> Vec<&'static str> {
     let mut removed = Vec::new();
     for &dep in deprecated_keys {
         let mut removed_this = false;
@@ -159,9 +136,12 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
         }
     }
     if !removed.is_empty() {
-        collapse_duplicate_blank_lines(&mut lines);
+        collapse_duplicate_blank_lines(lines);
     }
+    removed
+}
 
+fn insert_missing_keys(lines: &mut Vec<String>) -> Vec<&'static str> {
     let mut added_keys = Vec::new();
     for (tmpl_idx, &(key, block)) in INI_TEMPLATE.iter().enumerate() {
         if lines.iter().any(|l| key_on_line(l).as_deref() == Some(key)) {
@@ -218,6 +198,38 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
         }
         added_keys.push(key);
     }
+    added_keys
+}
+
+/// Returns a new file body with any missing template keys inserted in canonical template order
+/// and explicitly deprecated keys pruned (preserving all existing lines, comments, and values
+/// untouched), or `None` when already up to date.
+fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<IniSync> {
+    let has_bom = existing.starts_with('\u{FEFF}');
+    let body = existing.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+        .collect();
+
+    let any_missing = INI_TEMPLATE.iter().any(|(key, _)| {
+        !lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*key))
+    });
+    let any_deprecated = deprecated_keys.iter().any(|dep| {
+        lines
+            .iter()
+            .any(|l| key_on_line(l).as_deref() == Some(*dep))
+    });
+    if !any_missing && !any_deprecated {
+        return None;
+    }
+
+    let removed = prune_deprecated_keys(&mut lines, deprecated_keys);
+    let added = insert_missing_keys(&mut lines);
 
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
@@ -231,7 +243,7 @@ fn sync_ini_keys(existing: &str, deprecated_keys: &[&'static str]) -> Option<Ini
     out.push_str(eol);
     Some(IniSync {
         text: out,
-        added: added_keys,
+        added,
         removed,
     })
 }
@@ -243,6 +255,10 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "mirrors four independent boolean INI settings"
+)]
 struct ParsedConfig {
     check_updates: bool,
     warn_outdated_vise: bool,
@@ -373,7 +389,9 @@ pub fn init(path: PathBuf) {
         crate::lang::set_pinned(cfg.language);
     }
     let mtime = file_mtime(&path);
-    *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WatchedIni { path, mtime });
+    *WATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WatchedIni { path, mtime });
 }
 
 pub fn check_updates_enabled() -> bool {

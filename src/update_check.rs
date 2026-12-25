@@ -3,8 +3,22 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::thread::JoinHandle;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateEventW(
+        attrs: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> *mut c_void;
+    fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetLastError() -> u32;
+}
 
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
@@ -162,11 +176,17 @@ impl HttpCancelToken {
 
     fn reset(&self) {
         self.aborted.store(false, Ordering::Release);
-        *self.req_handle.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *self
+            .req_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = 0;
     }
 
     fn register(&self, req: *mut c_void) -> bool {
-        let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .req_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.aborted.load(Ordering::Acquire) {
             return false;
         }
@@ -176,7 +196,10 @@ impl HttpCancelToken {
 
     fn close_if_owned(&self, req: *mut c_void) {
         let should_close = {
-            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .req_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if *guard == req as usize {
                 *guard = 0;
                 true
@@ -185,6 +208,7 @@ impl HttpCancelToken {
             }
         };
         if should_close && !req.is_null() {
+            // SAFETY: `req` was registered as an open WinHTTP handle and ownership was just claimed.
             unsafe {
                 WinHttpCloseHandle(req);
             }
@@ -194,10 +218,14 @@ impl HttpCancelToken {
     fn cancel(&self) {
         self.aborted.store(true, Ordering::Release);
         let handle = {
-            let mut guard = self.req_handle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .req_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *guard, 0)
         };
         if handle != 0 {
+            // SAFETY: `handle` is an open WinHTTP request handle whose ownership was just taken.
             unsafe {
                 WinHttpCloseHandle(handle as *mut c_void);
             }
@@ -219,6 +247,7 @@ impl<'a> TrackedRequest<'a> {
             return None;
         }
         if !token.register(raw) {
+            // SAFETY: `raw` is a newly opened WinHTTP handle not stored anywhere else.
             unsafe {
                 WinHttpCloseHandle(raw);
             }
@@ -281,6 +310,7 @@ struct WinHttpHandle(*mut c_void);
 impl Drop for WinHttpHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` is an exclusively owned WinHTTP handle.
             unsafe {
                 WinHttpCloseHandle(self.0);
             }
@@ -290,6 +320,7 @@ impl Drop for WinHttpHandle {
 
 fn fetch_latest_version() -> Option<String> {
     let agent = to_wide_null(&format!("NativeQuit/{CURRENT_VERSION}"));
+    // SAFETY: `agent` is NUL-terminated UTF-16 and all WinHTTP handles are owned by RAII guards.
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             agent.as_ptr(),
@@ -302,18 +333,19 @@ fn fetch_latest_version() -> Option<String> {
     if session.0.is_null() {
         return None;
     }
-    unsafe {
-        WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 4_000);
-    }
-
     let host = to_wide_null(REPO_HOST);
-    let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, host.as_ptr(), 443, 0) });
+    // SAFETY: `session.0` is a valid WinHTTP session handle and `host` is NUL-terminated UTF-16.
+    let conn = WinHttpHandle(unsafe {
+        WinHttpSetTimeouts(session.0, 4_000, 4_000, 4_000, 4_000);
+        WinHttpConnect(session.0, host.as_ptr(), 443, 0)
+    });
     if conn.0.is_null() {
         return None;
     }
 
     let method = to_wide_null("HEAD");
     let path = to_wide_null(LATEST_RELEASE_PATH);
+    // SAFETY: `conn.0` is valid and `method`/`path` are NUL-terminated UTF-16 strings.
     let raw_req = unsafe {
         WinHttpOpenRequest(
             conn.0,
@@ -328,45 +360,45 @@ fn fetch_latest_version() -> Option<String> {
     let req = TrackedRequest::register(raw_req, &MOD_CANCEL)?;
 
     let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
-    unsafe {
+    let mut byte_len: u32 = 0;
+    // SAFETY: `req.raw` is a live WinHTTP request tracked by `MOD_CANCEL`; `disable_redirects` and
+    // `byte_len` are valid stack variables matching their passed byte sizes.
+    let sent = unsafe {
         WinHttpSetOption(
             req.raw,
             WINHTTP_OPTION_DISABLE_FEATURE,
-            &disable_redirects as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
+            (&raw const disable_redirects).cast::<c_void>(),
+            size_of::<u32>() as u32,
         );
-    }
-
-    if unsafe { WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
-        return None;
-    }
-    if unsafe { WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) } == 0 {
-        return None;
-    }
-
-    let mut byte_len: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req.raw,
-            WINHTTP_QUERY_LOCATION,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            &mut byte_len,
-            std::ptr::null_mut(),
-        );
-    }
-    if byte_len == 0 || byte_len > 4096 {
+        if WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) != 0
+        {
+            WinHttpQueryHeaders(
+                req.raw,
+                WINHTTP_QUERY_LOCATION,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &raw mut byte_len,
+                std::ptr::null_mut(),
+            );
+            true
+        } else {
+            false
+        }
+    };
+    if !sent || byte_len == 0 || byte_len > 4096 {
         return None;
     }
 
     let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    // SAFETY: `buf` is allocated to at least `byte_len` bytes for `WinHttpQueryHeaders`.
     let ok = unsafe {
         WinHttpQueryHeaders(
             req.raw,
             WINHTTP_QUERY_LOCATION,
             std::ptr::null(),
-            buf.as_mut_ptr() as *mut c_void,
-            &mut byte_len,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut byte_len,
             std::ptr::null_mut(),
         )
     };
@@ -384,7 +416,10 @@ pub fn start_background_check() {
         return;
     }
     MOD_CANCEL.reset();
-    let prev = MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let prev = MOD_WORKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(h) = prev {
         let _ = h.join();
     }
@@ -419,16 +454,16 @@ pub fn start_background_check() {
             }
         })
         .ok();
-    *MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
+    *MOD_WORKER.lock().unwrap_or_else(PoisonError::into_inner) = spawned;
 }
 
 fn set_pending_mod(notice: UpdateNotice) {
-    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    *PENDING_MOD.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
     HAS_PENDING_MOD.store(true, Ordering::Release);
 }
 
 fn set_pending_vise(notice: UpdateNotice) {
-    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    *PENDING_VISE.lock().unwrap_or_else(PoisonError::into_inner) = Some(notice);
     HAS_PENDING_VISE.store(true, Ordering::Release);
 }
 
@@ -536,27 +571,17 @@ fn register_vise_requester(short_id: &str) {
         return;
     }
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateEventW(
-            attrs: *const c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetCurrentProcessId() -> u32;
-    }
-
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let pid = unsafe { GetCurrentProcessId() };
     let name = to_wide_null(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; closed on plugin shutdown.
+    // SAFETY: valid NUL-terminated UTF-16 name; closed on plugin shutdown (or immediately on race).
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     if !handle.is_null()
         && REQ_HANDLE
             .compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
     {
+        // SAFETY: `handle` was just created and lost the CAS race, so we own it exclusively.
         unsafe {
             CloseHandle(handle);
         }
@@ -564,20 +589,23 @@ fn register_vise_requester(short_id: &str) {
 }
 
 pub fn vise_requesters_line() -> String {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenEventW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetCurrentProcessId() -> u32;
-    }
     const SYNCHRONIZE: u32 = 0x0010_0000;
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let pid = unsafe { GetCurrentProcessId() };
     let mut names = Vec::new();
     for &(short_id, label) in VISE_REQ_EVENTS {
         let name = to_wide_null(&format!("Local\\0xAuro_VISE_Req_{short_id}_{pid}"));
-        let h = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
-        if !h.is_null() {
-            unsafe { CloseHandle(h) };
+        // SAFETY: `name` is NUL-terminated UTF-16 and any non-null handle is closed immediately.
+        let found = unsafe {
+            let h = OpenEventW(SYNCHRONIZE, 0, name.as_ptr());
+            if h.is_null() {
+                false
+            } else {
+                CloseHandle(h);
+                true
+            }
+        };
+        if found {
             names.push(label);
         }
     }
@@ -592,33 +620,26 @@ pub fn vise_requesters_line() -> String {
 }
 
 fn claim_vise_warning_once() -> bool {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
     if CLAIM_HANDLE.load(Ordering::Acquire) != 0 {
         return true;
     }
-    const ERROR_ALREADY_EXISTS: u32 = 183;
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateEventW(
-            attrs: *const c_void,
-            manual_reset: i32,
-            initial_state: i32,
-            name: *const u16,
-        ) -> *mut c_void;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-        fn GetCurrentProcessId() -> u32;
-        fn GetLastError() -> u32;
-    }
-
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
     let pid = unsafe { GetCurrentProcessId() };
     let name = to_wide_null(&format!("Local\\0xAuro_VISE_Outdated_Warned_{pid}"));
-    // SAFETY: valid null-terminated UTF-16 name; closed on plugin shutdown.
-    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    // SAFETY: valid NUL-terminated UTF-16 name; `GetLastError` immediately inspects the result and
+    // duplicate handles are closed before returning.
+    let (handle, already) = unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+        let already = !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS;
+        (h, already)
+    };
     if handle.is_null() {
         return true;
     }
-    let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already {
+        // SAFETY: `handle` is a duplicate handle owned by this call.
         unsafe { CloseHandle(handle) };
         return false;
     }
@@ -626,6 +647,7 @@ fn claim_vise_warning_once() -> bool {
         .compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        // SAFETY: `handle` lost the CAS race and is owned exclusively here.
         unsafe {
             CloseHandle(handle);
         }
@@ -663,6 +685,7 @@ fn evaluate_vise_compat(installed: &str, min_ver: &str, rec_ver: &str) -> Option
 
 fn fetch_remote_vise_compat() -> Option<(String, String)> {
     let agent = to_wide_null(&format!("NativeQuit/{CURRENT_VERSION}"));
+    // SAFETY: `agent` is NUL-terminated UTF-16 and the returned session is owned by `WinHttpHandle`.
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             agent.as_ptr(),
@@ -675,18 +698,19 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     if session.0.is_null() {
         return None;
     }
-    unsafe {
-        WinHttpSetTimeouts(session.0, 3_000, 3_000, 3_000, 3_000);
-    }
-
     let host = to_wide_null(RAW_HOST);
-    let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, host.as_ptr(), 443, 0) });
+    // SAFETY: `session.0` is a valid WinHTTP session handle and `host` is NUL-terminated UTF-16.
+    let conn = WinHttpHandle(unsafe {
+        WinHttpSetTimeouts(session.0, 3_000, 3_000, 3_000, 3_000);
+        WinHttpConnect(session.0, host.as_ptr(), 443, 0)
+    });
     if conn.0.is_null() {
         return None;
     }
 
     let method = to_wide_null("GET");
     let path = to_wide_null(VISE_COMPAT_PATH);
+    // SAFETY: `conn.0` is valid and `method`/`path` are NUL-terminated UTF-16 strings.
     let raw_req = unsafe {
         WinHttpOpenRequest(
             conn.0,
@@ -700,27 +724,24 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     };
     let req = TrackedRequest::register(raw_req, &VISE_CANCEL)?;
 
-    if unsafe { WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) } == 0 {
-        return None;
-    }
-    if unsafe { WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) } == 0 {
-        return None;
-    }
-
     let mut status_code: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    if unsafe {
-        WinHttpQueryHeaders(
-            req.raw,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            std::ptr::null(),
-            std::ptr::addr_of_mut!(status_code).cast::<c_void>(),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-    } == 0
-        || status_code != 200
-    {
+    let mut status_len = size_of::<u32>() as u32;
+    // SAFETY: `req.raw` is a live WinHTTP request tracked by `VISE_CANCEL` and `status_code` is
+    // a valid `u32` output slot.
+    let ok_200 = unsafe {
+        WinHttpSendRequest(req.raw, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(req.raw, std::ptr::null_mut()) != 0
+            && WinHttpQueryHeaders(
+                req.raw,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&raw mut status_code).cast::<c_void>(),
+                &raw mut status_len,
+                std::ptr::null_mut(),
+            ) != 0
+            && status_code == 200
+    };
+    if !ok_200 {
         return None;
     }
 
@@ -732,16 +753,16 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
         }
         let to_read = chunk.len().min(MAX_COMPAT_BYTES - body.len()) as u32;
         let mut read = 0u32;
-        if unsafe {
+        // SAFETY: `chunk` has capacity `>= to_read` bytes and `req.raw` is open for reading.
+        let ok = unsafe {
             WinHttpReadData(
                 req.raw,
                 chunk.as_mut_ptr().cast::<c_void>(),
                 to_read,
-                &mut read,
+                &raw mut read,
             )
-        } == 0
-            || read == 0
-        {
+        };
+        if ok == 0 || read == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..read as usize]);
@@ -773,7 +794,10 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
     };
 
     VISE_CANCEL.reset();
-    let prev = VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let prev = VISE_WORKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     if let Some(h) = prev {
         let _ = h.join();
     }
@@ -814,37 +838,40 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
             }
         })
         .ok();
-    *VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()) = spawned;
+    *VISE_WORKER.lock().unwrap_or_else(PoisonError::into_inner) = spawned;
 }
 
-/// Cancels any in-flight WinHTTP requests, optionally joins worker threads (on non-quitting
+/// Cancels any in-flight `WinHTTP` requests, optionally joins worker threads (on non-quitting
 /// plugin unloads / hot-reloads before `FreeLibrary`), and closes kernel event handles.
 pub fn shutdown(join_workers: bool) {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-
     MOD_CANCEL.cancel();
     VISE_CANCEL.cancel();
     if join_workers {
-        let mod_h = MOD_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mod_h = MOD_WORKER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(h) = mod_h {
             let _ = h.join();
         }
-        let vise_h = VISE_WORKER.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let vise_h = VISE_WORKER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some(h) = vise_h {
             let _ = h.join();
         }
     }
     let req = REQ_HANDLE.swap(0, Ordering::AcqRel);
     if req != 0 {
+        // SAFETY: `req` is an event handle created by `register_vise_requester` and taken via swap.
         unsafe {
             CloseHandle(req as *mut c_void);
         }
     }
     let claim = CLAIM_HANDLE.swap(0, Ordering::AcqRel);
     if claim != 0 {
+        // SAFETY: `claim` is an event handle created by `claim_vise_warning_once` and taken via swap.
         unsafe {
             CloseHandle(claim as *mut c_void);
         }
@@ -864,12 +891,12 @@ pub fn peek_pending_mod() -> Option<UpdateNotice> {
     }
     PENDING_MOD
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .clone()
 }
 
 pub fn clear_pending_mod() {
-    *PENDING_MOD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PENDING_MOD.lock().unwrap_or_else(PoisonError::into_inner) = None;
     HAS_PENDING_MOD.store(false, Ordering::Release);
 }
 
@@ -883,12 +910,12 @@ pub fn peek_pending_vise() -> Option<UpdateNotice> {
     }
     PENDING_VISE
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .clone()
 }
 
 pub fn clear_pending_vise() {
-    *PENDING_VISE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PENDING_VISE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     HAS_PENDING_VISE.store(false, Ordering::Release);
 }
 
