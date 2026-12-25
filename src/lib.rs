@@ -1,5 +1,5 @@
 #![cfg(windows)]
-#![allow(non_snake_case)]
+#![allow(non_snake_case, reason = "Windows DLL crate name and DllMain ABI")]
 
 mod busy_ring;
 mod button_icons;
@@ -28,6 +28,8 @@ static RUNTIME_INIT: Once = Once::new();
 
 fn ini_path_beside_module(module: usize) -> PathBuf {
     let mut buf = [0u16; 1024];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer of length `buf.len()`, and `module` is the
+    // HMODULE saved from `DllMain` (or 0, which queries the current executable).
     let len = unsafe {
         windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
             module as *mut c_void,

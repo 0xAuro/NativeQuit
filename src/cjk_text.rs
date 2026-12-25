@@ -1,4 +1,4 @@
-//! GDI-to-canvas text rasterizer for scripts outside VISE's built-in ImGui font atlas
+//! GDI-to-canvas text rasterizer for scripts outside VISE's built-in `ImGui` font atlas
 //! (Chinese, Japanese, Korean). Rasterizes UTF-16 text via Windows `gdi32.dll` using
 //! native system UI fonts (`Microsoft YaHei UI`, `Yu Gothic UI`, `Malgun Gothic`) into
 //! cached VISE ABI 1.10 RGBA8888 canvases so CJK modal labels render crisply instead of
@@ -34,6 +34,10 @@ struct Size {
 }
 
 #[repr(C)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "matches Win32 BITMAPINFOHEADER C ABI field names"
+)]
 struct BitmapInfoHeader {
     bi_size: u32,
     bi_width: i32,
@@ -90,7 +94,7 @@ extern "system" {
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, len: i32) -> i32;
 }
 
-/// Returns `true` if `text` contains any codepoint outside VISE's built-in ImGui font
+/// Returns `true` if `text` contains any codepoint outside VISE's built-in `ImGui` font
 /// ranges (`0x0020..=0x024F` Latin, `0x0400..=0x04FF` Cyrillic, `0x2000..=0x206F`
 /// General Punctuation), such as Chinese, Japanese, or Korean glyphs.
 pub fn needs_canvas_text(text: &str) -> bool {
@@ -123,6 +127,7 @@ fn gdi_weight(vise_weight: i32) -> i32 {
 fn make_font(size_px: u16, weight: i32, face: &str) -> *mut c_void {
     let mut face_w: Vec<u16> = face.encode_utf16().collect();
     face_w.push(0);
+    // SAFETY: `face_w` is NUL-terminated UTF-16 and all font parameters are valid GDI constants.
     unsafe {
         CreateFontW(
             -(i32::from(size_px.max(8))),
@@ -155,19 +160,28 @@ pub fn rasterize_text_rgba(
     }
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let len = i32::try_from(utf16.len()).ok()?;
+    // SAFETY: passing null creates a memory DC compatible with the current screen; cleaned up
+    // before returning on every path.
     let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
     if hdc.is_null() {
         return None;
     }
     let font = make_font(size_px, weight, face);
     if font.is_null() {
+        // SAFETY: `hdc` was created by `CreateCompatibleDC` above and has no selected custom GDI
+        // objects.
         unsafe { DeleteDC(hdc) };
         return None;
     }
-    let prev_font = unsafe { SelectObject(hdc, font) };
     let mut sz = Size { cx: 0, cy: 0 };
-    let measured = unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &mut sz) };
+    // SAFETY: `hdc` and `font` are valid GDI handles and `utf16` has `len` elements.
+    let (prev_font, measured) = unsafe {
+        let prev = SelectObject(hdc, font);
+        let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
+        (prev, ok)
+    };
     if measured == 0 || sz.cx <= 0 || sz.cy <= 0 {
+        // SAFETY: restores the original font and frees the temporary font and DC created above.
         unsafe {
             SelectObject(hdc, prev_font);
             DeleteObject(font);
@@ -180,7 +194,7 @@ pub fn rasterize_text_rgba(
     let h = (sz.cy as u32).saturating_add(PAD_PX * 2).min(512);
     let bmi = BitmapInfo {
         header: BitmapInfoHeader {
-            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_size: size_of::<BitmapInfoHeader>() as u32,
             bi_width: w as i32,
             bi_height: -(h as i32),
             bi_planes: 1,
@@ -196,22 +210,26 @@ pub fn rasterize_text_rgba(
     };
 
     let mut bits_slot = std::mem::MaybeUninit::<*mut c_void>::uninit();
-    let bmp = unsafe {
-        CreateDIBSection(
+    // SAFETY: `bmi` is a valid top-down 32bpp `BITMAPINFO` header and `bits_slot` receives the
+    // DIB pixel buffer pointer when `CreateDIBSection` succeeds.
+    let (bmp, bits_nn) = unsafe {
+        let bmp = CreateDIBSection(
             hdc,
-            &bmi,
+            &raw const bmi,
             DIB_RGB_COLORS,
             bits_slot.as_mut_ptr(),
             ptr::null_mut(),
             0,
-        )
-    };
-    let bits_nn = if bmp.is_null() {
-        None
-    } else {
-        ptr::NonNull::new(unsafe { bits_slot.assume_init() }.cast::<u8>())
+        );
+        let bits = if bmp.is_null() {
+            None
+        } else {
+            ptr::NonNull::new(bits_slot.assume_init().cast::<u8>())
+        };
+        (bmp, bits)
     };
     let Some(bits_nn) = bits_nn else {
+        // SAFETY: releases any allocated DIB, restores the original font, and destroys font + DC.
         unsafe {
             if !bmp.is_null() {
                 DeleteObject(bmp);
@@ -223,10 +241,12 @@ pub fn rasterize_text_rgba(
         return None;
     };
 
-    let prev_bmp = unsafe { SelectObject(hdc, bmp) };
     let pixel_count = (w as usize) * (h as usize);
     let byte_len = pixel_count * 4;
+    // SAFETY: `bits_nn` points to the live `w * h * 4` byte DIB section owned by `bmp` until
+    // `DeleteObject(bmp)` is called at the end of this block.
     let rgba = unsafe {
+        let prev_bmp = SelectObject(hdc, bmp);
         std::slice::from_raw_parts_mut(bits_nn.as_ptr(), byte_len).fill(0);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, 0x00FF_FFFF);
@@ -280,7 +300,9 @@ static CACHE: Mutex<CanvasCache> = Mutex::new(CanvasCache {
 
 /// Clears cached canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
 pub fn reset() {
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.ctx_key = 0;
     cache.entries.clear();
 }
@@ -303,23 +325,28 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     let Ok(len) = i32::try_from(utf16.len()) else {
         return (0.0, size_px);
     };
+    // SAFETY: creates a temporary compatible memory DC cleaned up before returning.
     let hdc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
     if hdc.is_null() {
         return (0.0, size_px);
     }
     let font = make_font(px, weight, font_face_for_lang(lang));
     if font.is_null() {
+        // SAFETY: `hdc` was created above and has no selected custom GDI objects.
         unsafe { DeleteDC(hdc) };
         return (0.0, size_px);
     }
-    let prev = unsafe { SelectObject(hdc, font) };
     let mut sz = Size { cx: 0, cy: 0 };
-    let ok = unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &mut sz) };
-    unsafe {
+    // SAFETY: `hdc` and `font` are valid GDI handles, `utf16` has `len` elements, and all GDI
+    // resources are restored/destroyed before returning.
+    let ok = unsafe {
+        let prev = SelectObject(hdc, font);
+        let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
         SelectObject(hdc, prev);
         DeleteObject(font);
         DeleteDC(hdc);
-    }
+        ok
+    };
     if ok != 0 && sz.cx > 0 && sz.cy > 0 {
         (
             (sz.cx as u32 + PAD_PX * 2) as f32,
@@ -331,7 +358,10 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
 }
 
 /// Draws `text` via a cached VISE ABI 1.10 RGBA8888 canvas. Returns `true` if drawn.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE text draw API parameters alongside canvas FFI function pointers"
+)]
 pub unsafe fn draw_text(
     draw_ctx: *mut c_void,
     create_canvas: CreateCanvasFn,
@@ -376,53 +406,55 @@ pub unsafe fn draw_text(
             .map(|hit| (hit.canvas_id, hit.w, hit.h))
     };
 
-    let (canvas_id, w, h) = match cached {
-        Some(hit) => hit,
-        None => {
-            let Some((w, h, rgba)) =
-                rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))
-            else {
-                return false;
-            };
-            let id = unsafe { create_canvas(draw_ctx, w, h) };
-            if id == 0 {
-                return false;
-            }
-            let updated = unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
-            if updated == 0 {
-                if let Some(destroy_fn) = destroy_canvas {
-                    unsafe { destroy_fn(draw_ctx, id) };
-                }
-                return false;
-            }
-            let mut evicted_id = 0u32;
-            if let Ok(mut cache) = CACHE.lock() {
-                if cache.ctx_key == ctx_key {
-                    if cache.entries.len() >= MAX_CACHE_ENTRIES {
-                        evicted_id = cache.entries.remove(0).canvas_id;
-                    }
-                    cache.entries.push(CachedCanvas {
-                        key: CacheKey {
-                            text: text.to_owned(),
-                            size_px: px,
-                            weight,
-                            lang: lang.index(),
-                        },
-                        canvas_id: id,
-                        w,
-                        h,
-                    });
-                } else {
-                    evicted_id = id;
-                }
-            }
-            if evicted_id != 0 && evicted_id != id {
-                if let Some(destroy_fn) = destroy_canvas {
-                    unsafe { destroy_fn(draw_ctx, evicted_id) };
-                }
-            }
-            (id, w, h)
+    let (canvas_id, w, h) = if let Some(hit) = cached {
+        hit
+    } else {
+        let Some((w, h, rgba)) = rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))
+        else {
+            return false;
+        };
+        // SAFETY: `draw_ctx` and `create_canvas` are valid for the active VISE draw callback.
+        let id = unsafe { create_canvas(draw_ctx, w, h) };
+        if id == 0 {
+            return false;
         }
+        // SAFETY: `rgba` holds `w * h * 4` initialized bytes and `id` was created on `draw_ctx`.
+        let updated = unsafe { update_canvas(draw_ctx, id, rgba.as_ptr(), rgba.len(), w * 4) };
+        if updated == 0 {
+            if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `id` was created on `draw_ctx` and failed upload.
+                unsafe { destroy_fn(draw_ctx, id) };
+            }
+            return false;
+        }
+        let mut evicted_id = 0u32;
+        if let Ok(mut cache) = CACHE.lock() {
+            if cache.ctx_key == ctx_key {
+                if cache.entries.len() >= MAX_CACHE_ENTRIES {
+                    evicted_id = cache.entries.remove(0).canvas_id;
+                }
+                cache.entries.push(CachedCanvas {
+                    key: CacheKey {
+                        text: text.to_owned(),
+                        size_px: px,
+                        weight,
+                        lang: lang.index(),
+                    },
+                    canvas_id: id,
+                    w,
+                    h,
+                });
+            } else {
+                evicted_id = id;
+            }
+        }
+        if evicted_id != 0 && evicted_id != id {
+            if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `evicted_id` was previously created on `draw_ctx` and evicted from cache.
+                unsafe { destroy_fn(draw_ctx, evicted_id) };
+            }
+        }
+        (id, w, h)
     };
 
     let wf = w as f32;
@@ -433,6 +465,7 @@ pub unsafe fn draw_text(
         _ => x.round(),
     };
     let draw_y = (y - PAD_PX as f32).round();
+    // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
     unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 }
 }
 
@@ -512,6 +545,7 @@ mod tests {
         let ctx = 0xCAFEusize as *mut c_void;
         for idx in 0..(MAX_CACHE_ENTRIES + 2) {
             let label = format!("退出{idx}");
+            // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
             assert!(unsafe {
                 draw_text(
                     ctx,

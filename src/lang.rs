@@ -638,10 +638,7 @@ pub fn set_detected(lang: Lang) {
 
 /// `language =` from `NativeQuit.ini`; `None` clears the pin and follows the game.
 pub fn set_pinned(lang: Option<Lang>) {
-    PINNED.store(
-        lang.map_or(UNKNOWN, |value| value.index()),
-        Ordering::Release,
-    );
+    PINNED.store(lang.map_or(UNKNOWN, Lang::index), Ordering::Release);
 }
 
 /// Language pinned in the config, if any.

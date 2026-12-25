@@ -3,7 +3,7 @@
 use std::ffi::c_void;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -167,13 +167,17 @@ const POLLED_VKS: &[u32] = &[
 ];
 
 fn foreground_own_window() -> Option<HWND> {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
-        return None;
+    // SAFETY: `GetForegroundWindow`, `GetWindowThreadProcessId`, and `GetCurrentProcessId`
+    // operate on OS window handles and local stack variables without transferring ownership.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return None;
+        }
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &raw mut win_pid);
+        (win_pid == GetCurrentProcessId()).then_some(fg)
     }
-    let mut win_pid: u32 = 0;
-    unsafe { GetWindowThreadProcessId(fg, &mut win_pid) };
-    (win_pid == unsafe { GetCurrentProcessId() }).then_some(fg)
 }
 
 /// Fallback Win32 keyboard poller so keyboard navigation still works on hosts where VISE
@@ -201,17 +205,18 @@ impl KeyboardPoller {
         if foreground_own_window().is_none() {
             return (0, false);
         }
-        let mods_down = unsafe {
-            ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
-                || ((GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0)
-        };
-        let mut mask = 0u16;
-        for (i, &vk) in POLLED_VKS.iter().enumerate() {
-            if unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 } {
-                mask |= 1u16 << i;
+        // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
+        unsafe {
+            let mods_down = ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
+                || ((GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0);
+            let mut mask = 0u16;
+            for (i, &vk) in POLLED_VKS.iter().enumerate() {
+                if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                    mask |= 1u16 << i;
+                }
             }
+            (mask, !mods_down)
         }
-        (mask, !mods_down)
     }
 
     /// Snapshots keyboard state on modal open and returns whether a confirm key
@@ -221,6 +226,7 @@ impl KeyboardPoller {
         self.prev_mask = mask;
         self.was_ready = ready;
         self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
+        // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
         let confirm_held = unsafe {
             ((GetAsyncKeyState(VK_RETURN as i32) as u16 & 0x8000) != 0)
                 || ((GetAsyncKeyState(VK_SPACE as i32) as u16 & 0x8000) != 0)
@@ -287,6 +293,8 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    // SAFETY: resolves `XInputGetState` from standard Windows XInput DLLs; the function signature
+    // matches `XInputGetStateFn`.
     *FN.get_or_init(|| unsafe {
         for dll in [
             b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
@@ -313,6 +321,10 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "matches Win32 JOYINFOEX C ABI field names"
+)]
 struct JoyInfoEx {
     dw_size: u32,
     dw_flags: u32,
@@ -335,6 +347,7 @@ const JOY_RETURNALL: u32 = 0x00FF;
 
 fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
+    // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
     *FN.get_or_init(|| unsafe {
         let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
         if h.is_null() {
@@ -351,8 +364,8 @@ fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
     })
 }
 
-/// Fallback DirectInput/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for DualSense,
-/// DualShock 4, and generic controllers on non-SDL3 ports.
+/// Fallback `DirectInput`/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for `DualSense`,
+/// `DualShock 4`, and generic controllers on non-SDL3 ports.
 fn sample_winmm_mask() -> (u16, bool) {
     let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
         return (0, false);
@@ -361,11 +374,12 @@ fn sample_winmm_mask() -> (u16, bool) {
     let mut any_connected = false;
     for idx in 0..4u32 {
         let mut info = JoyInfoEx {
-            dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+            dw_size: size_of::<JoyInfoEx>() as u32,
             dw_flags: JOY_RETURNALL,
             ..Default::default()
         };
-        if unsafe { joy_get_pos_ex(idx, &mut info) } != 0 {
+        // SAFETY: `info` has `dw_size` set to `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
+        if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
             continue;
         }
         any_connected = true;
@@ -444,6 +458,7 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
     if let Some(api) = API.get() {
         return Some(api);
     }
+    // SAFETY: resolves standard SDL3 gamepad exports from already-loaded `SDL3.dll`.
     let resolved = unsafe {
         let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
         if h.is_null() {
@@ -488,34 +503,36 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
 }
 
 /// The SDL3 pads, and whether SDL3 lists any. A host may load SDL3 and still keep pads out of it
-/// (reading PlayStation pads from HID itself and having SDL ignore them), so SDL3 being loaded does
-/// not mean it sees the controller.
+/// (reading `PlayStation` pads from HID itself and having SDL ignore them), so SDL3 being loaded
+/// does not mean it sees the controller.
 fn sample_sdl3_mask() -> (u16, bool) {
     let Some(sdl) = resolve_sdl3_api() else {
         return (0, false);
     };
     let mut count = 0i32;
-    let ids = unsafe { (sdl.get_gamepads)(&mut count) };
-    if ids.is_null() || count <= 0 {
-        if !ids.is_null() {
-            unsafe { (sdl.free)(ids as *mut c_void) };
-        }
-        return (0, false);
-    }
-    let mut mask = 0u16;
-    let slice = unsafe { std::slice::from_raw_parts(ids, count as usize) };
-    for (idx, &id) in slice.iter().enumerate() {
-        let existing = unsafe { (sdl.get_gamepad_from_id)(id) };
-        let (pad, owned) = if !existing.is_null() {
-            (existing, false)
-        } else {
-            let opened = unsafe { (sdl.open_gamepad)(id) };
-            if opened.is_null() {
-                continue;
+    // SAFETY: `SDL_GetGamepads` returns an SDL-owned `u32` array of length `count` freed via
+    // `SDL_free` below; each opened pad is closed before returning.
+    unsafe {
+        let ids = (sdl.get_gamepads)(&raw mut count);
+        if ids.is_null() || count <= 0 {
+            if !ids.is_null() {
+                (sdl.free)(ids.cast::<c_void>());
             }
-            (opened, true)
-        };
-        unsafe {
+            return (0, false);
+        }
+        let mut mask = 0u16;
+        let slice = std::slice::from_raw_parts(ids, count as usize);
+        for (idx, &id) in slice.iter().enumerate() {
+            let existing = (sdl.get_gamepad_from_id)(id);
+            let (pad, owned) = if existing.is_null() {
+                let opened = (sdl.open_gamepad)(id);
+                if opened.is_null() {
+                    continue;
+                }
+                (opened, true)
+            } else {
+                (existing, false)
+            };
             let mut pad_mask = 0u16;
             if (sdl.get_button)(pad, SDL_BUTTON_DPAD_LEFT)
                 || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) < -STICK_DEADZONE
@@ -544,9 +561,9 @@ fn sample_sdl3_mask() -> (u16, bool) {
                 (sdl.close_gamepad)(pad);
             }
         }
+        (sdl.free)(ids.cast::<c_void>());
+        (mask, true)
     }
-    unsafe { (sdl.free)(ids as *mut c_void) };
-    (mask, true)
 }
 
 const XINPUT_EMPTY_RETRY_MS: i64 = 2_000;
@@ -579,7 +596,8 @@ fn sample_xinput_mask() -> (u16, bool) {
             continue;
         }
         let mut st = XInputState::default();
-        if unsafe { get_state(idx, &mut st) } != 0 {
+        // SAFETY: `st` is a valid stack `XInputState` matching the `XInputGetState` ABI.
+        if unsafe { get_state(idx, &raw mut st) } != 0 {
             XINPUT_NEXT_PROBE_MS[idx as usize].store(
                 now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
                 Ordering::Relaxed,
@@ -600,6 +618,10 @@ fn sample_xinput_mask() -> (u16, bool) {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "diagnostic snapshot of per-backend gamepad connection flags"
+)]
 pub struct GamepadOpenInfo {
     pub active: bool,
     pub connected: bool,
@@ -627,12 +649,12 @@ fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     let primary_connected = sdl_connected || xi_connected || sony_connected;
     // Only fall back to winmm (DirectInput/HID) when neither SDL3, XInput, nor Sony HID sees a controller,
     // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
-    let winmm_connected = if !primary_connected {
+    let winmm_connected = if primary_connected {
+        false
+    } else {
         let (wm_mask, wm_connected) = sample_winmm_mask();
         mask |= wm_mask;
         wm_connected
-    } else {
-        false
     };
     (
         mask,
@@ -643,12 +665,14 @@ fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     )
 }
 
-static PREWARM_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static PREWARM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// Pre-warms XInput, SDL3, and Sony HID handles off the render/UI thread at startup so the
+/// Pre-warms `XInput`, SDL3, and Sony HID handles off the render/UI thread at startup so the
 /// first time the user opens the Quit Game modal there is zero DLL-load or HID-enumeration hitch.
 pub fn prewarm_input_backends() {
-    let mut guard = PREWARM_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PREWARM_THREAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if guard.is_some() {
         return;
     }
@@ -667,7 +691,7 @@ pub fn prewarm_input_backends() {
 pub fn join_prewarm_thread(join: bool) {
     let handle = PREWARM_THREAD
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take();
     if join {
         if let Some(h) = handle {
@@ -799,8 +823,9 @@ impl MouseTracker {
     }
 
     pub fn is_left_button_down_in_foreground() -> bool {
+        // SAFETY: `GetAsyncKeyState` only reads instantaneous mouse button state.
         foreground_own_window().is_some()
-            && unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+            && unsafe { (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0 }
     }
 
     pub fn reset_on_open(&mut self) {
@@ -817,19 +842,24 @@ impl MouseTracker {
             return None;
         };
         let mut pt = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut pt) } == 0 {
-            return None;
-        }
-        unsafe {
-            ScreenToClient(hwnd, &mut pt);
-        }
         let mut rc = RECT {
             left: 0,
             top: 0,
             right: 0,
             bottom: 0,
         };
-        let (client_w, client_h) = if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+        // SAFETY: `hwnd` is a foreground window of this process, and `pt`/`rc` are valid stack
+        // structs passed to Win32 cursor/client-rect queries.
+        let (has_rect, down) = unsafe {
+            if GetCursorPos(&raw mut pt) == 0 {
+                return None;
+            }
+            ScreenToClient(hwnd, &raw mut pt);
+            let has_rect = GetClientRect(hwnd, &raw mut rc) != 0;
+            let down = (GetAsyncKeyState(i32::from(VK_LBUTTON)) as u16 & 0x8000) != 0;
+            (has_rect, down)
+        };
+        let (client_w, client_h) = if has_rect {
             ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32)
         } else {
             (viewport_w, viewport_h)
@@ -842,7 +872,6 @@ impl MouseTracker {
             viewport_w,
             viewport_h,
         );
-        let down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
         Some(self.update(vx, vy, down))
     }
 
@@ -912,6 +941,7 @@ fn resolve_sdl3_virtual_pad_api() -> Option<&'static Sdl3VirtualPadApi> {
     if let Some(api) = API.get() {
         return Some(api);
     }
+    // SAFETY: resolves standard SDL3 virtual joystick exports from already-loaded `SDL3.dll`.
     let resolved = unsafe {
         let h = GetModuleHandleA(c"SDL3.dll".as_ptr().cast());
         if h.is_null() {
@@ -951,7 +981,7 @@ fn press_sdl3_start() -> bool {
         return false;
     };
     let desc = SdlVirtualJoystickDesc {
-        version: std::mem::size_of::<SdlVirtualJoystickDesc>() as u32,
+        version: size_of::<SdlVirtualJoystickDesc>() as u32,
         r#type: SDL_JOYSTICK_TYPE_GAMEPAD,
         padding: 0,
         vendor_id: 0,
@@ -978,27 +1008,42 @@ fn press_sdl3_start() -> bool {
         set_sensors_enabled: None,
         cleanup: None,
     };
-    let id = unsafe { (api.attach)(&desc) };
-    if id == 0 {
-        return false;
-    }
-    let joy = unsafe { (api.open_joystick)(id) };
-    if joy.is_null() {
-        let _ = unsafe { (api.detach)(id) };
-        return false;
-    }
+    // SAFETY: `desc` has `version = size_of::<SdlVirtualJoystickDesc>()` and valid static name;
+    // any attached joystick is detached on failure or after the pulse completes.
+    let (id, joy) = unsafe {
+        let id = (api.attach)(&raw const desc);
+        if id == 0 {
+            return false;
+        }
+        let joy = (api.open_joystick)(id);
+        if joy.is_null() {
+            let _ = (api.detach)(id);
+            return false;
+        }
+        (id, joy)
+    };
     let joy_addr = joy as usize;
     let pulse = move || {
         let joy_ptr = joy_addr as *mut c_void;
         // Let the host's SDL polling loop open the virtual pad in its idle state first,
         // so setting Start produces a clean rising edge.
         std::thread::sleep(Duration::from_millis(30));
-        let _ = unsafe { (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, true) };
+        // SAFETY: `joy_ptr` and `id` were opened/attached above and are owned exclusively by this
+        // closure until closed and detached below.
+        unsafe {
+            let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, true);
+        }
         std::thread::sleep(Duration::from_millis(90));
-        let _ = unsafe { (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, false) };
+        // SAFETY: `joy_ptr` and `id` remain live until closed and detached immediately below.
+        unsafe {
+            let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, false);
+        }
         std::thread::sleep(Duration::from_millis(30));
-        unsafe { (api.close_joystick)(joy_ptr) };
-        let _ = unsafe { (api.detach)(id) };
+        // SAFETY: releases the joystick handle and detaches the virtual device we created above.
+        unsafe {
+            (api.close_joystick)(joy_ptr);
+            let _ = (api.detach)(id);
+        }
     };
     if std::thread::Builder::new()
         .name("nq-sdl-start".into())
@@ -1011,13 +1056,18 @@ fn press_sdl3_start() -> bool {
 }
 
 fn send_escape_key() -> bool {
-    let mut pid: u32 = 0;
-    let foreground = unsafe { GetForegroundWindow() };
-    if foreground.is_null() {
-        return false;
-    }
-    unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
-    if pid != unsafe { GetCurrentProcessId() } {
+    // SAFETY: queries foreground window PID to ensure synthetic Escape only targets our process.
+    let is_own_foreground = unsafe {
+        let mut pid: u32 = 0;
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() {
+            false
+        } else {
+            GetWindowThreadProcessId(foreground, &raw mut pid);
+            pid == GetCurrentProcessId()
+        }
+    };
+    if !is_own_foreground {
         return false;
     }
     let key = |flags| INPUT {
@@ -1035,14 +1085,16 @@ fn send_escape_key() -> bool {
     // Held for a few frames: a press and release inside one frame can be missed by a title
     // that samples the keyboard state.
     let down = key(0);
-    let size = std::mem::size_of::<INPUT>() as i32;
-    if unsafe { SendInput(1, &down, size) } != 1 {
+    let size = size_of::<INPUT>() as i32;
+    // SAFETY: `down` is a single initialized `INPUT` struct of byte size `size`.
+    if unsafe { SendInput(1, &raw const down, size) } != 1 {
         return false;
     }
     let release = move || {
         std::thread::sleep(Duration::from_millis(60));
         let up = key(KEYEVENTF_KEYUP);
-        unsafe { SendInput(1, &up, size) };
+        // SAFETY: `up` is a single initialized `INPUT` struct of byte size `size`.
+        unsafe { SendInput(1, &raw const up, size) };
     };
     if std::thread::Builder::new()
         .name("nq-esc-release".into())
@@ -1064,6 +1116,9 @@ fn try_vise_pause_close() -> bool {
     type GetGameUiApiFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
     type PauseCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
 
+    // SAFETY: resolves `vise_core_get_gameui_api` from `vise_core.dll`, validates the returned
+    // struct size against `VISE_GAMEUI_API_PAUSE_CLOSE_SIZE`, and invokes `pause_close(ctx)` only
+    // when both function pointer and context are non-null.
     unsafe {
         let module = GetModuleHandleA(c"vise_core.dll".as_ptr().cast());
         if module.is_null() {
@@ -1078,7 +1133,7 @@ fn try_vise_pause_close() -> bool {
         if get_api(buf.as_mut_ptr().cast(), buf.len() as u32) == 0 {
             return false;
         }
-        let copied_size = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let copied_size = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         if copied_size < VISE_GAMEUI_API_PAUSE_CLOSE_SIZE {
             return false;
         }
@@ -1099,7 +1154,7 @@ fn try_vise_pause_close() -> bool {
         if status == 0 {
             return true;
         }
-        crate::log::line(&format!(
+        log::line(&format!(
             "NativeQuit: vise_gameui_api_v1::pause_close() returned {status}; falling back to input"
         ));
         false
@@ -1161,32 +1216,42 @@ unsafe fn com_method(obj: *mut c_void, slot: usize) -> Option<*const c_void> {
     if obj.is_null() {
         return None;
     }
-    let vtable = *(obj as *const *const *const c_void);
-    if vtable.is_null() {
-        return None;
+    // SAFETY: caller guarantees `obj` is a valid COM interface pointer whose vtable has at least
+    // `slot + 1` entries.
+    unsafe {
+        let vtable = *obj.cast::<*const *const c_void>();
+        if vtable.is_null() {
+            return None;
+        }
+        let method = *vtable.add(slot);
+        (!method.is_null()).then_some(method)
     }
-    let method = *vtable.add(slot);
-    (!method.is_null()).then_some(method)
 }
 
 unsafe fn com_release(obj: *mut c_void) {
-    if let Some(m) = com_method(obj, 2) {
-        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(m);
-        release(obj);
+    // SAFETY: caller passes a valid `IUnknown`-derived COM pointer (slot 2 is `Release`).
+    unsafe {
+        if let Some(m) = com_method(obj, 2) {
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(m);
+            release(obj);
+        }
     }
 }
 
 unsafe fn com_query_interface(obj: *mut c_void, iid: &Guid) -> *mut c_void {
-    let Some(m) = com_method(obj, 0) else {
-        return std::ptr::null_mut();
-    };
-    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
-        std::mem::transmute(m);
-    let mut out = std::ptr::null_mut();
-    if qi(obj, iid, &mut out) >= 0 {
-        out
-    } else {
-        std::ptr::null_mut()
+    // SAFETY: caller passes a valid `IUnknown`-derived COM pointer (slot 0 is `QueryInterface`).
+    unsafe {
+        let Some(m) = com_method(obj, 0) else {
+            return std::ptr::null_mut();
+        };
+        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+            std::mem::transmute(m);
+        let mut out = std::ptr::null_mut();
+        if qi(obj, &raw const *iid, &raw mut out) >= 0 {
+            out
+        } else {
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -1314,7 +1379,7 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
 
     let spawned = std::thread::Builder::new()
         .name("nq-audio-restore".into())
-        .spawn(move || unsafe {
+        .spawn(move || {
             let boot = Instant::now();
             let max_wait = Duration::from_secs(600);
             let mut first_session_at: Option<Instant> = None;
@@ -1331,7 +1396,9 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
                     gameplay_ready_at = Some(Instant::now());
                 }
 
-                let outcome = apply_startup_audio_restore(marker_target, max_healthy_seen);
+                // SAFETY: runs on this dedicated COM-initialized worker thread.
+                let outcome =
+                    unsafe { apply_startup_audio_restore(marker_target, max_healthy_seen) };
                 match outcome {
                     StartupAudioOutcome::NoSessions => {
                         max_healthy_seen = 0;
@@ -1368,7 +1435,9 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
         .ok();
 
     if let Some(handle) = spawned {
-        *RESTORE_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *RESTORE_THREAD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 }
 
@@ -1385,8 +1454,11 @@ pub fn set_process_audio_faded(fade_out: bool) {
     let gen = AUDIO_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let _ = std::thread::Builder::new()
         .name("nq-audio-fade".into())
-        .spawn(move || unsafe {
-            apply_process_audio_fade(fade_out, gen);
+        .spawn(move || {
+            // SAFETY: runs COM/WASAPI session fade on its own dedicated worker thread.
+            unsafe {
+                apply_process_audio_fade(fade_out, gen);
+            }
         });
 }
 
@@ -1399,7 +1471,7 @@ pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
     AUDIO_SHUTDOWN.store(true, Ordering::Release);
     let watcher = RESTORE_THREAD
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(handle) = watcher {
         handle.thread().unpark();
@@ -1411,8 +1483,9 @@ pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
     if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
     }
-    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
+    // SAFETY: serialized under `AUDIO_OP_LOCK` and initializes/uninitializes COM locally.
     let _ = unsafe { apply_process_audio_restore(target) };
 }
 
@@ -1420,18 +1493,11 @@ pub fn restore_process_audio_sync() {
     shutdown_audio_and_restore_sync(false);
 }
 
-unsafe fn collect_device_audio_volumes(
-    device: *mut c_void,
+unsafe fn collect_session_volume(
+    ctrl: *mut c_void,
     self_pid: u32,
     volumes: &mut Vec<(*mut c_void, f32, bool)>,
 ) {
-    const CLSCTX_ALL: u32 = 0x17;
-    const IID_IAUDIO_SESSION_MANAGER2: Guid = Guid {
-        d1: 0x77AA_99A0,
-        d2: 0x1BD6,
-        d3: 0x484F,
-        d4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
-    };
     const IID_IAUDIO_SESSION_CONTROL2: Guid = Guid {
         d1: 0xBFB7_FF88,
         d2: 0x7239,
@@ -1444,97 +1510,114 @@ unsafe fn collect_device_audio_volumes(
         d3: 0x44E5,
         d4: [0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8],
     };
-
-    let Some(m) = com_method(device, 3) else {
-        return;
-    };
-    let activate: unsafe extern "system" fn(
-        *mut c_void,
-        *const Guid,
-        u32,
-        *mut c_void,
-        *mut *mut c_void,
-    ) -> i32 = std::mem::transmute(m);
-    let mut mgr = std::ptr::null_mut();
-    if activate(
-        device,
-        &IID_IAUDIO_SESSION_MANAGER2,
-        CLSCTX_ALL,
-        std::ptr::null_mut(),
-        &mut mgr,
-    ) < 0
-        || mgr.is_null()
-    {
-        return;
-    }
-
-    if let Some(m) = com_method(mgr, 5) {
-        let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
-            std::mem::transmute(m);
-        let mut session_enum = std::ptr::null_mut();
-        if get_enum(mgr, &mut session_enum) >= 0 && !session_enum.is_null() {
-            if let (Some(mc), Some(ms)) = (com_method(session_enum, 3), com_method(session_enum, 4))
-            {
-                let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
-                    std::mem::transmute(mc);
-                let get_session: unsafe extern "system" fn(
-                    *mut c_void,
-                    i32,
-                    *mut *mut c_void,
-                ) -> i32 = std::mem::transmute(ms);
-                let mut count = 0i32;
-                if get_count(session_enum, &mut count) >= 0 {
-                    for idx in 0..count {
-                        let mut ctrl = std::ptr::null_mut();
-                        if get_session(session_enum, idx, &mut ctrl) < 0 || ctrl.is_null() {
-                            continue;
+    // SAFETY: caller passes a valid `IAudioSessionControl` COM pointer on a COM-initialized thread;
+    // all temporary interfaces are released and retained `ISimpleAudioVolume` pointers are pushed
+    // to `volumes` for caller release.
+    unsafe {
+        let ctrl2 = com_query_interface(ctrl, &IID_IAUDIO_SESSION_CONTROL2);
+        if ctrl2.is_null() {
+            return;
+        }
+        if let Some(mp) = com_method(ctrl2, 14) {
+            let get_pid: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                std::mem::transmute(mp);
+            let mut pid = 0u32;
+            if get_pid(ctrl2, &raw mut pid) >= 0 && pid == self_pid {
+                let vol = com_query_interface(ctrl, &IID_ISIMPLE_AUDIO_VOLUME);
+                if !vol.is_null() {
+                    if let Some(mv) = com_method(vol, 4) {
+                        let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                            std::mem::transmute(mv);
+                        let mut cur = 1.0f32;
+                        let _ = get_vol(vol, &raw mut cur);
+                        let mut muted = 0i32;
+                        if let Some(mgm) = com_method(vol, 6) {
+                            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                                std::mem::transmute(mgm);
+                            let _ = get_mute(vol, &raw mut muted);
                         }
-                        let ctrl2 = com_query_interface(ctrl, &IID_IAUDIO_SESSION_CONTROL2);
-                        if !ctrl2.is_null() {
-                            if let Some(mp) = com_method(ctrl2, 14) {
-                                let get_pid: unsafe extern "system" fn(
-                                    *mut c_void,
-                                    *mut u32,
-                                )
-                                    -> i32 = std::mem::transmute(mp);
-                                let mut pid = 0u32;
-                                if get_pid(ctrl2, &mut pid) >= 0 && pid == self_pid {
-                                    let vol = com_query_interface(ctrl, &IID_ISIMPLE_AUDIO_VOLUME);
-                                    if !vol.is_null() {
-                                        if let Some(mv) = com_method(vol, 4) {
-                                            let get_vol: unsafe extern "system" fn(
-                                                *mut c_void,
-                                                *mut f32,
-                                            )
-                                                -> i32 = std::mem::transmute(mv);
-                                            let mut cur = 1.0f32;
-                                            let _ = get_vol(vol, &mut cur);
-                                            let mut muted = 0i32;
-                                            if let Some(mgm) = com_method(vol, 6) {
-                                                let get_mute: unsafe extern "system" fn(
-                                                    *mut c_void,
-                                                    *mut i32,
-                                                )
-                                                    -> i32 = std::mem::transmute(mgm);
-                                                let _ = get_mute(vol, &mut muted);
-                                            }
-                                            volumes.push((vol, cur.clamp(0.0, 1.0), muted != 0));
-                                        } else {
-                                            com_release(vol);
-                                        }
-                                    }
-                                }
-                            }
-                            com_release(ctrl2);
-                        }
-                        com_release(ctrl);
+                        volumes.push((vol, cur.clamp(0.0, 1.0), muted != 0));
+                    } else {
+                        com_release(vol);
                     }
                 }
             }
-            com_release(session_enum);
         }
+        com_release(ctrl2);
     }
-    com_release(mgr);
+}
+
+unsafe fn collect_device_audio_volumes(
+    device: *mut c_void,
+    self_pid: u32,
+    volumes: &mut Vec<(*mut c_void, f32, bool)>,
+) {
+    const CLSCTX_ALL: u32 = 0x17;
+    static IID_IAUDIO_SESSION_MANAGER2: Guid = Guid {
+        d1: 0x77AA_99A0,
+        d2: 0x1BD6,
+        d3: 0x484F,
+        d4: [0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F],
+    };
+
+    // SAFETY: caller passes a valid `IMMDevice` COM pointer on a COM-initialized thread; all
+    // intermediate COM pointers are released before returning.
+    unsafe {
+        let Some(m) = com_method(device, 3) else {
+            return;
+        };
+        let activate: unsafe extern "system" fn(
+            *mut c_void,
+            *const Guid,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(m);
+        let mut mgr = std::ptr::null_mut();
+        if activate(
+            device,
+            &raw const IID_IAUDIO_SESSION_MANAGER2,
+            CLSCTX_ALL,
+            std::ptr::null_mut(),
+            &raw mut mgr,
+        ) < 0
+            || mgr.is_null()
+        {
+            return;
+        }
+
+        if let Some(m) = com_method(mgr, 5) {
+            let get_enum: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+                std::mem::transmute(m);
+            let mut session_enum = std::ptr::null_mut();
+            if get_enum(mgr, &raw mut session_enum) >= 0 && !session_enum.is_null() {
+                if let (Some(mc), Some(ms)) =
+                    (com_method(session_enum, 3), com_method(session_enum, 4))
+                {
+                    let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                        std::mem::transmute(mc);
+                    let get_session: unsafe extern "system" fn(
+                        *mut c_void,
+                        i32,
+                        *mut *mut c_void,
+                    ) -> i32 = std::mem::transmute(ms);
+                    let mut count = 0i32;
+                    if get_count(session_enum, &raw mut count) >= 0 {
+                        for idx in 0..count {
+                            let mut ctrl = std::ptr::null_mut();
+                            if get_session(session_enum, idx, &raw mut ctrl) < 0 || ctrl.is_null() {
+                                continue;
+                            }
+                            collect_session_volume(ctrl, self_pid, volumes);
+                            com_release(ctrl);
+                        }
+                    }
+                }
+                com_release(session_enum);
+            }
+        }
+        com_release(mgr);
+    }
 }
 
 unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
@@ -1543,234 +1626,264 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
     const E_RENDER: u32 = 0;
     const E_CONSOLE: u32 = 0;
     const DEVICE_STATE_ACTIVE: u32 = 0x1;
-    const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
+    static CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
         d1: 0xBCDE_0395,
         d2: 0xE52F,
         d3: 0x467C,
         d4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
     };
-    const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
+    static IID_IMM_DEVICE_ENUMERATOR: Guid = Guid {
         d1: 0xA956_64D2,
         d2: 0x9614,
         d3: 0x4F35,
         d4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
     };
 
-    let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
-    let should_uninit = hr_init >= 0;
+    // SAFETY: initializes COM on this thread (returning `should_uninit` so caller balances it) and
+    // releases all enumerator/collection/device COM pointers before returning `ISimpleAudioVolume`
+    // handles owned by the caller.
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = hr_init >= 0;
 
-    let mut volumes: Vec<(*mut c_void, f32, bool)> = Vec::new();
-    let self_pid = GetCurrentProcessId();
-    let mut enumerator = std::ptr::null_mut();
-    if CoCreateInstance(
-        &CLSID_MM_DEVICE_ENUMERATOR,
-        std::ptr::null_mut(),
-        CLSCTX_ALL,
-        &IID_IMM_DEVICE_ENUMERATOR,
-        &mut enumerator,
-    ) >= 0
-        && !enumerator.is_null()
-    {
-        let mut enumerated_any = false;
-        if let Some(m) = com_method(enumerator, 3) {
-            let enum_endpoints: unsafe extern "system" fn(
-                *mut c_void,
-                u32,
-                u32,
-                *mut *mut c_void,
-            ) -> i32 = std::mem::transmute(m);
-            let mut collection = std::ptr::null_mut();
-            if enum_endpoints(enumerator, E_RENDER, DEVICE_STATE_ACTIVE, &mut collection) >= 0
-                && !collection.is_null()
-            {
-                if let (Some(mc), Some(mi)) = (com_method(collection, 3), com_method(collection, 4))
-                {
-                    let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
-                        std::mem::transmute(mc);
-                    let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
-                        std::mem::transmute(mi);
-                    let mut count = 0u32;
-                    if get_count(collection, &mut count) >= 0 && count > 0 {
-                        enumerated_any = true;
-                        for idx in 0..count {
-                            let mut device = std::ptr::null_mut();
-                            if item(collection, idx, &mut device) >= 0 && !device.is_null() {
-                                collect_device_audio_volumes(device, self_pid, &mut volumes);
-                                com_release(device);
-                            }
-                        }
-                    }
-                }
-                com_release(collection);
-            }
-        }
-        if !enumerated_any {
-            if let Some(m) = com_method(enumerator, 4) {
-                let get_default: unsafe extern "system" fn(
+        let mut volumes: Vec<(*mut c_void, f32, bool)> = Vec::new();
+        let self_pid = GetCurrentProcessId();
+        let mut enumerator = std::ptr::null_mut();
+        if CoCreateInstance(
+            &raw const CLSID_MM_DEVICE_ENUMERATOR,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &raw const IID_IMM_DEVICE_ENUMERATOR,
+            &raw mut enumerator,
+        ) >= 0
+            && !enumerator.is_null()
+        {
+            let mut enumerated_any = false;
+            if let Some(m) = com_method(enumerator, 3) {
+                let enum_endpoints: unsafe extern "system" fn(
                     *mut c_void,
                     u32,
                     u32,
                     *mut *mut c_void,
                 ) -> i32 = std::mem::transmute(m);
-                let mut device = std::ptr::null_mut();
-                if get_default(enumerator, E_RENDER, E_CONSOLE, &mut device) >= 0
-                    && !device.is_null()
+                let mut collection = std::ptr::null_mut();
+                if enum_endpoints(
+                    enumerator,
+                    E_RENDER,
+                    DEVICE_STATE_ACTIVE,
+                    &raw mut collection,
+                ) >= 0
+                    && !collection.is_null()
                 {
-                    collect_device_audio_volumes(device, self_pid, &mut volumes);
-                    com_release(device);
+                    if let (Some(mc), Some(mi)) =
+                        (com_method(collection, 3), com_method(collection, 4))
+                    {
+                        let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                            std::mem::transmute(mc);
+                        let item: unsafe extern "system" fn(
+                            *mut c_void,
+                            u32,
+                            *mut *mut c_void,
+                        ) -> i32 = std::mem::transmute(mi);
+                        let mut count = 0u32;
+                        if get_count(collection, &raw mut count) >= 0 && count > 0 {
+                            enumerated_any = true;
+                            for idx in 0..count {
+                                let mut device = std::ptr::null_mut();
+                                if item(collection, idx, &raw mut device) >= 0 && !device.is_null()
+                                {
+                                    collect_device_audio_volumes(device, self_pid, &mut volumes);
+                                    com_release(device);
+                                }
+                            }
+                        }
+                    }
+                    com_release(collection);
                 }
             }
+            if !enumerated_any {
+                if let Some(m) = com_method(enumerator, 4) {
+                    let get_default: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        u32,
+                        *mut *mut c_void,
+                    ) -> i32 = std::mem::transmute(m);
+                    let mut device = std::ptr::null_mut();
+                    if get_default(enumerator, E_RENDER, E_CONSOLE, &raw mut device) >= 0
+                        && !device.is_null()
+                    {
+                        collect_device_audio_volumes(device, self_pid, &mut volumes);
+                        com_release(device);
+                    }
+                }
+            }
+            com_release(enumerator);
         }
-        com_release(enumerator);
-    }
 
-    (volumes, should_uninit)
+        (volumes, should_uninit)
+    }
 }
 
 unsafe fn set_and_verify_session_volume(vol: *mut c_void, prev_vol: f32, level: f32) -> bool {
     let clamped = level.clamp(0.0, 1.0);
-    let Some(mv) = com_method(vol, 3) else {
-        return false;
-    };
-    let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
-        std::mem::transmute(mv);
-    if set_vol(vol, clamped, std::ptr::null()) < 0 {
-        return false;
-    }
-    // Only clear mute when recovering a 0%-volume session (in case Windows auto-flagged
-    // mute at 0), never unmuting a session the user manually muted at a normal volume.
-    let unmuted_zero = prev_vol <= 0.01;
-    if unmuted_zero {
-        if let Some(mm) = com_method(vol, 5) {
-            let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
-                std::mem::transmute(mm);
-            if set_mute(vol, 0, std::ptr::null()) < 0 {
-                return false;
-            }
-        }
-    }
-    if let Some(mgv) = com_method(vol, 4) {
-        let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
-            std::mem::transmute(mgv);
-        let mut cur = 0.0f32;
-        if get_vol(vol, &mut cur) >= 0 && cur < clamped - 0.02 {
+    // SAFETY: caller passes a valid `ISimpleAudioVolume` COM pointer on a COM-initialized thread.
+    unsafe {
+        let Some(mv) = com_method(vol, 3) else {
+            return false;
+        };
+        let set_vol: unsafe extern "system" fn(*mut c_void, f32, *const Guid) -> i32 =
+            std::mem::transmute(mv);
+        if set_vol(vol, clamped, std::ptr::null()) < 0 {
             return false;
         }
-    }
-    if unmuted_zero {
-        if let Some(mgm) = com_method(vol, 6) {
-            let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
-                std::mem::transmute(mgm);
-            let mut muted = 0i32;
-            if get_mute(vol, &mut muted) >= 0 && muted != 0 {
+        // Only clear mute when recovering a 0%-volume session (in case Windows auto-flagged
+        // mute at 0), never unmuting a session the user manually muted at a normal volume.
+        let unmuted_zero = prev_vol <= 0.01;
+        if unmuted_zero {
+            if let Some(mm) = com_method(vol, 5) {
+                let set_mute: unsafe extern "system" fn(*mut c_void, i32, *const Guid) -> i32 =
+                    std::mem::transmute(mm);
+                if set_mute(vol, 0, std::ptr::null()) < 0 {
+                    return false;
+                }
+            }
+        }
+        if let Some(mgv) = com_method(vol, 4) {
+            let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                std::mem::transmute(mgv);
+            let mut cur = 0.0f32;
+            if get_vol(vol, &raw mut cur) >= 0 && cur < clamped - 0.02 {
                 return false;
             }
         }
+        if unmuted_zero {
+            if let Some(mgm) = com_method(vol, 6) {
+                let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                    std::mem::transmute(mgm);
+                let mut muted = 0i32;
+                if get_mute(vol, &raw mut muted) >= 0 && muted != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
-    true
 }
 
 unsafe fn apply_startup_audio_restore(
     marker_target: Option<f32>,
     prev_seen: usize,
 ) -> StartupAudioOutcome {
-    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     if AUDIO_FADED_BY_US.load(Ordering::Acquire) {
         return StartupAudioOutcome::Healthy(prev_seen);
     }
-    let (volumes, should_uninit) = collect_own_audio_volumes();
-    let count = volumes.len();
-    if count == 0 {
+    // SAFETY: enumerates and updates this process's own WASAPI sessions, releasing every COM
+    // pointer and matching `CoUninitialize` before returning.
+    unsafe {
+        let (volumes, should_uninit) = collect_own_audio_volumes();
+        let count = volumes.len();
+        if count == 0 {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return StartupAudioOutcome::NoSessions;
+        }
+        let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
+        let plan = plan_startup_audio_restore(marker_target, &states, prev_seen);
+        let mut any_restored = None;
+        let mut all_ok = true;
+        for ((vol, prev_v, _), target) in volumes.into_iter().zip(plan) {
+            if let Some(level) = target {
+                if set_and_verify_session_volume(vol, prev_v, level) {
+                    any_restored = Some(level);
+                } else {
+                    all_ok = false;
+                }
+            }
+            com_release(vol);
+        }
         if should_uninit {
             CoUninitialize();
         }
-        return StartupAudioOutcome::NoSessions;
-    }
-    let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
-    let plan = plan_startup_audio_restore(marker_target, &states, prev_seen);
-    let mut any_restored = None;
-    let mut all_ok = true;
-    for ((vol, prev_v, _), target) in volumes.into_iter().zip(plan) {
-        if let Some(level) = target {
-            if set_and_verify_session_volume(vol, prev_v, level) {
-                any_restored = Some(level);
-            } else {
-                all_ok = false;
-            }
+        if !all_ok {
+            StartupAudioOutcome::RestoreFailed
+        } else if let Some(level) = any_restored {
+            log::line(&format!(
+                "NativeQuit: restored Volume Mixer level to {:.0}% (marker={}, sessions={count})",
+                level * 100.0,
+                marker_target.is_some()
+            ));
+            StartupAudioOutcome::Restored(count)
+        } else {
+            StartupAudioOutcome::Healthy(count)
         }
-        com_release(vol);
-    }
-    if should_uninit {
-        CoUninitialize();
-    }
-    if !all_ok {
-        StartupAudioOutcome::RestoreFailed
-    } else if let Some(level) = any_restored {
-        log::line(&format!(
-            "NativeQuit: restored Volume Mixer level to {:.0}% (marker={}, sessions={count})",
-            level * 100.0,
-            marker_target.is_some()
-        ));
-        StartupAudioOutcome::Restored(count)
-    } else {
-        StartupAudioOutcome::Healthy(count)
     }
 }
 
 unsafe fn apply_process_audio_restore(target: f32) -> bool {
-    let (volumes, should_uninit) = collect_own_audio_volumes();
-    let mut any_ok = false;
-    for (vol, prev_v, _) in volumes {
-        if prev_v >= target - 0.02 || set_and_verify_session_volume(vol, prev_v, target) {
-            any_ok = true;
+    // SAFETY: enumerates and restores this process's WASAPI sessions, releasing all COM handles
+    // and balancing `CoInitializeEx` before returning.
+    unsafe {
+        let (volumes, should_uninit) = collect_own_audio_volumes();
+        let mut any_ok = false;
+        for (vol, prev_v, _) in volumes {
+            if prev_v >= target - 0.02 || set_and_verify_session_volume(vol, prev_v, target) {
+                any_ok = true;
+            }
+            com_release(vol);
         }
-        com_release(vol);
+        if should_uninit {
+            CoUninitialize();
+        }
+        any_ok
     }
-    if should_uninit {
-        CoUninitialize();
-    }
-    any_ok
 }
 
 unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
     if fade_out {
         let (audible, should_uninit) = {
-            let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             if AUDIO_GEN.load(Ordering::Acquire) != gen
                 || !AUDIO_FADED_BY_US.load(Ordering::Acquire)
             {
                 return;
             }
-            let (volumes, should_uninit) = collect_own_audio_volumes();
-            let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
-            let Some(saved_vol) = select_prefade_volume(&states) else {
-                for (vol, _, _) in volumes {
-                    com_release(vol);
-                }
-                if should_uninit {
-                    CoUninitialize();
-                }
-                AUDIO_FADED_BY_US.store(false, Ordering::Release);
-                return;
-            };
-            SAVED_AUDIO_VOL_BITS.store(saved_vol.to_bits(), Ordering::Release);
-            write_audio_restore_marker(saved_vol);
+            // SAFETY: collects this process's WASAPI session pointers on this COM thread and
+            // releases any non-audible handles immediately.
+            unsafe {
+                let (volumes, should_uninit) = collect_own_audio_volumes();
+                let states: Vec<(f32, bool)> = volumes.iter().map(|&(_, v, m)| (v, m)).collect();
+                let Some(saved_vol) = select_prefade_volume(&states) else {
+                    for (vol, _, _) in volumes {
+                        com_release(vol);
+                    }
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    AUDIO_FADED_BY_US.store(false, Ordering::Release);
+                    return;
+                };
+                SAVED_AUDIO_VOL_BITS.store(saved_vol.to_bits(), Ordering::Release);
+                write_audio_restore_marker(saved_vol);
 
-            let mut audible = Vec::with_capacity(volumes.len());
-            for (vol, start, muted) in volumes {
-                if !muted && start > 0.01 {
-                    audible.push((vol, start));
-                } else {
-                    com_release(vol);
+                let mut audible = Vec::with_capacity(volumes.len());
+                for (vol, start, muted) in volumes {
+                    if !muted && start > 0.01 {
+                        audible.push((vol, start));
+                    } else {
+                        com_release(vol);
+                    }
                 }
+                (audible, should_uninit)
             }
-            (audible, should_uninit)
         };
         if !audible.is_empty() {
             const STEPS: u32 = 15;
             for step in 1..=STEPS {
                 {
-                    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
                     if AUDIO_GEN.load(Ordering::Acquire) != gen
                         || !AUDIO_FADED_BY_US.load(Ordering::Acquire)
                     {
@@ -1778,14 +1891,18 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                     }
                     let frac = 1.0 - (step as f32 / STEPS as f32);
                     for &(vol, start) in &audible {
-                        if let Some(mv) = com_method(vol, 3) {
-                            let set_vol: unsafe extern "system" fn(
-                                *mut c_void,
-                                f32,
-                                *const Guid,
-                            )
-                                -> i32 = std::mem::transmute(mv);
-                            let _ = set_vol(vol, (start * frac).clamp(0.0, 1.0), std::ptr::null());
+                        // SAFETY: `vol` is a live `ISimpleAudioVolume` handle owned by `audible`.
+                        unsafe {
+                            if let Some(mv) = com_method(vol, 3) {
+                                let set_vol: unsafe extern "system" fn(
+                                    *mut c_void,
+                                    f32,
+                                    *const Guid,
+                                )
+                                    -> i32 = std::mem::transmute(mv);
+                                let _ =
+                                    set_vol(vol, (start * frac).clamp(0.0, 1.0), std::ptr::null());
+                            }
                         }
                     }
                 }
@@ -1794,19 +1911,22 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                 }
             }
             for (vol, _) in audible {
-                com_release(vol);
+                // SAFETY: releases every remaining `ISimpleAudioVolume` handle collected above.
+                unsafe { com_release(vol) };
             }
         }
         if should_uninit {
-            CoUninitialize();
+            // SAFETY: balances the `CoInitializeEx` performed in `collect_own_audio_volumes`.
+            unsafe { CoUninitialize() };
         }
     } else {
-        let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         if AUDIO_GEN.load(Ordering::Acquire) != gen {
             return;
         }
         let restore = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
-        if apply_process_audio_restore(restore) {
+        // SAFETY: serialized under `AUDIO_OP_LOCK` on this worker thread.
+        if unsafe { apply_process_audio_restore(restore) } {
             clear_audio_restore_marker();
         }
     }
@@ -1849,8 +1969,10 @@ fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> 
 
 unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
     let mut win_pid: u32 = 0;
+    // SAFETY: `EnumWindows` passes valid top-level `hwnd` handles; `WM_CLOSE` is only posted to
+    // visible windows belonging to our own PID.
     unsafe {
-        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         if win_pid == pid_param as u32 && IsWindowVisible(hwnd) != 0 {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
@@ -1862,10 +1984,12 @@ unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BO
 /// own window (windowed, borderless fullscreen, or minimized). Tool and child windows
 /// are skipped so we do not target helper or overlay windows instead of the title.
 unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> BOOL {
-    let search = unsafe { &mut *(search_param as *mut WindowSearch) };
-    let mut win_pid: u32 = 0;
+    // SAFETY: `find_game_window` passes a live mutable `WindowSearch` pointer via `search_param`,
+    // and `EnumWindows` executes synchronously on the same stack frame.
     unsafe {
-        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        let search = &mut *(search_param as *mut WindowSearch);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         if win_pid != search.pid || IsWindowVisible(hwnd) == 0 {
             return 1;
         }
@@ -1877,7 +2001,7 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> 
             right: 0,
             bottom: 0,
         };
-        if GetWindowRect(hwnd, &mut rect) == 0 {
+        if GetWindowRect(hwnd, &raw mut rect) == 0 {
             return 1;
         }
         let width = i64::from(rect.right - rect.left);
@@ -1894,16 +2018,16 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> 
 }
 
 fn find_game_window() -> Option<HWND> {
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
+    let pid = unsafe { GetCurrentProcessId() };
     let mut search = WindowSearch {
-        pid: unsafe { GetCurrentProcessId() },
+        pid,
         best_hwnd: std::ptr::null_mut(),
         best_area: 0,
     };
+    // SAFETY: `search` outlives the synchronous `EnumWindows` call.
     unsafe {
-        EnumWindows(
-            Some(pick_game_window),
-            std::ptr::addr_of_mut!(search) as LPARAM,
-        );
+        EnumWindows(Some(pick_game_window), (&raw mut search) as LPARAM);
     }
     if !search.best_hwnd.is_null() {
         LAST_GAME_WINDOW.store(search.best_hwnd as isize, Ordering::Relaxed);
@@ -1911,6 +2035,7 @@ fn find_game_window() -> Option<HWND> {
         return Some(search.best_hwnd);
     }
     let cached = LAST_GAME_WINDOW.load(Ordering::Relaxed);
+    // SAFETY: `IsWindow` safely validates whether a cached `HWND` is still valid.
     if cached != 0 && unsafe { IsWindow(cached as HWND) != 0 } {
         return Some(cached as HWND);
     }
@@ -1929,13 +2054,17 @@ pub fn request_clean_exit() {
         return;
     }
     let game_window = find_game_window();
-    match game_window {
-        Some(hwnd) => unsafe {
+    if let Some(hwnd) = game_window {
+        // SAFETY: `hwnd` was resolved as our process's main window; posting `SC_CLOSE` requests
+        // a clean shutdown.
+        unsafe {
             PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
-        },
-        None => {
-            let pid = unsafe { GetCurrentProcessId() };
-            unsafe { EnumWindows(Some(close_own_windows), pid as LPARAM) };
+        }
+    } else {
+        // SAFETY: enumerates windows synchronously and posts `WM_CLOSE` only to our own PID.
+        unsafe {
+            let pid = GetCurrentProcessId();
+            EnumWindows(Some(close_own_windows), pid as LPARAM);
         }
     }
     log::line("NativeQuit: user confirmed quit; closing the game window");
@@ -1953,6 +2082,7 @@ pub fn request_clean_exit() {
                     true
                 } else {
                     let hwnd = watched as HWND;
+                    // SAFETY: `IsWindow` and `IsWindowVisible` safely query window validity.
                     unsafe { IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 }
                 };
                 if gone {
@@ -1963,6 +2093,7 @@ pub fn request_clean_exit() {
                     && asked.elapsed() >= Duration::from_millis(EXIT_CLOSE_FALLBACK_MS)
                 {
                     fell_back = true;
+                    // SAFETY: fallback `WM_CLOSE` to our own window after `SC_CLOSE` grace period.
                     unsafe { PostMessageW(watched as HWND, WM_CLOSE, 0, 0) };
                 }
             }
@@ -1975,9 +2106,12 @@ pub fn request_clean_exit() {
             // title's own threads are usually still inside Direct3D at this point, so
             // it can block there and leave a window-less process holding its memory.
             // `TerminateProcess` does not call those handlers, so it always finishes.
-            let killed = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-            if killed == 0 {
-                unsafe { ExitProcess(0) };
+            // SAFETY: user explicitly confirmed quit and teardown grace expired; terminates self.
+            unsafe {
+                let killed = TerminateProcess(GetCurrentProcess(), 0);
+                if killed == 0 {
+                    ExitProcess(0);
+                }
             }
         });
 }

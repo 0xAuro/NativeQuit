@@ -643,7 +643,9 @@ static FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// Clears cached icon canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
 pub fn reset() {
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.ctx_key = 0;
     guard.ids = [0; ICON_COUNT];
     guard.failed_attempts = [0; ICON_COUNT];
@@ -679,7 +681,10 @@ fn decode_rle_rgba(src: &[u8]) -> Vec<u8> {
     rgba
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry and RGBA tint"
+)]
 pub unsafe fn draw_icon(
     ctx: *mut c_void,
     create_canvas: Option<CreateCanvasFn>,
@@ -703,18 +708,24 @@ pub unsafe fn draw_icon(
     };
     let idx = id as usize;
     let cid = {
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.ctx_key != ctx_key {
             guard.ctx_key = ctx_key;
             guard.ids = [0; ICON_COUNT];
             guard.failed_attempts = [0; ICON_COUNT];
         }
         if guard.ids[idx] == 0 && guard.failed_attempts[idx] < MAX_CREATE_RETRIES {
+            // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
             let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
             if new_id != 0 {
                 let rgba = decode_rle_rgba(id.rle());
-                if unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) } != 0
-                {
+                // SAFETY: `rgba` contains `ICON_SIZE * ICON_SIZE * 4` bytes and `new_id` was
+                // allocated on `ctx`.
+                let updated =
+                    unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
+                if updated != 0 {
                     guard.ids[idx] = new_id;
                     guard.failed_attempts[idx] = 0;
                 } else {
@@ -725,6 +736,7 @@ pub unsafe fn draw_icon(
                         ));
                     }
                     if let Some(destroy_fn) = destroy_canvas {
+                        // SAFETY: `new_id` was created on `ctx` and failed upload; destroy it now.
                         unsafe { destroy_fn(ctx, new_id) };
                     }
                 }
@@ -743,11 +755,14 @@ pub unsafe fn draw_icon(
         return false;
     }
     let s = size.round();
+    // SAFETY: `ctx`, `draw_fn`, and `cid` are valid for the active VISE draw callback.
     if unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
         true
     } else {
         // Canvas ID may have been invalidated by an overlay renderer reset; recreate next frame.
-        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.ctx_key == ctx_key && guard.ids[idx] == cid {
             guard.ids[idx] = 0;
             guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
@@ -847,127 +862,52 @@ mod tests {
             DESTROYED.store(id, Ordering::Relaxed);
         }
 
+        let draw_mock = |ctx: *mut c_void| {
+            // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+            unsafe {
+                draw_icon(
+                    ctx,
+                    Some(mock_create),
+                    Some(mock_update),
+                    Some(mock_draw),
+                    Some(mock_destroy),
+                    IconId::XboxA,
+                    0.0,
+                    0.0,
+                    36.0,
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0,
+                )
+            }
+        };
+
         let ctx1 = 0x1000usize as *mut c_void;
         let ctx2 = 0x2000usize as *mut c_void;
 
         // Transient create failure does not permanently poison the slot.
         FAIL_CREATE.store(true, Ordering::Relaxed);
-        assert!(!unsafe {
-            draw_icon(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(!draw_mock(ctx1));
         FAIL_CREATE.store(false, Ordering::Relaxed);
 
         // Transient update failure destroys the half-initialized canvas and retries cleanly.
         FAIL_UPDATE.store(true, Ordering::Relaxed);
-        assert!(!unsafe {
-            draw_icon(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(!draw_mock(ctx1));
         assert_ne!(DESTROYED.load(Ordering::Relaxed), 0);
         FAIL_UPDATE.store(false, Ordering::Relaxed);
 
-        assert!(unsafe {
-            draw_icon(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(draw_mock(ctx1));
         let id_before = NEXT_ID.load(Ordering::Relaxed);
         // Second draw on same context reuses cached canvas without allocating.
-        assert!(unsafe {
-            draw_icon(
-                ctx1,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(draw_mock(ctx1));
         assert_eq!(NEXT_ID.load(Ordering::Relaxed), id_before);
 
         // New draw context invalidates old IDs and allocates a fresh canvas on ctx2.
-        assert!(unsafe {
-            draw_icon(
-                ctx2,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(draw_mock(ctx2));
         assert_eq!(NEXT_ID.load(Ordering::Relaxed), id_before + 1);
 
         // Hosts may pass a null opaque draw context pointer; icons must still render.
-        assert!(unsafe {
-            draw_icon(
-                std::ptr::null_mut(),
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw),
-                Some(mock_destroy),
-                IconId::XboxA,
-                0.0,
-                0.0,
-                36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
-            )
-        });
+        assert!(draw_mock(std::ptr::null_mut()));
     }
 }

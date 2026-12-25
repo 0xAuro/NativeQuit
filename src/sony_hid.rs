@@ -1,10 +1,10 @@
-//! PlayStation pads (DualShock 4, DualSense, DualSense Edge) read straight from HID, over USB or
+//! `PlayStation` pads (`DualShock 4`, `DualSense`, `DualSense Edge`) read straight from HID, over USB or
 //! Bluetooth.
 //!
-//! XInput never lists these pads, and a host may keep them out of SDL3 (reading them from HID
+//! `XInput` never lists these pads, and a host may keep them out of SDL3 (reading them from HID
 //! itself and having SDL ignore them). `winmm` lists them but cannot follow them over Bluetooth once
-//! the host has switched the pad to its full input report (0x31 on the DualSense, 0x11 on the
-//! DualShock 4, needed for rumble, light bar and adaptive triggers): the HID descriptor only maps
+//! the host has switched the pad to its full input report (0x31 on the `DualSense`, 0x11 on the
+//! `DualShock 4`, needed for rumble, light bar and adaptive triggers): the HID descriptor only maps
 //! the short report, so `winmm` keeps returning the stick centred and no button down.
 //!
 //! HID gives every open handle its own copy of each input report, and the pad is opened shared,
@@ -36,14 +36,18 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// The buttons of the PlayStation pads as XInput bits (d-pad, A, B), the left stick folded into
+/// The buttons of the `PlayStation` pads as `XInput` bits (d-pad, A, B), the left stick folded into
 /// the d-pad; 0 without one. Starts (or restarts after [`stop`]) the reader when needed.
 pub fn buttons() -> u16 {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return 0;
     }
-    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    *WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    let mut thread = THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if thread.is_none() && !ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         STOP.store(false, Ordering::Release);
         *thread = std::thread::Builder::new()
@@ -54,7 +58,7 @@ pub fn buttons() -> u16 {
     LATEST.load(Ordering::Acquire)
 }
 
-/// Whether a PlayStation HID pad is currently open (or was seen before going idle).
+/// Whether a `PlayStation` HID pad is currently open (or was seen before going idle).
 pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Acquire) || REMEMBERED_CONNECTED.load(Ordering::Acquire)
 }
@@ -63,21 +67,26 @@ pub fn is_connected() -> bool {
 pub fn stop() {
     ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
-    let handle = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let handle = THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some(thread) = handle {
         let _ = thread.join();
     }
     CONNECTED.store(false, Ordering::Release);
     REMEMBERED_CONNECTED.store(false, Ordering::Release);
     LATEST.store(0, Ordering::Release);
-    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     ACTIVE_SHUTDOWN.store(false, Ordering::Release);
 }
 
 fn wanted() -> bool {
     WANTED
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some_and(|at| at.elapsed() <= IDLE)
 }
 
@@ -104,9 +113,8 @@ fn offsets(pad: Sony, report_id: u8, bluetooth: bool) -> Option<(usize, usize)> 
     match (pad, report_id, bluetooth) {
         (Sony::DualSense, 0x01, false) => Some((1, 8)),
         (Sony::DualSense, 0x31, _) => Some((2, 9)),
-        // The short report a DualSense sends over Bluetooth before it is asked for the full one.
-        (Sony::DualSense, 0x01, true) => Some((1, 5)),
-        (Sony::DualShock4, 0x01, _) => Some((1, 5)),
+        // Short DualSense Bluetooth report (before full report) and DualShock 4 USB/BT report 0x01.
+        (Sony::DualSense, 0x01, true) | (Sony::DualShock4, 0x01, _) => Some((1, 5)),
         (Sony::DualShock4, 0x11, _) => Some((3, 7)),
         _ => None,
     }
@@ -156,7 +164,10 @@ pub fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<u16> {
 }
 
 mod reader {
-    use super::*;
+    use super::{
+        parse, wanted, Duration, Instant, Ordering, Sony, CONNECTED, LATEST, REMEMBERED_CONNECTED,
+        STOP,
+    };
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
@@ -196,17 +207,18 @@ mod reader {
         /// Starts a read. False when the pad is gone.
         fn start(&mut self) -> bool {
             // SAFETY: the buffer and the OVERLAPPED are boxed and outlive the read (Drop waits
-            // for it after cancelling it).
-            let ok = unsafe {
-                ReadFile(
+            // for it after cancelling it); `GetLastError` reads thread-local Win32 error state.
+            let (ok, err) = unsafe {
+                let ok = ReadFile(
                     self.handle,
                     self.buffer.as_mut_ptr(),
                     self.buffer.len() as u32,
                     std::ptr::null_mut(),
-                    &mut *self.overlapped,
-                )
+                    std::ptr::from_mut(&mut *self.overlapped),
+                );
+                (ok, if ok == 0 { GetLastError() } else { 0 })
             };
-            if ok == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            if ok == 0 && err != ERROR_IO_PENDING {
                 return false;
             }
             self.pending = true;
@@ -219,12 +231,21 @@ mod reader {
                 if !self.pending && !self.start() {
                     return false;
                 }
+                // SAFETY: `hEvent` is a valid manual-reset Win32 event owned by `self`.
                 if unsafe { WaitForSingleObject(self.overlapped.hEvent, 0) } != WAIT_OBJECT_0 {
                     return true;
                 }
                 let mut read = 0u32;
                 self.pending = false;
-                if unsafe { GetOverlappedResult(self.handle, &*self.overlapped, &mut read, 0) } == 0
+                // SAFETY: `handle` and boxed `overlapped` remain live for the completed read.
+                if unsafe {
+                    GetOverlappedResult(
+                        self.handle,
+                        std::ptr::from_ref(&*self.overlapped),
+                        &raw mut read,
+                        0,
+                    )
+                } == 0
                 {
                     return false;
                 }
@@ -242,9 +263,14 @@ mod reader {
             // SAFETY: a pending read is cancelled and waited for before its buffers are freed.
             unsafe {
                 if self.pending {
-                    CancelIoEx(self.handle, &*self.overlapped);
+                    CancelIoEx(self.handle, std::ptr::from_ref(&*self.overlapped));
                     let mut read = 0u32;
-                    GetOverlappedResult(self.handle, &*self.overlapped, &mut read, 1);
+                    GetOverlappedResult(
+                        self.handle,
+                        std::ptr::from_ref(&*self.overlapped),
+                        &raw mut read,
+                        1,
+                    );
                 }
                 CloseHandle(self.handle);
                 CloseHandle(self.overlapped.hEvent);
@@ -305,9 +331,9 @@ mod reader {
         // aligned and as large as SetupDiGetDeviceInterfaceDetailW said.
         unsafe {
             let mut guid: GUID = std::mem::zeroed();
-            HidD_GetHidGuid(&mut guid);
+            HidD_GetHidGuid(&raw mut guid);
             let set = SetupDiGetClassDevsW(
-                &guid,
+                &raw const guid,
                 std::ptr::null(),
                 std::ptr::null_mut(),
                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -318,29 +344,37 @@ mod reader {
             let start = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
             for index in 0.. {
                 let mut iface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
-                iface.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-                if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &guid, index, &mut iface) == 0
+                iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+                if SetupDiEnumDeviceInterfaces(
+                    set,
+                    std::ptr::null(),
+                    &raw const guid,
+                    index,
+                    &raw mut iface,
+                ) == 0
                 {
                     break;
                 }
                 let mut size = 0u32;
                 SetupDiGetDeviceInterfaceDetailW(
                     set,
-                    &iface,
+                    &raw const iface,
                     std::ptr::null_mut(),
                     0,
-                    &mut size,
+                    &raw mut size,
                     std::ptr::null_mut(),
                 );
                 if (size as usize) <= start {
                     continue;
                 }
                 let mut storage = vec![0u64; (size as usize).div_ceil(8)];
-                let detail = storage.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                let detail = storage
+                    .as_mut_ptr()
+                    .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+                (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
                 if SetupDiGetDeviceInterfaceDetailW(
                     set,
-                    &iface,
+                    &raw const iface,
                     detail,
                     size,
                     std::ptr::null_mut(),
@@ -363,57 +397,62 @@ mod reader {
     /// `path`: a NUL-terminated device path.
     unsafe fn open(path: &[u16]) -> Option<Pad> {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        // Without access rights first: enough to ask a keyboard or a mouse who it is, which
-        // refuse a read.
-        let probe = CreateFileW(
-            path.as_ptr(),
-            0,
-            share,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        );
-        if probe == INVALID_HANDLE_VALUE {
-            return None;
+        // SAFETY: caller passes a NUL-terminated UTF-16 device path; all Win32 handles opened here
+        // are either closed before returning or transferred into the returned `Pad` (which closes
+        // them in `Drop`).
+        unsafe {
+            // Without access rights first: enough to ask a keyboard or a mouse who it is, which
+            // refuse a read.
+            let probe = CreateFileW(
+                path.as_ptr(),
+                0,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if probe == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
+            attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
+            let ok = HidD_GetAttributes(probe, &raw mut attrs) != 0;
+            CloseHandle(probe);
+            let kind = Sony::of(attrs.VendorID, attrs.ProductID).filter(|_| ok)?;
+            let handle = CreateFileW(
+                path.as_ptr(),
+                FILE_GENERIC_READ,
+                share,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+            if event.is_null() {
+                CloseHandle(handle);
+                return None;
+            }
+            let mut overlapped: Box<OVERLAPPED> = Box::new(std::mem::zeroed());
+            overlapped.hEvent = event;
+            let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+            let bluetooth = String::from_utf16_lossy(&path[..end])
+                .to_ascii_lowercase()
+                .contains(BLUETOOTH_HID);
+            Some(Pad {
+                kind,
+                bluetooth,
+                handle,
+                overlapped,
+                buffer: Box::new([0; 128]),
+                pending: false,
+                state: 0,
+            })
         }
-        let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
-        attrs.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
-        let ok = HidD_GetAttributes(probe, &mut attrs) != 0;
-        CloseHandle(probe);
-        let kind = Sony::of(attrs.VendorID, attrs.ProductID).filter(|_| ok)?;
-        let handle = CreateFileW(
-            path.as_ptr(),
-            FILE_GENERIC_READ,
-            share,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            std::ptr::null_mut(),
-        );
-        if handle == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let event = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-        if event.is_null() {
-            CloseHandle(handle);
-            return None;
-        }
-        let mut overlapped: Box<OVERLAPPED> = Box::new(std::mem::zeroed());
-        overlapped.hEvent = event;
-        let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        let bluetooth = String::from_utf16_lossy(&path[..end])
-            .to_ascii_lowercase()
-            .contains(BLUETOOTH_HID);
-        Some(Pad {
-            kind,
-            bluetooth,
-            handle,
-            overlapped,
-            buffer: Box::new([0; 128]),
-            pending: false,
-            state: 0,
-        })
     }
 }
 

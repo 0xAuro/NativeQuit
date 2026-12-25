@@ -8,6 +8,8 @@ static PATH: OnceLock<PathBuf> = OnceLock::new();
 pub fn init_beside_module(module: usize) {
     let _ = PATH.get_or_init(|| {
         let mut buf = [0u16; 1024];
+        // SAFETY: `buf` is a valid writable UTF-16 buffer of length `buf.len()`, and `module` is
+        // the HMODULE recorded at DLL attach (or 0 for the current executable).
         let len = unsafe {
             windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
                 module as *mut std::ffi::c_void,
