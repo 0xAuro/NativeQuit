@@ -12,6 +12,8 @@
 /// slot. `_PLM_QUEUE_SAVEGAME_OPERATION` is not usable here: it reports success but only
 /// fills a buffer in memory.
 pub const REQUEST_SAVE_HASH: u64 = 0xC558_FB94_2845_F764;
+/// `VISE::_IS_MISSION_ACTIVE` (`() -> bool`): verified VISE built-in native.
+pub const IS_MISSION_ACTIVE_HASH: u64 = 0x5649_5345_5354_4F02;
 /// `VISE::_STORY_SAVE_WRITE_COUNT`: story saves the host has seen submitted to storage.
 pub const SAVE_WRITE_COUNT_HASH: u64 = 0x5649_5345_5354_4F04;
 /// `MISC::_IS_SAVE_IN_PROGRESS` (`() -> bool`).
@@ -24,20 +26,39 @@ const RESUME_DELAY_MS: u64 = 350;
 const RESUME_RETRY_MS: u64 = 700;
 const RESUME_MAX_PRESSES: u32 = 4;
 const RESUME_TIMEOUT_MS: u64 = 6_000;
-/// The title refuses an autosave during a mission, among others.
+/// Another save is already in progress: poll once a second up to 8 seconds.
 const REQUEST_RETRY_MS: u64 = 1_000;
 const REQUEST_TIMEOUT_MS: u64 = 8_000;
+/// Game refused the save while no save is in progress: allow one short retry, then fail fast.
+const REFUSED_RETRY_MS: u64 = 400;
+const MAX_REFUSED_RETRIES: u32 = 1;
 const WRITE_TIMEOUT_MS: u64 = 15_000;
-/// The save is counted when it is submitted; this leaves the asynchronous write time to end.
-const SETTLE_MS: u64 = 1_500;
+/// The save is counted when it is submitted; wait at least `SETTLE_MIN_MS` once
+/// `!save_in_progress`, or hold up to `SETTLE_MAX_MS` while `save_in_progress` remains true.
+const SETTLE_MIN_MS: u64 = 600;
+const SETTLE_MAX_MS: u64 = 5_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
-    Resuming { since: u64, presses: u32 },
-    Requesting { since: u64, last_try: Option<u64> },
-    Writing { since: u64, baseline: u64 },
-    Settling { since: u64 },
+    Resuming {
+        since: u64,
+        presses: u32,
+    },
+    Requesting {
+        since: u64,
+        last_try: Option<u64>,
+        retry_delay_ms: u64,
+        refusals: u32,
+    },
+    Writing {
+        since: u64,
+        baseline: u64,
+    },
+    Settling {
+        since: u64,
+        save_in_progress: bool,
+    },
     Quitting,
 }
 
@@ -59,10 +80,12 @@ pub enum FrameAction {
 pub enum SaveAttempt {
     /// Save request was accepted; now wait for `write_count` to advance.
     Accepted,
-    /// Transient refusal (e.g. another save is already in progress); retry until timeout.
-    Retry,
-    /// Saving is natively blocked right now (mission, cutscene, wanted, dead, autosave off);
-    /// fail immediately without retrying.
+    /// Another save is already in progress (`_IS_SAVE_IN_PROGRESS != 0`); retry until 8 s timeout.
+    BusyInProgress,
+    /// The game refused `_REQUEST_SCRIPT_SAVE` while no save is in progress; allow 1 retry at
+    /// `+400 ms` then abort cleanly.
+    Refused,
+    /// Saving is natively blocked right now (active mission, autosave off); fail immediately.
     Blocked,
 }
 
@@ -132,8 +155,12 @@ impl SaveFlow {
                     return FrameAction::Abort;
                 }
             }
-            Phase::Settling { since } => {
-                if now.saturating_sub(since) >= SETTLE_MS {
+            Phase::Settling {
+                since,
+                save_in_progress,
+            } => {
+                let elapsed = now.saturating_sub(since);
+                if (!save_in_progress && elapsed >= SETTLE_MIN_MS) || elapsed >= SETTLE_MAX_MS {
                     self.phase = Phase::Quitting;
                     return FrameAction::Quit;
                 }
@@ -143,22 +170,31 @@ impl SaveFlow {
     }
 
     /// Runs on the script thread, which only happens while the game is not paused.
-    /// `write_count` is `None` when the host cannot tell; `request` asks for the save.
+    /// `write_count` is `None` when the host cannot tell; `request` asks for the save;
+    /// `is_save_in_progress` tracks whether storage flush is still active while settling.
     pub fn on_script_tick(
         &mut self,
         now: u64,
         mut write_count: impl FnMut() -> Option<u64>,
         mut request: impl FnMut() -> SaveAttempt,
+        mut is_save_in_progress: impl FnMut() -> bool,
     ) {
         if let Phase::Resuming { .. } = self.phase {
             self.phase = Phase::Requesting {
                 since: now,
                 last_try: None,
+                retry_delay_ms: REQUEST_RETRY_MS,
+                refusals: 0,
             };
         }
         match self.phase {
-            Phase::Requesting { since, last_try } => {
-                if last_try.is_some_and(|t| now.saturating_sub(t) < REQUEST_RETRY_MS) {
+            Phase::Requesting {
+                since,
+                last_try,
+                retry_delay_ms,
+                refusals,
+            } => {
+                if last_try.is_some_and(|t| now.saturating_sub(t) < retry_delay_ms) {
                     return;
                 }
                 let Some(baseline) = write_count() else {
@@ -172,11 +208,25 @@ impl SaveFlow {
                             baseline,
                         };
                     }
-                    SaveAttempt::Retry => {
+                    SaveAttempt::BusyInProgress => {
                         self.phase = Phase::Requesting {
                             since,
                             last_try: Some(now),
+                            retry_delay_ms: REQUEST_RETRY_MS,
+                            refusals: 0,
                         };
+                    }
+                    SaveAttempt::Refused => {
+                        if refusals >= MAX_REFUSED_RETRIES {
+                            self.abort();
+                        } else {
+                            self.phase = Phase::Requesting {
+                                since,
+                                last_try: Some(now),
+                                retry_delay_ms: REFUSED_RETRY_MS,
+                                refusals: refusals + 1,
+                            };
+                        }
                     }
                     SaveAttempt::Blocked => {
                         self.abort();
@@ -186,7 +236,16 @@ impl SaveFlow {
             Phase::Writing { baseline, .. }
                 if write_count().is_some_and(|count| count > baseline) =>
             {
-                self.phase = Phase::Settling { since: now };
+                self.phase = Phase::Settling {
+                    since: now,
+                    save_in_progress: is_save_in_progress(),
+                };
+            }
+            Phase::Settling {
+                ref mut save_in_progress,
+                ..
+            } => {
+                *save_in_progress = is_save_in_progress();
             }
             _ => {}
         }
@@ -204,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn quits_only_after_the_save_was_written() {
+    fn quits_only_after_the_save_was_written_and_settled() {
         let mut flow = resumed(0);
         assert_eq!(flow.on_frame(100, true), FrameAction::None);
         assert_eq!(
@@ -212,18 +271,40 @@ mod tests {
             FrameAction::LeavePause { attempt: 0 }
         );
         assert_eq!(flow.on_frame(410, true), FrameAction::None);
-        flow.on_script_tick(600, || Some(7), || SaveAttempt::Accepted);
-        flow.on_script_tick(700, || Some(7), || panic!("asked twice"));
+        flow.on_script_tick(600, || Some(7), || SaveAttempt::Accepted, || false);
+        flow.on_script_tick(700, || Some(7), || panic!("asked twice"), || false);
         assert_eq!(flow.on_frame(5_000, false), FrameAction::None);
-        flow.on_script_tick(5_100, || Some(8), || panic!("asked twice"));
+        flow.on_script_tick(5_100, || Some(8), || panic!("asked twice"), || false);
         assert_eq!(flow.on_frame(5_200, false), FrameAction::None);
-        assert_eq!(flow.on_frame(6_700, false), FrameAction::Quit);
-        assert_eq!(flow.on_frame(6_800, false), FrameAction::None);
+        assert_eq!(flow.on_frame(5_699, false), FrameAction::None);
+        assert_eq!(flow.on_frame(5_700, false), FrameAction::Quit);
+        assert_eq!(flow.on_frame(5_800, false), FrameAction::None);
         assert!(flow.is_busy());
     }
 
     #[test]
-    fn a_refused_save_is_retried_then_aborts_cleanly() {
+    fn adaptive_settling_waits_while_save_in_progress_then_quits_at_cap() {
+        let mut flow = resumed(0);
+        flow.on_script_tick(400, || Some(1), || SaveAttempt::Accepted, || true);
+        // Write submitted at t=1000 while storage write is still active.
+        flow.on_script_tick(1_000, || Some(2), || panic!("asked twice"), || true);
+        // Past 600ms minimum, still held while `save_in_progress == true`.
+        assert_eq!(flow.on_frame(1_700, false), FrameAction::None);
+        assert_eq!(flow.on_frame(3_000, false), FrameAction::None);
+        // As soon as `save_in_progress` clears, the next frame quits immediately.
+        flow.on_script_tick(3_100, || Some(2), || panic!("asked twice"), || false);
+        assert_eq!(flow.on_frame(3_110, false), FrameAction::Quit);
+
+        // If `save_in_progress` never clears on a stuck drive, cap at 5000ms.
+        let mut slow = resumed(0);
+        slow.on_script_tick(400, || Some(1), || SaveAttempt::Accepted, || true);
+        slow.on_script_tick(1_000, || Some(2), || panic!("asked twice"), || true);
+        assert_eq!(slow.on_frame(5_999, false), FrameAction::None);
+        assert_eq!(slow.on_frame(6_000, false), FrameAction::Quit);
+    }
+
+    #[test]
+    fn a_busy_in_progress_save_is_retried_for_8s_then_aborts_cleanly() {
         let mut flow = resumed(0);
         let mut asked = 0;
         for now in (500..8_400).step_by(100) {
@@ -232,14 +313,58 @@ mod tests {
                 || Some(1),
                 || {
                     asked += 1;
-                    SaveAttempt::Retry
+                    SaveAttempt::BusyInProgress
                 },
+                || true,
             );
             assert_eq!(flow.on_frame(now, false), FrameAction::None);
         }
         assert_eq!(asked, 8);
         assert_eq!(flow.on_frame(8_500, false), FrameAction::Abort);
         assert!(!flow.is_busy());
+    }
+
+    #[test]
+    fn a_refused_save_retries_once_at_400ms_then_fast_fails() {
+        let mut flow = resumed(0);
+        let mut asked = 0;
+        // First attempt at 350ms is refused; schedules 1 retry at +400ms (750ms).
+        flow.on_script_tick(
+            350,
+            || Some(1),
+            || {
+                asked += 1;
+                SaveAttempt::Refused
+            },
+            || false,
+        );
+        assert_eq!(asked, 1);
+        assert!(flow.is_busy());
+        assert_eq!(flow.on_frame(700, false), FrameAction::None);
+        // Before 400ms retry delay passes, does not re-request.
+        flow.on_script_tick(
+            700,
+            || Some(1),
+            || {
+                asked += 1;
+                SaveAttempt::Refused
+            },
+            || false,
+        );
+        assert_eq!(asked, 1);
+        // At 750ms (+400ms), 2nd refusal aborts immediately (~750ms total).
+        flow.on_script_tick(
+            750,
+            || Some(1),
+            || {
+                asked += 1;
+                SaveAttempt::Refused
+            },
+            || false,
+        );
+        assert_eq!(asked, 2);
+        assert!(!flow.is_busy());
+        assert_eq!(flow.on_frame(760, false), FrameAction::Abort);
     }
 
     #[test]
@@ -253,6 +378,7 @@ mod tests {
                 asked += 1;
                 SaveAttempt::Blocked
             },
+            || false,
         );
         assert_eq!(asked, 1);
         assert!(!flow.is_busy());
@@ -262,9 +388,9 @@ mod tests {
     #[test]
     fn an_accepted_save_that_is_never_written_aborts() {
         let mut flow = resumed(0);
-        flow.on_script_tick(500, || Some(3), || SaveAttempt::Accepted);
+        flow.on_script_tick(500, || Some(3), || SaveAttempt::Accepted, || false);
         for now in (600..15_500).step_by(100) {
-            flow.on_script_tick(now, || Some(3), || SaveAttempt::Accepted);
+            flow.on_script_tick(now, || Some(3), || SaveAttempt::Accepted, || false);
             assert_eq!(flow.on_frame(now, false), FrameAction::None);
         }
         assert_eq!(flow.on_frame(15_500, false), FrameAction::Abort);
@@ -274,7 +400,7 @@ mod tests {
     #[test]
     fn a_host_that_cannot_confirm_a_save_is_not_trusted() {
         let mut flow = resumed(0);
-        flow.on_script_tick(500, || None, || panic!("must not ask"));
+        flow.on_script_tick(500, || None, || panic!("must not ask"), || false);
         assert!(!flow.is_busy());
         assert_eq!(flow.on_frame(510, false), FrameAction::Abort);
     }

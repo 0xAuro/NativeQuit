@@ -717,6 +717,83 @@ fn decode_rle_rgba(src: &[u8]) -> Vec<u8> {
     rgba
 }
 
+unsafe fn acquire_icon_canvas(
+    ctx: *mut c_void,
+    create_fn: CreateCanvasFn,
+    update_fn: UpdateCanvasFn,
+    destroy_canvas: Option<DestroyCanvasFn>,
+    id: IconId,
+) -> (u32, bool, bool) {
+    let ctx_key = ctx as usize;
+    let idx = id as usize;
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.ctx_key != ctx_key {
+        guard.ctx_key = ctx_key;
+        guard.ids = [0; ICON_COUNT];
+        guard.last_used = [0; ICON_COUNT];
+        guard.failed_attempts = [0; ICON_COUNT];
+    }
+    let mut created_now = false;
+    if guard.ids[idx] == 0 && guard.failed_attempts[idx] < MAX_CREATE_RETRIES {
+        let live_count = guard.ids.iter().filter(|&&c| c != 0).count();
+        if live_count >= MAX_LIVE_ICONS {
+            if let Some((evict_idx, _)) = guard
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|&(i, &c)| i != idx && c != 0)
+                .min_by_key(|&(i, _)| guard.last_used[i])
+            {
+                let old_cid = guard.ids[evict_idx];
+                guard.ids[evict_idx] = 0;
+                guard.last_used[evict_idx] = 0;
+                if let Some(destroy_fn) = destroy_canvas {
+                    // SAFETY: `old_cid` was created on `ctx` and evicted by LRU.
+                    unsafe { destroy_fn(ctx, old_cid) };
+                }
+            }
+        }
+        // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
+        let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
+        if new_id != 0 {
+            let rgba = decode_rle_rgba(id.rle());
+            // SAFETY: `rgba` contains `ICON_SIZE * ICON_SIZE * 4` bytes and `new_id` was
+            // allocated on `ctx`.
+            let updated =
+                unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
+            if updated != 0 {
+                guard.ids[idx] = new_id;
+                created_now = true;
+            } else {
+                guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+                if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    crate::log::line_nonblocking(&format!(
+                        "NativeQuit: button icon update_canvas failed (icon={id:?}, cid={new_id})"
+                    ));
+                }
+                if let Some(destroy_fn) = destroy_canvas {
+                    // SAFETY: `new_id` was created on `ctx` and failed upload; destroy it now.
+                    unsafe { destroy_fn(ctx, new_id) };
+                }
+            }
+        } else {
+            guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+            if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                crate::log::line_nonblocking(&format!(
+                    "NativeQuit: button icon create_canvas returned 0 (icon={id:?})"
+                ));
+            }
+        }
+    }
+    if guard.ids[idx] != 0 {
+        guard.use_clock = guard.use_clock.saturating_add(1);
+        guard.last_used[idx] = guard.use_clock;
+    }
+    (guard.ids[idx], created_now, guard.failed_attempts[idx] != 0)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry and RGBA tint"
@@ -743,91 +820,42 @@ pub unsafe fn draw_icon(
         return false;
     };
     let idx = id as usize;
-    let cid = {
-        let mut guard = CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.ctx_key != ctx_key {
-            guard.ctx_key = ctx_key;
-            guard.ids = [0; ICON_COUNT];
-            guard.last_used = [0; ICON_COUNT];
-            guard.failed_attempts = [0; ICON_COUNT];
-        }
-        if guard.ids[idx] == 0 && guard.failed_attempts[idx] < MAX_CREATE_RETRIES {
-            let live_count = guard.ids.iter().filter(|&&c| c != 0).count();
-            if live_count >= MAX_LIVE_ICONS {
-                if let Some((evict_idx, _)) = guard
-                    .ids
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, &c)| i != idx && c != 0)
-                    .min_by_key(|&(i, _)| guard.last_used[i])
-                {
-                    let old_cid = guard.ids[evict_idx];
-                    guard.ids[evict_idx] = 0;
-                    guard.last_used[evict_idx] = 0;
-                    if let Some(destroy_fn) = destroy_canvas {
-                        // SAFETY: `old_cid` was created on `ctx` and evicted by LRU.
-                        unsafe { destroy_fn(ctx, old_cid) };
-                    }
-                }
-            }
-            // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
-            let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
-            if new_id != 0 {
-                let rgba = decode_rle_rgba(id.rle());
-                // SAFETY: `rgba` contains `ICON_SIZE * ICON_SIZE * 4` bytes and `new_id` was
-                // allocated on `ctx`.
-                let updated =
-                    unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
-                if updated != 0 {
-                    guard.ids[idx] = new_id;
-                    guard.failed_attempts[idx] = 0;
-                } else {
-                    guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
-                    if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        crate::log::line(&format!(
-                            "NativeQuit: button icon update_canvas failed (icon={id:?}, cid={new_id})"
-                        ));
-                    }
-                    if let Some(destroy_fn) = destroy_canvas {
-                        // SAFETY: `new_id` was created on `ctx` and failed upload; destroy it now.
-                        unsafe { destroy_fn(ctx, new_id) };
-                    }
-                }
-            } else {
-                guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
-                if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                    crate::log::line(&format!(
-                        "NativeQuit: button icon create_canvas returned 0 (icon={id:?})"
-                    ));
-                }
-            }
-        }
-        if guard.ids[idx] != 0 {
-            guard.use_clock = guard.use_clock.saturating_add(1);
-            guard.last_used[idx] = guard.use_clock;
-        }
-        guard.ids[idx]
-    };
+    // SAFETY: `ctx`, `create_fn`, `update_fn`, and `destroy_canvas` belong to the active callback.
+    let (cid, freshly_created, had_failures) =
+        unsafe { acquire_icon_canvas(ctx, create_fn, update_fn, destroy_canvas, id) };
     if cid == 0 {
         return false;
     }
     let s = size.round();
     // SAFETY: `ctx`, `draw_fn`, and `cid` are valid for the active VISE draw callback.
     if unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
+        if had_failures {
+            let mut guard = CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.ctx_key == ctx_key {
+                guard.failed_attempts[idx] = 0;
+            }
+        }
         true
     } else {
-        // Canvas ID may have been invalidated by an overlay renderer reset; recreate next frame.
+        if let Some(destroy_fn) = destroy_canvas {
+            // SAFETY: `cid` was created on `ctx` and failed to draw; destroy it to avoid leaking slots.
+            unsafe { destroy_fn(ctx, cid) };
+        }
         let mut guard = CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.ctx_key == ctx_key && guard.ids[idx] == cid {
             guard.ids[idx] = 0;
-            guard.failed_attempts[idx] = guard.failed_attempts[idx].saturating_add(1);
+            guard.failed_attempts[idx] = if freshly_created {
+                MAX_CREATE_RETRIES
+            } else {
+                guard.failed_attempts[idx].saturating_add(1)
+            };
         }
         if !FAILURE_LOGGED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            crate::log::line(&format!(
+            crate::log::line_nonblocking(&format!(
                 "NativeQuit: button icon draw_canvas returned 0 (icon={id:?}, cid={cid})"
             ));
         }
@@ -839,6 +867,9 @@ pub unsafe fn draw_icon(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::PoisonError;
+
+    static ICON_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     const ALL_ICONS: [IconId; ICON_COUNT] = [
         IconId::XboxA,
@@ -942,6 +973,10 @@ mod tests {
             }
         };
 
+        let _guard = ICON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
         let ctx1 = 0x1000usize as *mut c_void;
         let ctx2 = 0x2000usize as *mut c_void;
 
@@ -968,5 +1003,109 @@ mod tests {
 
         // Hosts may pass a null opaque draw context pointer; icons must still render.
         assert!(draw_mock(std::ptr::null_mut()));
+        reset();
+    }
+
+    #[test]
+    fn failed_draw_destroys_fresh_canvas_and_trips_breaker_without_leaking() {
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_draw_fail(
+            _: *mut c_void,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            if id != 0 {
+                DESTROYED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _guard = ICON_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        CREATED.store(0, Ordering::Relaxed);
+        DESTROYED.store(0, Ordering::Relaxed);
+        let ctx = 0x3000usize as *mut c_void;
+
+        // SAFETY: mock callbacks never dereference `ctx`.
+        unsafe {
+            assert!(!draw_icon(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                IconId::XboxB,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ));
+            // Second attempt must not recreate because fresh draw failure tripped the retry cap.
+            assert!(!draw_icon(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                IconId::XboxB,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ));
+            assert_eq!(CREATED.load(Ordering::Relaxed), 1);
+            assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
+            // `release_all` resets `failed_attempts` so a future modal open retries cleanly.
+            release_all(ctx, Some(mock_destroy));
+            assert!(!draw_icon(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                IconId::XboxB,
+                0.0,
+                0.0,
+                36.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ));
+        }
+        assert_eq!(CREATED.load(Ordering::Relaxed), 2);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 2);
+        reset();
     }
 }

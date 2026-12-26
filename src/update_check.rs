@@ -23,10 +23,11 @@ extern "system" {
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 use crate::log;
 
@@ -250,21 +251,37 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn fetch_latest_version() -> Option<String> {
-    if MOD_CANCEL.is_aborted() {
-        return None;
-    }
-    let agent = to_wide_null(&format!("NativeQuit/{CURRENT_VERSION}"));
-    // SAFETY: `agent` is NUL-terminated UTF-16 and all WinHTTP handles are owned by RAII guards.
-    let session = WinHttpHandle(unsafe {
-        WinHttpOpen(
+fn open_winhttp_session(agent: &[u16]) -> WinHttpHandle {
+    // SAFETY: `agent` is NUL-terminated UTF-16 and the returned session is owned by `WinHttpHandle`.
+    let handle = unsafe {
+        let h = WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             std::ptr::null(),
             std::ptr::null(),
             0,
-        )
-    });
+        );
+        if h.is_null() {
+            WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        } else {
+            h
+        }
+    };
+    WinHttpHandle(handle)
+}
+
+fn fetch_latest_version() -> Option<String> {
+    if MOD_CANCEL.is_aborted() {
+        return None;
+    }
+    let agent = to_wide_null(&format!("NativeQuit/{CURRENT_VERSION}"));
+    let session = open_winhttp_session(&agent);
     if session.0.is_null() || MOD_CANCEL.is_aborted() {
         return None;
     }
@@ -492,18 +509,35 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn vise_manifest_candidates(plugin_dir: Option<&Path>) -> Vec<PathBuf> {
+fn push_unique_manifest(out: &mut Vec<PathBuf>, dir: &Path) {
+    let candidate = dir.join("vise-bundle.json");
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+fn loaded_vise_core_dir() -> Option<PathBuf> {
+    let name = to_wide_null("vise_core.dll");
+    // SAFETY: `name` is NUL-terminated UTF-16 and `GetModuleHandleW` does not increment refcounts.
+    let h = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if h.is_null() {
+        return None;
+    }
+    crate::module_path_from_handle(h as usize).and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn vise_manifest_candidates(plugin_dir: Option<&Path>, exe_path: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = plugin_dir {
-        if let Some(parent) = dir.parent() {
-            out.push(parent.join("vise-bundle.json"));
+        for anc in dir.ancestors().take(4) {
+            push_unique_manifest(&mut out, anc);
         }
-        out.push(dir.join("vise-bundle.json"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            out.push(parent.join("vise-bundle.json"));
-        }
+    if let Some(core_dir) = loaded_vise_core_dir() {
+        push_unique_manifest(&mut out, &core_dir);
+    }
+    if let Some(parent) = exe_path.and_then(Path::parent) {
+        push_unique_manifest(&mut out, parent);
     }
     out
 }
@@ -636,16 +670,7 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
         return None;
     }
     let agent = to_wide_null(&format!("NativeQuit/{CURRENT_VERSION}"));
-    // SAFETY: `agent` is NUL-terminated UTF-16 and the returned session is owned by `WinHttpHandle`.
-    let session = WinHttpHandle(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        )
-    });
+    let session = open_winhttp_session(&agent);
     if session.0.is_null() || VISE_CANCEL.is_aborted() {
         return None;
     }
@@ -677,10 +702,17 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
         return None;
     }
 
+    let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
     let mut status_code: u32 = 0;
     let mut status_len = size_of::<u32>() as u32;
     // SAFETY: `req.0` is exclusively owned by this thread and `status_code` is a valid output slot.
     let ok_200 = unsafe {
+        WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&raw const disable_redirects).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
         WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0
             && !VISE_CANCEL.is_aborted()
             && WinHttpReceiveResponse(req.0, std::ptr::null_mut()) != 0
@@ -731,7 +763,8 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
         log::line("NativeQuit: VISE version warning disabled (warn_outdated_vise = false)");
         return;
     }
-    let Some((path, json)) = vise_manifest_candidates(plugin_dir)
+    let exe = std::env::current_exe().ok();
+    let Some((path, json)) = vise_manifest_candidates(plugin_dir, exe.as_deref())
         .into_iter()
         .find_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
     else {
@@ -1022,5 +1055,30 @@ mod tests {
             })
         );
         assert_eq!(evaluate_vise_compat("0.9.2", "0.9.1", "0.9.2"), None);
+    }
+
+    #[test]
+    fn vise_manifest_candidates_walk_four_ancestors_for_packages_and_hook_layouts() {
+        let pkg_plugins = std::path::Path::new(r"X:\Host\packages\game-pkg\plugins");
+        let exe = std::path::Path::new(r"X:\Host\bin\runner.exe");
+        let cands = super::vise_manifest_candidates(Some(pkg_plugins), Some(exe));
+        assert!(cands.contains(&std::path::PathBuf::from(
+            r"X:\Host\packages\game-pkg\plugins\vise-bundle.json"
+        )));
+        assert!(cands.contains(&std::path::PathBuf::from(
+            r"X:\Host\packages\game-pkg\vise-bundle.json"
+        )));
+        assert!(cands.contains(&std::path::PathBuf::from(
+            r"X:\Host\packages\vise-bundle.json"
+        )));
+        assert!(cands.contains(&std::path::PathBuf::from(r"X:\Host\vise-bundle.json")));
+        assert!(cands.contains(&std::path::PathBuf::from(r"X:\Host\bin\vise-bundle.json")));
+
+        let hook_plugins = std::path::Path::new(r"X:\Host\VISE-Hook\plugins");
+        let hook_cands = super::vise_manifest_candidates(Some(hook_plugins), None);
+        assert!(hook_cands.contains(&std::path::PathBuf::from(
+            r"X:\Host\VISE-Hook\vise-bundle.json"
+        )));
+        assert!(hook_cands.contains(&std::path::PathBuf::from(r"X:\Host\vise-bundle.json")));
     }
 }
