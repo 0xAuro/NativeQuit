@@ -842,11 +842,209 @@ fn worker_main() {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
     use super::{
-        gameinput_state_to_mask, is_native_input_basename, rva_in_image, should_query_gameinput,
-        FallbackMode, GI_BUTTON_A, GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A,
-        PAD_B, PAD_LEFT, PAD_RIGHT,
+        find_gameinput_create, gameinput_state_to_mask, is_connected, is_native_input_basename,
+        rva_in_image, set_target_image_base, should_query_gameinput, stop, FallbackMode,
+        GameInputGamepadState, GameInputSession, PeImportDescriptor, GI_BUTTON_A, GI_BUTTON_B,
+        GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A, PAD_B, PAD_LEFT, PAD_RIGHT,
     };
+
+    unsafe extern "system" fn dummy_gameinput_create(_out: *mut *mut c_void) -> i32 {
+        -1
+    }
+
+    fn build_fake_pe64(
+        target_fn: *const c_void,
+        by_ordinal: bool,
+        repoint_to_terminator: bool,
+    ) -> Vec<u8> {
+        let mut img = vec![0u8; 0x2000];
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // DOS header
+        write_u16(&mut img, 0x00, 0x5A4D);
+        write_u32(&mut img, 0x3C, 0x80);
+        // PE64 header at 0x80
+        write_u32(&mut img, 0x80, 0x0000_4550);
+        write_u16(&mut img, 0x80 + 0x18, 0x020B);
+        let img_len = img.len() as u32;
+        write_u32(&mut img, 0x80 + 0x50, img_len);
+
+        // Import descriptors at 0x400 (desc[0] = GameInput.dll, desc[1] = empty terminator)
+        let desc_rva = 0x400u32;
+        let term_rva = desc_rva + size_of::<PeImportDescriptor>() as u32;
+        write_u32(
+            &mut img,
+            0x80 + 0x90,
+            if repoint_to_terminator {
+                term_rva
+            } else {
+                desc_rva
+            },
+        );
+
+        let dll_name_rva = 0x500u32;
+        let lookup_rva = 0x600u32;
+        let iat_rva = 0x700u32;
+        let ibn_rva = 0x800u32;
+
+        let desc = PeImportDescriptor {
+            original_first_thunk: lookup_rva,
+            time_date_stamp: 0,
+            forwarder_chain: 0,
+            name: dll_name_rva,
+            first_thunk: iat_rva,
+        };
+        // SAFETY: `PeImportDescriptor` is a plain `#[repr(C)]` struct of `u32` fields.
+        let desc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const desc).cast::<u8>(),
+                size_of::<PeImportDescriptor>(),
+            )
+        };
+        img[desc_rva as usize..desc_rva as usize + desc_bytes.len()].copy_from_slice(desc_bytes);
+
+        let dll_name = b"GameInput.dll\0";
+        img[dll_name_rva as usize..dll_name_rva as usize + dll_name.len()]
+            .copy_from_slice(dll_name);
+
+        let thunk_val = if by_ordinal {
+            (1u64 << 63) | 1u64
+        } else {
+            let fn_name = b"GameInputCreate\0";
+            write_u16(&mut img, ibn_rva as usize, 0);
+            img[ibn_rva as usize + 2..ibn_rva as usize + 2 + fn_name.len()]
+                .copy_from_slice(fn_name);
+            u64::from(ibn_rva)
+        };
+        write_u64(&mut img, lookup_rva as usize, thunk_val);
+        write_u64(&mut img, iat_rva as usize, target_fn as usize as u64);
+        img
+    }
+
+    static FAKE_RELEASES: AtomicU32 = AtomicU32::new(0);
+    static FAKE_HR: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "system" fn fake_release(_self: *mut c_void) -> u32 {
+        FAKE_RELEASES.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[repr(transparent)]
+    struct SyncVtbl<const N: usize>([*const c_void; N]);
+    // SAFETY: test vtable arrays hold only immutable function pointers and nulls.
+    unsafe impl<const N: usize> Sync for SyncVtbl<N> {}
+
+    #[repr(C)]
+    struct FakeCom {
+        vtbl: *const *const c_void,
+    }
+
+    static FAKE_DEV_VTBL: SyncVtbl<3> = SyncVtbl([
+        std::ptr::null(),
+        std::ptr::null(),
+        fake_release as *const c_void,
+    ]);
+    static mut FAKE_DEV: FakeCom = FakeCom {
+        vtbl: (&raw const FAKE_DEV_VTBL).cast::<*const c_void>(),
+    };
+
+    unsafe extern "system" fn fake_get_device(_reading: *mut c_void, out_dev: *mut *mut c_void) {
+        // SAFETY: test-only static COM object pointer.
+        unsafe {
+            *out_dev = (&raw mut FAKE_DEV).cast::<c_void>();
+        }
+    }
+
+    unsafe extern "system" fn fake_get_gamepad_state(
+        _reading: *mut c_void,
+        out_state: *mut GameInputGamepadState,
+    ) -> bool {
+        // SAFETY: test-only writable output pointer supplied by `GameInputSession::poll`.
+        unsafe {
+            *out_state = GameInputGamepadState {
+                buttons: GI_BUTTON_A | GI_BUTTON_DPAD_RIGHT,
+                left_x: -0.8,
+                ..Default::default()
+            };
+        }
+        true
+    }
+
+    static FAKE_READING_VTBL: SyncVtbl<23> = SyncVtbl([
+        std::ptr::null(),
+        std::ptr::null(),
+        fake_release as *const c_void,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        fake_get_device as *const c_void,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        fake_get_gamepad_state as *const c_void,
+    ]);
+    static mut FAKE_READING: FakeCom = FakeCom {
+        vtbl: (&raw const FAKE_READING_VTBL).cast::<*const c_void>(),
+    };
+
+    unsafe extern "system" fn fake_get_current_reading(
+        _input: *mut c_void,
+        _kind: u32,
+        _device: *const c_void,
+        out_reading: *mut *mut c_void,
+    ) -> i32 {
+        let hr = FAKE_HR.load(Ordering::Relaxed);
+        if hr < 0 {
+            return hr;
+        }
+        // SAFETY: test-only static COM object pointer.
+        unsafe {
+            *out_reading = (&raw mut FAKE_READING).cast::<c_void>();
+        }
+        0
+    }
+
+    static FAKE_INPUT_VTBL: SyncVtbl<5> = SyncVtbl([
+        std::ptr::null(),
+        std::ptr::null(),
+        fake_release as *const c_void,
+        std::ptr::null(),
+        fake_get_current_reading as *const c_void,
+    ]);
+    static mut FAKE_INPUT: FakeCom = FakeCom {
+        vtbl: (&raw const FAKE_INPUT_VTBL).cast::<*const c_void>(),
+    };
+
+    unsafe extern "system" fn fake_gameinput_create(out_input: *mut *mut c_void) -> i32 {
+        // SAFETY: test-only static COM object pointer.
+        unsafe {
+            *out_input = (&raw mut FAKE_INPUT).cast::<c_void>();
+        }
+        0
+    }
 
     #[test]
     fn gameinput_buttons_and_stick_map_to_navigation_mask() {
@@ -882,5 +1080,45 @@ mod tests {
         assert!(rva_in_image(0x1000, 0x2000));
         assert!(!rva_in_image(0, 0x2000));
         assert!(!rva_in_image(0x2000, 0x2000));
+    }
+
+    #[test]
+    fn pe64_iat_walker_finds_gameinput_create_forward_and_reverse() {
+        let target = dummy_gameinput_create as *const c_void;
+        for by_ordinal in [true, false] {
+            for repoint in [false, true] {
+                let img = build_fake_pe64(target, by_ordinal, repoint);
+                let found = find_gameinput_create(img.as_ptr() as usize as u64);
+                assert_eq!(found, Some(target));
+            }
+        }
+        assert_eq!(find_gameinput_create(0), None);
+        let bad = vec![0u8; 0x200];
+        assert_eq!(find_gameinput_create(bad.as_ptr() as usize as u64), None);
+    }
+
+    #[test]
+    fn gameinput_session_reads_com_vtable_and_releases_cleanly() {
+        FAKE_RELEASES.store(0, Ordering::Relaxed);
+        FAKE_HR.store(0, Ordering::Relaxed);
+
+        let mut sess = GameInputSession::new();
+        sess.create_fn = Some(fake_gameinput_create as *const c_void);
+        let (mask, connected) = sess.poll();
+        assert!(connected);
+        assert_eq!(mask, PAD_A | PAD_RIGHT | PAD_LEFT);
+
+        // Simulate disconnect error: device is dropped and poll reports disconnected.
+        FAKE_HR.store(-1, Ordering::Relaxed);
+        let (mask2, connected2) = sess.poll();
+        assert!(!connected2);
+        assert_eq!(mask2, 0);
+
+        sess.cleanup();
+        assert!(FAKE_RELEASES.load(Ordering::Relaxed) >= 3);
+
+        set_target_image_base(0);
+        stop(true);
+        assert!(!is_connected());
     }
 }
