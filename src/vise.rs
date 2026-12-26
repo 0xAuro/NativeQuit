@@ -908,6 +908,7 @@ struct ToastBoardEntry {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ToastBoard {
     version: u32,
     _pad: u32,
@@ -1049,6 +1050,16 @@ fn close_toast_board() {
     }
 }
 
+const TOAST_FUTURE_HEARTBEAT_SLOP_MS: u64 = 1_000;
+
+fn sanitize_toast_height(height_px: f32) -> f32 {
+    if height_px.is_finite() {
+        height_px.clamp(40.0, 600.0)
+    } else {
+        85.0
+    }
+}
+
 fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) -> bool {
     if board.version == 0 {
         board.version = 1;
@@ -1056,7 +1067,10 @@ fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) -> bool {
         return false;
     }
     for e in &mut board.entries {
-        if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
+        if e.active != 0
+            && (e.heartbeat_ms > now_ms.saturating_add(TOAST_FUTURE_HEARTBEAT_SLOP_MS)
+                || now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS)
+        {
             e.active = 0;
         }
     }
@@ -1089,7 +1103,7 @@ fn board_try_acquire_in(
             owner_key,
             started_ms: now_ms,
             heartbeat_ms: now_ms,
-            height_px: initial_height,
+            height_px: sanitize_toast_height(initial_height),
             _pad: 0,
         };
         return true;
@@ -1108,10 +1122,11 @@ fn board_target_y_in(
     base_y: f32,
     gap_px: f32,
 ) -> f32 {
+    let clamped_height = sanitize_toast_height(height_px);
     for e in &mut board.entries {
         if e.active != 0 && e.owner_key == owner_key {
             e.heartbeat_ms = now_ms;
-            e.height_px = height_px;
+            e.height_px = clamped_height;
         }
     }
     let mut active = [ToastBoardEntry {
@@ -1136,7 +1151,7 @@ fn board_target_y_in(
         if e.owner_key == owner_key {
             break;
         }
-        y += e.height_px.max(40.0) + gap_px;
+        y += sanitize_toast_height(e.height_px) + gap_px;
     }
     y
 }
@@ -1169,19 +1184,23 @@ fn with_toast_board<R>(
         return ToastBoardResult::Unavailable;
     };
     // SAFETY: `h.mutex` serializes cross-plugin access to the `ToastBoard` shared memory view
-    // `h.board` (sized to `size_of::<ToastBoard>()`), and is always released before returning.
+    // `h.board` (sized to `size_of::<ToastBoard>()`). We snapshot by value via `read_volatile`
+    // and commit back via `write_volatile` instead of holding a Rust `&mut` reference into
+    // process-shared memory, and always release `h.mutex` before returning.
     unsafe {
         let wait = WaitForSingleObject(h.mutex as HANDLE, wait_ms);
         if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
             return ToastBoardResult::Contended;
         }
         let now_ms = GetTickCount64();
-        let board = &mut *(h.board as *mut ToastBoard);
-        if !board_expire_stale(board, now_ms) {
+        let board_ptr = h.board as *mut ToastBoard;
+        let mut board = board_ptr.read_volatile();
+        if !board_expire_stale(&mut board, now_ms) {
             ReleaseMutex(h.mutex as HANDLE);
             return ToastBoardResult::Unavailable;
         }
-        let result = f(board, now_ms);
+        let result = f(&mut board, now_ms);
+        board_ptr.write_volatile(board);
         ReleaseMutex(h.mutex as HANDLE);
         ToastBoardResult::Ok(result)
     }
@@ -1216,7 +1235,9 @@ fn board_update_and_target_y(
 }
 
 fn board_release(owner_key: u64) {
-    let _ = with_toast_board(10, |board, _now| board_release_in(board, owner_key));
+    // Pass `wait_ms = 0` so `ToastActiveState::drop` on Present never stalls waiting on a sibling
+    // plugin's mutex; any un-released slot expires automatically via heartbeat timeout.
+    let _ = with_toast_board(0, |board, _now| board_release_in(board, owner_key));
 }
 
 struct ToastActiveState {
@@ -4293,6 +4314,46 @@ mod toast_board_tests {
         ));
         // Update alert claims the freed slot immediately.
         assert!(board_try_acquire_in(&mut b, 125, 5, TOAST_PRIO_VISE, 100.0));
+    }
+
+    #[test]
+    fn board_sanitizes_heights_and_expires_future_poisoned_heartbeats() {
+        let mut b = empty_board();
+        assert!(board_try_acquire_in(
+            &mut b,
+            5_000,
+            1,
+            TOAST_PRIO_VISE,
+            f32::NAN
+        ));
+        assert!(board_try_acquire_in(
+            &mut b,
+            5_001,
+            2,
+            TOAST_PRIO_MOD,
+            9_999.0
+        ));
+        assert!(board_try_acquire_in(
+            &mut b,
+            5_002,
+            3,
+            TOAST_PRIO_FEATURE,
+            10.0
+        ));
+
+        // Direct shared-memory poisoning: non-finite / huge height and future heartbeat > now + 1000.
+        b.entries[0].height_px = f32::INFINITY;
+        b.entries[1].height_px = 50_000.0;
+        let y3 = board_target_y_in(&mut b, 5_010, 3, 10.0, 100.0, 10.0);
+        // Entry 0 (Inf -> 85.0) + gap (10) + Entry 1 (clamped 600.0) + gap (10) = 100 + 85 + 10 + 600 + 10 = 805.
+        assert!((y3 - 805.0).abs() < 0.01, "expected 805.0, got {y3}");
+
+        // Future heartbeat within +1000ms slop survives; > +1000ms is expired.
+        b.entries[0].heartbeat_ms = 6_000;
+        b.entries[1].heartbeat_ms = 6_001;
+        assert!(board_expire_stale(&mut b, 5_000));
+        assert_eq!(b.entries[0].active, 1);
+        assert_eq!(b.entries[1].active, 0);
     }
 
     #[test]

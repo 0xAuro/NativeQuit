@@ -16,17 +16,95 @@ mod update_check;
 mod vise;
 
 use std::ffi::{c_void, OsString};
+use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
 
 pub use vise::{vise_plugin_init, vise_plugin_shutdown};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
 const MAX_MODULE_PATH_U16: usize = 32_768;
+pub(crate) const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_STATE_FILE_BYTES: usize = 16 * 1024;
 
 static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static RUNTIME_INIT: AtomicBool = AtomicBool::new(false);
+
+/// Reads a UTF-8 file up to `max_bytes`, rejecting oversized files before allocating unbounded memory.
+pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let limit = max_bytes.saturating_add(1) as u64;
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn system_directory_wide() -> Option<Vec<u16>> {
+    // SAFETY: passing null/0 queries the required buffer size including the NUL terminator.
+    let needed = unsafe { GetSystemDirectoryW(std::ptr::null_mut(), 0) } as usize;
+    if needed == 0 || needed > MAX_MODULE_PATH_U16 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed];
+    // SAFETY: `buf` has length `needed` writable UTF-16 code units.
+    let written = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if written == 0 || written >= buf.len() {
+        return None;
+    }
+    buf.truncate(written);
+    Some(buf)
+}
+
+/// Loads a Windows system DLL strictly from System32 using `GetSystemDirectoryW` and
+/// `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, preventing DLL search-order hijacking
+/// from the game or plugin directory.
+pub(crate) fn load_system_dll(name: &str) -> *mut c_void {
+    const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
+    if let Some(mut path) = system_directory_wide() {
+        if !matches!(path.last().copied(), Some(BACKSLASH | SLASH)) {
+            path.push(BACKSLASH);
+        }
+        path.extend(name.encode_utf16());
+        path.push(0);
+        // SAFETY: `path` is NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
+        // dependent DLL resolution to System32.
+        let h = unsafe {
+            LoadLibraryExW(
+                path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+        if !h.is_null() {
+            return h;
+        }
+    }
+    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32` searches
+    // only System32.
+    unsafe {
+        LoadLibraryExW(
+            wide_name.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }
+}
 
 pub(crate) fn module_path_from_handle(module: usize) -> Option<PathBuf> {
     if module == 0 {
@@ -154,5 +232,30 @@ mod tests {
         );
 
         assert_eq!(module_path_from_handle(0), None);
+    }
+
+    #[test]
+    fn load_system_dll_resolves_system32_modules() {
+        assert!(!load_system_dll("winmm.dll").is_null());
+        assert!(load_system_dll("nonexistent_nativequit_probe_12345.dll").is_null());
+    }
+
+    #[test]
+    fn read_bounded_utf8_enforces_size_limit_and_valid_utf8() {
+        let dir = std::env::temp_dir().join(format!("nq_bounded_read_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_path = dir.join("small.txt");
+        let big_path = dir.join("big.txt");
+        let bad_utf8_path = dir.join("bad.bin");
+
+        std::fs::write(&ok_path, "hello").unwrap();
+        std::fs::write(&big_path, vec![b'a'; 33]).unwrap();
+        std::fs::write(&bad_utf8_path, [0xFFu8, 0xFEu8]).unwrap();
+
+        assert_eq!(read_bounded_utf8(&ok_path, 32).unwrap(), "hello");
+        assert!(read_bounded_utf8(&big_path, 32).is_err());
+        assert!(read_bounded_utf8(&bad_utf8_path, 32).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

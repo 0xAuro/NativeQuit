@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
     ExitProcess, GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
 };
@@ -359,19 +359,11 @@ type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 
 fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
     static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
-    // SAFETY: resolves `XInputGetState` from standard Windows XInput DLLs; the function signature
-    // matches `XInputGetStateFn`.
+    // SAFETY: resolves `XInputGetState` strictly from Windows System32 XInput DLLs; the function
+    // signature matches `XInputGetStateFn`.
     *FN.get_or_init(|| unsafe {
-        for dll in [
-            b"C:\\Windows\\System32\\xinput1_4.dll\0".as_slice(),
-            b"xinput1_4.dll\0".as_slice(),
-            b"xinput1_3.dll\0".as_slice(),
-            b"xinput9_1_0.dll\0".as_slice(),
-        ] {
-            let mut h = GetModuleHandleA(dll.as_ptr());
-            if h.is_null() {
-                h = LoadLibraryA(dll.as_ptr());
-            }
+        for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
+            let h = crate::load_system_dll(dll);
             if !h.is_null() {
                 if let Some(p) = GetProcAddress(h, c"XInputGetState".as_ptr().cast()) {
                     return Some(std::mem::transmute::<
@@ -1536,7 +1528,7 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
             .join("NativeQuit")
             .join("audio_restore.txt");
         let _ = AUDIO_RESTORE_PATH.set(path.clone());
-        std::fs::read_to_string(&path)
+        crate::read_bounded_utf8(&path, crate::MAX_STATE_FILE_BYTES)
             .ok()
             .map(|raw| parse_audio_restore_marker(&raw))
     } else {
@@ -1732,7 +1724,7 @@ unsafe fn collect_device_audio_volumes(
     self_pid: u32,
     volumes: &mut Vec<(*mut c_void, f32, bool)>,
 ) {
-    const CLSCTX_ALL: u32 = 0x17;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
     static IID_IAUDIO_SESSION_MANAGER2: Guid = Guid {
         d1: 0x77AA_99A0,
         d2: 0x1BD6,
@@ -1757,7 +1749,7 @@ unsafe fn collect_device_audio_volumes(
         if activate(
             device,
             &raw const IID_IAUDIO_SESSION_MANAGER2,
-            CLSCTX_ALL,
+            CLSCTX_INPROC_SERVER,
             std::ptr::null_mut(),
             &raw mut mgr,
         ) < 0
@@ -1802,7 +1794,7 @@ unsafe fn collect_device_audio_volumes(
 
 unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
     const COINIT_MULTITHREADED: u32 = 0x0;
-    const CLSCTX_ALL: u32 = 0x17;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
     const E_RENDER: u32 = 0;
     const E_CONSOLE: u32 = 0;
     const DEVICE_STATE_ACTIVE: u32 = 0x1;
@@ -1832,7 +1824,7 @@ unsafe fn collect_own_audio_volumes() -> (Vec<(*mut c_void, f32, bool)>, bool) {
         if CoCreateInstance(
             &raw const CLSID_MM_DEVICE_ENUMERATOR,
             std::ptr::null_mut(),
-            CLSCTX_ALL,
+            CLSCTX_INPROC_SERVER,
             &raw const IID_IMM_DEVICE_ENUMERATOR,
             &raw mut enumerator,
         ) >= 0
