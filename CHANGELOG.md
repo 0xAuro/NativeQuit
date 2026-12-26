@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/0xAuro/NativeQuit/compare/v0.4.5...v0.5.0) (2026-12-26)
+
+
+### Features
+
+* Quit Game now asks on a full-screen page in the game's own style, which stays up while your progress is saved ([a8b3702](https://github.com/0xAuro/NativeQuit/commit/a8b3702bc180ba1fd0cfeccdda559cc921089b37))
+* Quit Without Saving now asks for confirmation before closing the game, and No takes you back to the exit screen ([a8b3702](https://github.com/0xAuro/NativeQuit/commit/a8b3702bc180ba1fd0cfeccdda559cc921089b37))
+
+
+### Bug Fixes
+
+* improve Bluetooth PlayStation controller support (including controllers connected mid-session) and overall menu stability ([0058195](https://github.com/0xAuro/NativeQuit/commit/00581952a7de0547fb89b8ef9614a1f78819f313))
+* improve hot-reload and multi-port folder detection, controller fallback input, and startup volume restore ([08d6734](https://github.com/0xAuro/NativeQuit/commit/08d6734dba2eab1912bd0dc886741a156d12dd96))
+* prevent a brief audio blip while closing the game and improve controller responsiveness in the quit menu ([876b54b](https://github.com/0xAuro/NativeQuit/commit/876b54b42ef251b174bcd65abd1a86d9a272c8ac))
+* speed up Save & Quit, fail fast when saving is blocked during a mission, and fix Frame Generation overlay lag for CJK languages ([08d6734](https://github.com/0xAuro/NativeQuit/commit/08d6734dba2eab1912bd0dc886741a156d12dd96))
+
 ## [0.4.5](https://github.com/0xAuro/NativeQuit/compare/v0.4.4...v0.4.5) (2026-12-25)
 
 
