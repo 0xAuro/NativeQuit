@@ -1925,6 +1925,14 @@ fn sync_native_alert() {
     native_alert::sync_words(crate::lang::current(), crate::lang::strings());
 }
 
+const fn should_use_keyboard_backdrop(
+    is_gamepad: bool,
+    hud_drawing: bool,
+    hud_can_close_alert: bool,
+) -> bool {
+    !is_gamepad && hud_drawing && hud_can_close_alert
+}
+
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
     native_alert::drain_pending_close_on_title_thread();
     if should_ignore_pause_select(
@@ -1978,10 +1986,19 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
     }
 
     if native {
+        refresh_input_device_state();
         // Stamp open time before publishing `ALERT` so `on_tick` cannot race and auto-close it.
         LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
+        if should_use_keyboard_backdrop(
+            INPUT_IS_GAMEPAD.load(Ordering::Acquire),
+            is_hud_drawing(),
+            native_alert::hud_can_close_alert(),
+        ) {
+            let over_alert = native_alert::show_backdrop_only(saves, background);
+            open_panel(saves, over_alert, false);
+            return 1;
+        }
         if native_alert::show(saves, background) {
-            refresh_input_device_state();
             return 1;
         }
     }
@@ -5039,5 +5056,13 @@ mod toast_board_tests {
         assert!(!should_restore_alert_on_modal_cancel(false, true, true));
         assert!(!should_restore_alert_on_modal_cancel(true, false, true));
         assert!(!should_restore_alert_on_modal_cancel(true, true, false));
+    }
+
+    #[test]
+    fn keyboard_backdrop_only_for_non_gamepad_with_tls_hud() {
+        assert!(should_use_keyboard_backdrop(false, true, true));
+        assert!(!should_use_keyboard_backdrop(true, true, true));
+        assert!(!should_use_keyboard_backdrop(false, false, true));
+        assert!(!should_use_keyboard_backdrop(false, true, false));
     }
 }

@@ -846,6 +846,34 @@ pub fn show_backdrop_with_text() -> bool {
     shown
 }
 
+/// Shows a buttonless native alert (background picture, heading, and body text only) so a
+/// keyboard/mouse overlay panel can draw matching keyboard icons without console button glyphs.
+/// Title thread only. Returns `false` when the panel should open directly over the Pause Menu.
+pub fn show_backdrop_only(saves: bool, background: u8) -> bool {
+    if !READY.load(Ordering::Acquire) {
+        return false;
+    }
+    close_on_title_thread();
+    let Some(words) = snapshot_words() else {
+        return false;
+    };
+    ALERT_BACKGROUND.store(background, Ordering::Release);
+    let body = if saves {
+        &words.backdrop_body
+    } else {
+        &words.unsaved_body
+    };
+    let Some(alert) = push(words.title, body, Buttons::default(), picture(background)) else {
+        return false;
+    };
+    ALERT_PHASE.store(AlertPhase::Answered as u8, Ordering::Release);
+    ALERT.store(alert, Ordering::Release);
+    log::line(&format!(
+        "NativeQuit: alert: shown buttonless backdrop for keyboard input, saves={saves} background={background}"
+    ));
+    true
+}
+
 /// Restores the 3-button Save & Quit / Cancel / Quit Without Saving alert in place
 /// (pushing it on top before removing the previous alert so the Pause Menu never flashes).
 /// Title thread (or HUD thread verified to carry title TLS) only.
