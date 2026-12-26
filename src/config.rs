@@ -374,7 +374,7 @@ fn write_text_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 }
 
 fn load_file(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::read_bounded_utf8(path, crate::MAX_CONFIG_FILE_BYTES) else {
         return false;
     };
     let cfg = parse_config(&text);
@@ -391,7 +391,7 @@ fn load_file(path: &Path) -> bool {
 pub fn init(path: PathBuf) {
     if !path.exists() {
         let _ = write_text_file_atomic(&path, &default_ini());
-    } else if let Ok(existing) = std::fs::read_to_string(&path) {
+    } else if let Ok(existing) = crate::read_bounded_utf8(&path, crate::MAX_CONFIG_FILE_BYTES) {
         if let Some(synced) = sync_ini_keys(&existing, DEPRECATED_KEYS) {
             if write_text_file_atomic(&path, &synced.text).is_ok() {
                 if !synced.added.is_empty() {
