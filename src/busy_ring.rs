@@ -41,9 +41,10 @@ pub unsafe fn release(ctx: *mut c_void, destroy_canvas: Option<DestroyCanvasFn>)
         let mut guard = CANVAS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .as_mut()
-            .map_or(0, |c| std::mem::replace(&mut c.id, 0))
+        guard.as_mut().map_or(0, |c| {
+            c.failed_attempts = 0;
+            std::mem::replace(&mut c.id, 0)
+        })
     };
     if old_id != 0 {
         if let Some(destroy_fn) = destroy_canvas {
@@ -93,7 +94,9 @@ fn render_into(side: u32, turn: f32, rgba: &mut Vec<u8>) {
     let head_deg = turn * 360.0;
     let at = |i: u32| (i as f32 + 0.5) * texel - BASE_SIZE * 0.5;
     rgba.clear();
-    let needed = (side * side * 4) as usize;
+    let needed = (side as usize)
+        .saturating_mul(side as usize)
+        .saturating_mul(4);
     if rgba.capacity() < needed {
         rgba.reserve(needed - rgba.capacity());
     }
@@ -104,6 +107,52 @@ fn render_into(side: u32, turn: f32, rgba: &mut Vec<u8>) {
             rgba.extend_from_slice(&[shade, shade, shade, (alpha * 255.0).round() as u8]);
         }
     }
+}
+
+unsafe fn ensure_ring_canvas(
+    cache: &mut RingCache,
+    ctx: *mut c_void,
+    create_fn: CreateCanvasFn,
+    destroy_canvas: Option<DestroyCanvasFn>,
+    dim_px: u32,
+) -> Option<bool> {
+    let ctx_key = ctx as usize;
+    if cache.ctx_key != ctx_key {
+        cache.ctx_key = ctx_key;
+        cache.id = 0;
+        cache.side = dim_px;
+        cache.failed_attempts = 0;
+    } else if cache.side != dim_px {
+        if cache.id != 0 {
+            if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `ctx` and `destroy_fn` belong to the active VISE draw callback and
+                // `cache.id` was created on this context.
+                unsafe { destroy_fn(ctx, cache.id) };
+            }
+            cache.id = 0;
+        }
+        cache.side = dim_px;
+        cache.failed_attempts = 0;
+    }
+    if cache.id != 0 {
+        return Some(false);
+    }
+    if cache.failed_attempts >= MAX_CREATE_RETRIES {
+        return None;
+    }
+    // SAFETY: `ctx` and `create_fn` are valid for the active draw callback.
+    let id = unsafe { create_fn(ctx, dim_px, dim_px) };
+    if id == 0 {
+        cache.failed_attempts = cache.failed_attempts.saturating_add(1);
+        if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
+            crate::log::line_nonblocking(&format!(
+                "NativeQuit: busy ring create_canvas returned 0 (side={dim_px})"
+            ));
+        }
+        return None;
+    }
+    cache.id = id;
+    Some(true)
 }
 
 /// Draws the ring in the square at `x`, `y`. Returns `true` when drawn via canvas.
@@ -141,41 +190,12 @@ pub unsafe fn draw(
         rgba: Vec::new(),
         failed_attempts: 0,
     });
-    if cache.ctx_key != ctx_key {
-        cache.ctx_key = ctx_key;
-        cache.id = 0;
-        cache.side = dim_px;
-        cache.failed_attempts = 0;
-    } else if cache.side != dim_px {
-        if cache.id != 0 {
-            if let Some(destroy_fn) = destroy_canvas {
-                // SAFETY: `ctx` and `destroy_fn` are provided by the active VISE draw callback and
-                // `cache.id` was created on this context.
-                unsafe { destroy_fn(ctx, cache.id) };
-            }
-            cache.id = 0;
-        }
-        cache.side = dim_px;
-        cache.failed_attempts = 0;
-    }
-    if cache.id == 0 {
-        if cache.failed_attempts >= MAX_CREATE_RETRIES {
-            return false;
-        }
-        // SAFETY: `ctx` and `create_fn` are valid for the active draw callback.
-        let id = unsafe { create_fn(ctx, dim_px, dim_px) };
-        if id == 0 {
-            cache.failed_attempts = cache.failed_attempts.saturating_add(1);
-            if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
-                crate::log::line(&format!(
-                    "NativeQuit: busy ring create_canvas returned 0 (side={dim_px})"
-                ));
-            }
-            return false;
-        }
-        cache.id = id;
-        cache.failed_attempts = 0;
-    }
+    // SAFETY: `ctx`, `create_fn`, and `destroy_canvas` belong to the active VISE draw callback.
+    let Some(freshly_created) =
+        (unsafe { ensure_ring_canvas(cache, ctx, create_fn, destroy_canvas, dim_px) })
+    else {
+        return false;
+    };
     render_into(
         cache.side,
         (now_ms % TURN_MS) as f32 / TURN_MS as f32,
@@ -202,7 +222,7 @@ pub unsafe fn draw(
         }
         cache.failed_attempts = cache.failed_attempts.saturating_add(1);
         if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
-            crate::log::line("NativeQuit: busy ring update_canvas returned 0");
+            crate::log::line_nonblocking("NativeQuit: busy ring update_canvas returned 0");
         }
         return false;
     }
@@ -221,11 +241,23 @@ pub unsafe fn draw(
             alpha,
         ) != 0
     };
-    if !drawn {
-        cache.id = 0;
-        cache.failed_attempts = cache.failed_attempts.saturating_add(1);
+    if drawn {
+        cache.failed_attempts = 0;
+    } else {
+        let dead_id = std::mem::replace(&mut cache.id, 0);
+        if dead_id != 0 {
+            if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `dead_id` was created on `ctx` and failed draw; destroy it to avoid leaking slots.
+                unsafe { destroy_fn(ctx, dead_id) };
+            }
+        }
+        cache.failed_attempts = if freshly_created {
+            MAX_CREATE_RETRIES
+        } else {
+            cache.failed_attempts.saturating_add(1)
+        };
         if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
-            crate::log::line("NativeQuit: busy ring draw_canvas returned 0");
+            crate::log::line_nonblocking("NativeQuit: busy ring draw_canvas returned 0");
         }
     }
     drawn
@@ -308,6 +340,9 @@ pub unsafe fn draw_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::PoisonError;
+
+    static RING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn render(side: u32, turn: f32) -> Vec<u8> {
         let mut rgba = Vec::new();
@@ -409,6 +444,9 @@ mod tests {
             }
         };
 
+        let _guard = RING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         reset();
         let ctx1 = 0x100usize as *mut c_void;
         let ctx2 = 0x200usize as *mut c_void;
@@ -440,6 +478,102 @@ mod tests {
 
         // Hosts may pass a null opaque draw context pointer; the canvas API must still run.
         assert!(draw_mock(std::ptr::null_mut(), 72.0, 500));
+        reset();
+    }
+
+    #[test]
+    fn failed_draw_destroys_fresh_canvas_and_resets_after_release() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_draw_fail(
+            _: *mut c_void,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            if id != 0 {
+                DESTROYED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _guard = RING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        CREATED.store(0, Ordering::Relaxed);
+        DESTROYED.store(0, Ordering::Relaxed);
+        let ctx = 0x400usize as *mut c_void;
+
+        // SAFETY: mock callbacks never dereference `ctx`.
+        unsafe {
+            assert!(!draw(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                0.0,
+                0.0,
+                44.0,
+                0,
+                1.0,
+            ));
+            // Breaker stays tripped so subsequent frames don't churn canvases.
+            assert!(!draw(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                0.0,
+                0.0,
+                44.0,
+                16,
+                1.0,
+            ));
+            assert_eq!(CREATED.load(Ordering::Relaxed), 1);
+            assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
+            // `release` resets `failed_attempts` so the next modal open retries once cleanly.
+            release(ctx, Some(mock_destroy));
+            assert!(!draw(
+                ctx,
+                Some(mock_create),
+                Some(mock_update),
+                Some(mock_draw_fail),
+                Some(mock_destroy),
+                0.0,
+                0.0,
+                44.0,
+                32,
+                1.0,
+            ));
+        }
+        assert_eq!(CREATED.load(Ordering::Relaxed), 2);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 2);
         reset();
     }
 }
