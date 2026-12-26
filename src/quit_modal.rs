@@ -1256,11 +1256,11 @@ fn try_vise_pause_close() -> bool {
     type GetGameUiApiFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
     type PauseCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
 
-    // SAFETY: resolves `vise_core_get_gameui_api` from `vise_core.dll`, validates the returned
-    // struct size against `VISE_GAMEUI_API_PAUSE_CLOSE_SIZE`, and invokes `pause_close(ctx)` only
-    // when both function pointer and context are non-null.
+    // SAFETY: resolves `vise_core_get_gameui_api` from the loaded VISE core module, validates the
+    // returned struct size against `VISE_GAMEUI_API_PAUSE_CLOSE_SIZE`, and invokes
+    // `pause_close(ctx)` only when both function pointer and context are non-null.
     unsafe {
-        let module = GetModuleHandleA(c"vise_core.dll".as_ptr().cast());
+        let module = crate::native_alert::host_vise_module();
         if module.is_null() {
             return false;
         }

@@ -9,6 +9,7 @@ mod feature_alert;
 mod game_input;
 mod lang;
 mod log;
+mod native_alert;
 mod quit_modal;
 mod save_flow;
 mod sony_hid;
