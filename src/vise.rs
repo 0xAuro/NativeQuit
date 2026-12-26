@@ -50,6 +50,7 @@ use crate::button_icons::{self, IconId};
 use crate::config;
 use crate::feature_alert;
 use crate::log;
+use crate::native_alert::{self, AlertChoice};
 use crate::quit_modal::{
     self, GamepadPoller, KeyboardPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
 };
@@ -282,12 +283,16 @@ impl HudPrewarmState {
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 30;
+/// How often the game's alert is prepared or follows a language change.
+const ALERT_SYNC_TICKS: u32 = 30;
 /// Host API slot of the ABI 1.2 `target_image` entry inside `vise_host_api_v1`.
 const TARGET_IMAGE_OFF: usize = 96;
 /// Host API slots of the ABI 1.4 script fiber entries inside `vise_host_api_v1`.
 const REGISTER_SCRIPT_OFF: usize = 128;
 const UNREGISTER_SCRIPT_OFF: usize = 136;
 const SCRIPT_WAIT_OFF: usize = 144;
+const REGISTER_HOOK_OFF: usize = 216;
+const UNREGISTER_HOOK_OFF: usize = 224;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -873,6 +878,13 @@ static MODAL_SAVES: AtomicBool = AtomicBool::new(false);
 /// after choosing "Save and quit" so it cannot leak into the Pause Menu behind the overlay.
 static SAVE_PENDING_RELEASE_MS: AtomicU64 = AtomicU64::new(0);
 const SAVE_RELEASE_DELAY_MS: u64 = 240;
+/// The question was asked on the game's alert, or not at all: nothing of the panel is drawn on
+/// the way out, only the ring or the fade to black.
+static CLOSING_WITHOUT_PANEL: AtomicBool = AtomicBool::new(false);
+/// How long the save may wait for the game to run under the alert before the alert gives way.
+const ALERT_RESUME_GRACE_MS: u64 = 2_000;
+/// The script thread is stopped, not just late.
+const ALERT_TICK_STOPPED_MS: u64 = 1_000;
 static MODAL_ANIM: Mutex<ModalAnim> = Mutex::new(ModalAnim::Hidden);
 /// When the last save could not be confirmed; the notice about it is on screen since then.
 static SAVE_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1423,12 +1435,16 @@ fn release_pause_page_to_host(restore_focus: bool) {
 }
 
 fn close_modal_now() {
+    // The picture behind the panel has no button: nothing else would take it down.
+    native_alert::close();
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
     release_pause_page_to_host(false);
 }
 
 fn start_modal_close(selected: ModalButton) {
+    // The picture behind the panel, if any.
+    native_alert::close();
     // Keep MODAL_VISIBLE true and hold pause-page ownership until the 160ms fade-out
     // completes so the B/Esc press that closed the prompt is swallowed by `on_pause_command`
     // and cannot leak through to exit the Pause Menu.
@@ -1581,6 +1597,27 @@ fn tick_save_flow() {
     );
 }
 
+fn alert_holds_the_game(saving_ms: u64, last_tick_ms: u64, now_ms: u64) -> bool {
+    saving_ms >= ALERT_RESUME_GRACE_MS
+        && now_ms.saturating_sub(last_tick_ms) >= ALERT_TICK_STOPPED_MS
+}
+
+/// The save needs the game to run. If it stays stopped under the alert, the alert is taken down
+/// and the screen stays black instead.
+fn give_way_if_alert_holds_the_game(now: u64) {
+    if !native_alert::is_open() {
+        return;
+    }
+    let saving_ms = match *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) {
+        ModalAnim::Saving(started) => started.elapsed().as_millis() as u64,
+        _ => return,
+    };
+    if alert_holds_the_game(saving_ms, LAST_TICK_MS.load(Ordering::Relaxed), now) {
+        log::line("NativeQuit: alert: the game does not run under it, going on without");
+        native_alert::close();
+    }
+}
+
 /// Frame side of the save sequence: leaves the Pause Menu and quits once the save is written.
 fn draw_and_update_save() {
     let release_at = SAVE_PENDING_RELEASE_MS.load(Ordering::Acquire);
@@ -1596,6 +1633,7 @@ fn draw_and_update_save() {
     if !flow_active {
         return;
     }
+    give_way_if_alert_holds_the_game(now);
     let action = {
         let mut flow = SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner);
         let act = flow.on_frame(now, is_gameplay_paused());
@@ -1623,6 +1661,8 @@ fn draw_and_update_save() {
         }
         FrameAction::Abort => {
             log::line("NativeQuit: the save could not be confirmed, the game stays open");
+            native_alert::request_close(now);
+            CLOSING_WITHOUT_PANEL.store(false, Ordering::Release);
             quit_modal::set_process_audio_faded(false);
             set_closing_event(false);
             if SAVE_PENDING_RELEASE_MS.swap(0, Ordering::AcqRel) != 0 {
@@ -1693,7 +1733,84 @@ fn initialize_modal_open_input(saves: bool) -> String {
     )
 }
 
-unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i32 {
+fn quit_without_saving() {
+    QUITTING.store(true, Ordering::Release);
+    MODAL_SAVES.store(false, Ordering::Release); // no save to show on the way out
+    set_closing_event(true);
+    MODAL_OPEN.store(false, Ordering::Release);
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
+        started: Instant::now(),
+        selected: ModalButton::Quit,
+    };
+    MODAL_VISIBLE.store(true, Ordering::Release);
+    quit_modal::request_clean_exit();
+}
+
+/// Opens the drawn panel over the Pause Menu, which stops taking input until it closes.
+fn open_panel(saves: bool) {
+    let open_log = initialize_modal_open_input(saves);
+    let active_fn = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
+        guard
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .and_then(|s| Some((s.host, s.pause_entry?, s.set_pause_page_active?)))
+    };
+    if let Some((host, entry, set_active)) = active_fn {
+        let host_ptr_raw = host as *const ViseHostHeader;
+        // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
+        let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
+    }
+    log::line(&open_log);
+}
+
+/// The player's answer on the game's own alert. Called on the Pause Menu thread.
+fn on_alert_choice(choice: AlertChoice) {
+    // The press that answered must not select the row again.
+    LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
+    if native_alert::needs_confirmation(choice, MODAL_SAVES.load(Ordering::Acquire))
+        && is_hud_drawing()
+    {
+        // From here on it is the plain yes/no panel, with its warning about unsaved progress.
+        MODAL_SAVES.store(false, Ordering::Release);
+        open_panel(false);
+        return;
+    }
+    CLOSING_WITHOUT_PANEL.store(choice != AlertChoice::Cancel, Ordering::Release);
+    match choice {
+        AlertChoice::SaveAndQuit => start_save_then_quit(false),
+        AlertChoice::QuitWithoutSaving => quit_without_saving(),
+        AlertChoice::Cancel => {}
+    }
+}
+
+/// Prepares the game's alert as soon as the image is known, and keeps its words in the
+/// current language. Script thread.
+fn sync_native_alert() {
+    let host = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
+        guard.as_ref().and_then(|g| g.as_ref()).map(|s| s.host)
+    };
+    let Some(host) = host else {
+        return;
+    };
+    let host = host as *const ViseHostHeader;
+    // SAFETY: `host` is the active VISE host table.
+    unsafe {
+        native_alert::install(
+            (*host).ctx,
+            host_ptr::<native_alert::RegisterHookFn>(host, REGISTER_HOOK_OFF),
+            on_alert_choice,
+        );
+    }
+    native_alert::sync_words(crate::lang::current(), crate::lang::strings());
+}
+
+unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
     if should_ignore_pause_select(
         QUITTING.load(Ordering::Acquire),
         MODAL_OPEN.load(Ordering::Acquire),
@@ -1713,6 +1830,8 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         }
     }
     let (skip_confirmation, saves) = config::modal_open_flags();
+    let (native, background) = config::native_alert_flags();
+    CLOSING_WITHOUT_PANEL.store(false, Ordering::Release);
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
     SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
@@ -1724,41 +1843,25 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
         save_failed_before,
     ) {
         PauseSelectAction::SaveAndQuit => {
+            if native && is_hud_drawing() && native_alert::show_saving(Some(background)) {
+                CLOSING_WITHOUT_PANEL.store(true, Ordering::Release);
+            }
             start_save_then_quit(false);
             return 1;
         }
         PauseSelectAction::QuitWithoutSaving => {
-            QUITTING.store(true, Ordering::Release);
-            set_closing_event(true);
-            MODAL_OPEN.store(false, Ordering::Release);
-            *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
-                started: Instant::now(),
-                selected: ModalButton::Quit,
-            };
-            MODAL_VISIBLE.store(true, Ordering::Release);
-            quit_modal::request_clean_exit();
+            quit_without_saving();
             return 1;
         }
         PauseSelectAction::ShowModal => {}
     }
 
-    let open_log = initialize_modal_open_input(saves);
-
-    let active_fn = {
-        let guard = SESSION
-            .get()
-            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
-        guard
-            .as_ref()
-            .and_then(|g| g.as_ref())
-            .and_then(|s| s.set_pause_page_active.map(|f| (s.host, f)))
-    };
-    if let Some((host, set_active)) = active_fn {
-        let host_ptr_raw = host as *const ViseHostHeader;
-        // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
-        let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
+    if native && native_alert::show(saves, background) {
+        LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
+        return 1;
     }
-    log::line(&open_log);
+
+    open_panel(saves);
     1
 }
 
@@ -2719,6 +2822,33 @@ unsafe fn render_modal_sheet(
     }
 }
 
+/// The way out after the game's own alert: the ring over the alert while the game saves, or a
+/// fade to black.
+unsafe fn render_closing_without_panel(
+    draw: &DrawView,
+    geom: &ModalGeometry,
+    frame: &ModalAnimFrame,
+    saves: bool,
+) {
+    let after_save = frame.exiting_elapsed.is_some() && saves;
+    let saving = frame.saving_elapsed.is_some() || after_save;
+    let busy_t = match frame.saving_elapsed.or(frame.exiting_elapsed) {
+        Some(_) if after_save => 1.0,
+        Some(elapsed) => ease_out_cubic(elapsed / CLOSING_FADE_S),
+        None => return,
+    };
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    unsafe {
+        if saving && !native_alert::is_open() {
+            // The alert had to give way: keep the running game out of sight.
+            (draw.draw_rect)(
+                draw.ctx, 0.0, 0.0, geom.vw, geom.vh, 0.0, 0.0, 0.0, 1.0, 0.0,
+            );
+        }
+        render_modal_closing_overlay(draw, geom, saving, !saving, busy_t);
+    }
+}
+
 unsafe fn draw_and_update_modal(draw: &DrawView) {
     if !MODAL_VISIBLE.load(Ordering::Acquire) {
         // SAFETY: modal is hidden; free any leftover busy-ring canvas immediately.
@@ -2761,6 +2891,11 @@ unsafe fn draw_and_update_modal(draw: &DrawView) {
         return;
     };
     let saves = MODAL_SAVES.load(Ordering::Acquire);
+    if CLOSING_WITHOUT_PANEL.load(Ordering::Acquire) {
+        // SAFETY: `draw` is the active VISE draw context for this frame.
+        unsafe { render_closing_without_panel(draw, &geom, &frame, saves) };
+        return;
+    }
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         render_modal_sheet(
@@ -3282,6 +3417,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         *slot = Some((draw.ctx as usize, destroy_fn));
     }
     LAST_HUD_MS.store(monotonic_ms(), Ordering::Release);
+    native_alert::on_hud_frame(monotonic_ms());
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
     // SAFETY: `draw` is the validated active VISE draw view for this frame.
     unsafe {
@@ -3829,6 +3965,7 @@ fn try_sync_target_image_from_host(
     let status = unsafe { target_image((*host).ctx, &raw mut info) };
     if status == VISE_OK && info.base_address != 0 {
         crate::game_input::set_target_image_base(info.base_address);
+        native_alert::set_image(info.base_address, info.image_size);
         TARGET_IMAGE_RESOLVED.store(true, Ordering::Release);
         return true;
     }
@@ -3856,6 +3993,7 @@ fn maybe_sync_target_image() {
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now = monotonic_ms();
     LAST_TICK_MS.store(now, Ordering::Relaxed);
+    native_alert::on_script_tick();
     maybe_sync_target_image();
     tick_save_flow();
     if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) && !is_hud_drawing() {
@@ -3873,9 +4011,22 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
         close_modal_now();
     }
+    if should_tick_close_modal(
+        native_alert::is_asking(),
+        QUITTING.load(Ordering::Acquire),
+        false,
+        LAST_OPENED_MS.load(Ordering::Acquire),
+        now,
+    ) {
+        log::line("NativeQuit: alert: the game resumed without an answer");
+        native_alert::close();
+    }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     if ticks >= REGISTER_DELAY_TICKS {
         maybe_sync_language();
+        if ticks.is_multiple_of(ALERT_SYNC_TICKS) {
+            sync_native_alert();
+        }
         if crate::lang::detected().is_some() || ticks >= LANGUAGE_WAIT_TICKS {
             ensure_pause_entry_registered();
         }
@@ -4037,6 +4188,42 @@ pub unsafe extern "C" fn vise_plugin_init(
     VISE_OK
 }
 
+/// Removes every callback of the session from the host.
+fn unregister_session(s: &HostSession) {
+    let host = s.host as *const ViseHostHeader;
+    // SAFETY: `host` and all stored handles come from the session registered in
+    // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
+    unsafe {
+        native_alert::uninstall(
+            (*host).ctx,
+            host_ptr::<native_alert::UnregisterHookFn>(host, UNREGISTER_HOOK_OFF),
+        );
+        if let Some(script) = s.script {
+            if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
+                let _ = unreg((*host).ctx, script);
+            }
+        }
+        if let Some(entry) = s.pause_entry {
+            if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
+                let _ = unreg((*host).ctx, entry);
+            }
+        }
+        if let Some(key) = s.key {
+            if let Some(unreg) = host_ptr::<ViseUnregisterKeyFn>(host, 176) {
+                let _ = unreg((*host).ctx, key);
+            }
+        }
+        if let Some(hud) = s.hud {
+            if let Some(unreg) = host_ptr::<ViseUnregisterHudFn>(host, 160) {
+                let _ = unreg((*host).ctx, hud);
+            }
+        }
+        if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
+            let _ = unreg((*host).ctx, s.tick);
+        }
+    }
+}
+
 /// VISE plugin shutdown entrypoint.
 ///
 /// # Safety
@@ -4052,35 +4239,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
         .get()
         .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take());
     if let Some(s) = session {
-        let host = s.host as *const ViseHostHeader;
-        // SAFETY: `host` and all stored handles come from the session registered in
-        // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
-        unsafe {
-            if let Some(script) = s.script {
-                if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF)
-                {
-                    let _ = unreg((*host).ctx, script);
-                }
-            }
-            if let Some(entry) = s.pause_entry {
-                if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
-                    let _ = unreg((*host).ctx, entry);
-                }
-            }
-            if let Some(key) = s.key {
-                if let Some(unreg) = host_ptr::<ViseUnregisterKeyFn>(host, 176) {
-                    let _ = unreg((*host).ctx, key);
-                }
-            }
-            if let Some(hud) = s.hud {
-                if let Some(unreg) = host_ptr::<ViseUnregisterHudFn>(host, 160) {
-                    let _ = unreg((*host).ctx, hud);
-                }
-            }
-            if let Some(unreg) = host_ptr::<ViseUnregisterTickFn>(host, 32) {
-                let _ = unreg((*host).ctx, s.tick);
-            }
-        }
+        unregister_session(&s);
     }
 
     if join_bg {
@@ -4155,6 +4314,21 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
 #[cfg(test)]
 mod closing_panel_tests {
     use super::*;
+
+    #[test]
+    fn a_panel_closed_by_the_game_takes_its_picture_along() {
+        native_alert::pretend_backdrop();
+        assert!(native_alert::is_open() && !native_alert::is_asking());
+        close_modal_now();
+        assert!(!native_alert::is_open());
+    }
+
+    #[test]
+    fn the_alert_gives_way_only_when_the_game_stays_stopped() {
+        assert!(!alert_holds_the_game(1_999, 0, 10_000));
+        assert!(!alert_holds_the_game(5_000, 9_900, 10_000));
+        assert!(alert_holds_the_game(2_000, 9_000, 10_000));
+    }
 
     #[test]
     fn screen_is_covered_before_the_pause_menu_is_released() {

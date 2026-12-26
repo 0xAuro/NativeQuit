@@ -13,6 +13,13 @@ skip_confirmation = false
 ; Set to false to use the classic two-button YES/NO quit-without-saving prompt.
 save_before_quit = true
 
+; Ask on the game's own full-screen alert instead of the drawn panel.
+; The panel is used whenever the alert is not available. Set to false to always use the panel.
+native_alert = true
+
+; Picture behind the full-screen alert: 1 to 6, or 0 for none.
+alert_background = 2
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; "auto" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.

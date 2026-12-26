@@ -4,7 +4,7 @@
 use crate::lang::Lang;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -12,6 +12,10 @@ static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
 static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
 static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
+static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
+static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
+/// The picture behind most of the game's own alerts.
+const DEFAULT_ALERT_BACKGROUND: u8 = 2;
 
 struct WatchedIni {
     path: PathBuf,
@@ -43,6 +47,17 @@ skip_confirmation = false",
 ; Confirming \"Save and quit\" triggers the game's autosave and closes the game once it finishes.\n\
 ; Set to false to use the classic two-button YES/NO quit-without-saving prompt.\n\
 save_before_quit = true",
+    ),
+    (
+        "native_alert",
+        "; Ask on the game's own full-screen alert instead of the drawn panel.\n\
+; The panel is used whenever the alert is not available. Set to false to always use the panel.\n\
+native_alert = true",
+    ),
+    (
+        "alert_background",
+        "; Picture behind the full-screen alert: 1 to 6, or 0 for none.\n\
+alert_background = 2",
     ),
     (
         "language",
@@ -257,13 +272,15 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "mirrors four independent boolean INI settings"
+    reason = "mirrors five independent boolean INI settings"
 )]
 struct ParsedConfig {
     check_updates: bool,
     warn_outdated_vise: bool,
     skip_confirmation: bool,
     save_before_quit: bool,
+    native_alert: bool,
+    alert_background: u8,
     language: Option<Lang>,
 }
 
@@ -292,6 +309,8 @@ fn parse_config(text: &str) -> ParsedConfig {
         warn_outdated_vise: true,
         skip_confirmation: false,
         save_before_quit: true,
+        native_alert: true,
+        alert_background: DEFAULT_ALERT_BACKGROUND,
         language: None,
     };
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
@@ -315,6 +334,14 @@ fn parse_config(text: &str) -> ParsedConfig {
         } else if key.eq_ignore_ascii_case("save_before_quit") {
             if let Some(b) = parse_bool(v) {
                 cfg.save_before_quit = b;
+            }
+        } else if key.eq_ignore_ascii_case("native_alert") {
+            if let Some(b) = parse_bool(v) {
+                cfg.native_alert = b;
+            }
+        } else if key.eq_ignore_ascii_case("alert_background") {
+            if let Some(n) = v.trim().parse().ok().filter(|n| *n <= 6) {
+                cfg.alert_background = n;
             }
         } else if key.eq_ignore_ascii_case("language") {
             cfg.language = Lang::parse(v);
@@ -355,6 +382,8 @@ fn load_file(path: &Path) -> bool {
     WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
     SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
+    NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
+    ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
     crate::lang::set_pinned(cfg.language);
     true
 }
@@ -386,6 +415,8 @@ pub fn init(path: PathBuf) {
         WARN_OUTDATED_VISE.store(cfg.warn_outdated_vise, Ordering::Relaxed);
         SKIP_CONFIRMATION.store(cfg.skip_confirmation, Ordering::Relaxed);
         SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
+        NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
+        ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
         crate::lang::set_pinned(cfg.language);
     }
     let mtime = file_mtime(&path);
@@ -438,6 +469,14 @@ pub fn modal_open_flags() -> (bool, bool) {
     )
 }
 
+/// Cached `(native_alert, alert_background)`, read on the Pause Menu click path.
+pub fn native_alert_flags() -> (bool, u8) {
+    (
+        NATIVE_ALERT.load(Ordering::Relaxed),
+        ALERT_BACKGROUND.load(Ordering::Relaxed),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{append_missing_keys, default_ini, parse_config, ParsedConfig};
@@ -451,6 +490,19 @@ mod tests {
     }
 
     #[test]
+    fn native_alert_is_on_by_default_and_refuses_unknown_backgrounds() {
+        let cfg = parse_config("");
+        assert!(cfg.native_alert);
+        assert_eq!(cfg.alert_background, 2);
+        let cfg = parse_config("native_alert = false\nalert_background = 0 ; none\n");
+        assert!(!cfg.native_alert);
+        assert_eq!(cfg.alert_background, 0);
+        assert_eq!(parse_config("alert_background = 7").alert_background, 2);
+        assert_eq!(parse_config("alert_background = -1").alert_background, 2);
+        assert_eq!(parse_config("alert_background = blue").alert_background, 2);
+    }
+
+    #[test]
     fn parses_check_updates_and_skip_confirmation_with_defaults() {
         assert_eq!(
             parse_config(""),
@@ -459,6 +511,8 @@ mod tests {
                 warn_outdated_vise: true,
                 skip_confirmation: false,
                 save_before_quit: true,
+                native_alert: true,
+                alert_background: 2,
                 language: None,
             }
         );
@@ -469,6 +523,8 @@ mod tests {
                 warn_outdated_vise: true,
                 skip_confirmation: true,
                 save_before_quit: true,
+                native_alert: true,
+                alert_background: 2,
                 language: None,
             }
         );
@@ -481,6 +537,8 @@ mod tests {
                 warn_outdated_vise: false,
                 skip_confirmation: false,
                 save_before_quit: true,
+                native_alert: true,
+                alert_background: 2,
                 language: None,
             }
         );
@@ -492,7 +550,13 @@ mod tests {
         let (updated, added) = append_missing_keys(old).expect("missing keys should be appended");
         assert_eq!(
             added,
-            vec!["warn_outdated_vise", "save_before_quit", "language"]
+            vec![
+                "warn_outdated_vise",
+                "save_before_quit",
+                "native_alert",
+                "alert_background",
+                "language"
+            ]
         );
         // Existing custom comment and values are preserved, and warn_outdated_vise is inserted
         // in canonical order between check_updates and skip_confirmation.
@@ -533,6 +597,13 @@ skip_confirmation = true
 ; Set to false to use the classic two-button YES/NO quit-without-saving prompt.
 save_before_quit = false
 
+; Ask on the game's own full-screen alert instead of the drawn panel.
+; The panel is used whenever the alert is not available. Set to false to always use the panel.
+native_alert = true
+
+; Picture behind the full-screen alert: 1 to 6, or 0 for none.
+alert_background = 2
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; \"auto\" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.
@@ -553,7 +624,7 @@ language = en
 
     #[test]
     fn handles_utf8_bom_and_trailing_blank_lines() {
-        let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\n\r\n\r\n";
+        let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\nnative_alert = false\r\nalert_background = 0\r\n\r\n\r\n";
         let (updated, added) = append_missing_keys(old).expect("only language should be appended");
         assert_eq!(added, vec!["language"]);
         assert!(updated.starts_with("\u{FEFF}check_updates = false\r\n"));
@@ -616,6 +687,8 @@ language = en
                 warn_outdated_vise: true,
                 skip_confirmation: false,
                 save_before_quit: false,
+                native_alert: true,
+                alert_background: 2,
                 language: None,
             }
         );
@@ -648,7 +721,7 @@ language = en
 
     #[test]
     fn sync_ini_keys_preserves_section_divider_above_anchor_key() {
-        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nlanguage = auto\n";
+        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nnative_alert = true\nalert_background = 2\nlanguage = auto\n";
         let (updated, added) = append_missing_keys(old).expect("check_updates should be inserted");
         assert_eq!(added, vec!["check_updates"]);
         let div_pos = updated.find("; --- General ---").unwrap();

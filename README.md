@@ -71,6 +71,7 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).
 - `save_before_quit = true` in `NativeQuit.ini` (on by default, hot-reloads live) offers **Save and quit** (selected) alongside **Quit without saving** and **Cancel**: use Left/Right or the mouse to switch between **Quit without saving** and **Save and quit**, confirm with the usual button, or press Back/Esc to cancel. Confirming **Save and quit** triggers the game's autosave in the background and closes the game once VISE confirms the save has been written. If the game refuses to save (during a mission, for example), it stays open and says how to leave anyway. Set `save_before_quit = false` to use the classic two-button **YES** / **NO** quit-without-saving prompt. Needs a VISE build with `VISE::_STORY_SAVE_WRITE_COUNT`.
+- `native_alert = true` in `NativeQuit.ini` (on by default, hot-reloads live) asks on the game's own full-screen alert, where each choice has its own button. **Quit without saving** is confirmed on the panel, and the alert stays up while the game saves. The panel alone is used when the alert is not available, for example after a game update. `alert_background` picks the picture behind it (`1` to `6`, `0` for none).
 - Set `language = auto` in `NativeQuit.ini` (default) to follow the language selected in the game, or pin one of `en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr`. The Pause Menu entry, confirmation panel, and startup alerts are translated into all twelve, and all of them follow the language within about ten seconds: the game's language is re-read on a script fiber, and the Pause Menu entry is replaced with a newly registered one when the language changes, because the game owns that label.
 
 > [!IMPORTANT]
@@ -88,6 +89,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
+- Full-screen alert: [Just Quit](https://github.com/clock-worked/just-quit), Extras Menu by Vausito and [VISE](https://github.com/letilav0/VISE) (MIT, see [THIRD-PARTY.txt](THIRD-PARTY.txt)).
 - Button prompt icons: [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0 1.0 Public Domain), adapted via [@thyaguster](https://github.com/thyaguster) (MIT).
 
 ## License
