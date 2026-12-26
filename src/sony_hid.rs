@@ -13,8 +13,9 @@
 //! [`IDLE`] without a call it closes the pads and sleeps. The report layouts are those of Linux's
 //! `hid-playstation` and `hid-sony` drivers.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Mutex;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,15 +27,21 @@ const PAD_A: u16 = 0x1000;
 const PAD_B: u16 = 0x2000;
 
 /// The pad is read while the panel asked for it this recently.
-const IDLE: Duration = Duration::from_secs(1);
+const IDLE_MS: u64 = 1_000;
 
 static LATEST: AtomicU16 = AtomicU16::new(0);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 static REMEMBERED_CONNECTED: AtomicBool = AtomicBool::new(false);
-static WANTED: Mutex<Option<Instant>> = Mutex::new(None);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static WANTED_AT_MS: AtomicU64 = AtomicU64::new(0);
+static WORKER_IDLE: AtomicBool = AtomicBool::new(true);
 static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn mono_ms() -> u64 {
+    (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
 
 /// The buttons of the `PlayStation` pads as `XInput` bits (d-pad, A, B), the left stick folded into
 /// the d-pad; 0 without one. Starts (or restarts after [`stop`]) the reader when needed.
@@ -42,18 +49,26 @@ pub fn buttons() -> u16 {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return 0;
     }
-    *WANTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
-    let mut thread = THREAD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if thread.is_none() && !ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
-        STOP.store(false, Ordering::Release);
-        *thread = std::thread::Builder::new()
-            .name("nativequit-sony-hid".into())
-            .spawn(reader::run)
-            .ok();
+    WANTED_AT_MS.store(mono_ms(), Ordering::Release);
+    if WORKER_IDLE.load(Ordering::Acquire) {
+        let mut thread = THREAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = thread.as_ref() {
+            if WORKER_IDLE.swap(false, Ordering::AcqRel) {
+                handle.thread().unpark();
+            }
+        } else if !ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+            STOP.store(false, Ordering::Release);
+            WORKER_IDLE.store(false, Ordering::Release);
+            *thread = std::thread::Builder::new()
+                .name("nativequit-sony-hid".into())
+                .spawn(reader::run)
+                .ok();
+            if thread.is_none() {
+                WORKER_IDLE.store(true, Ordering::Release);
+            }
+        }
     }
     LATEST.load(Ordering::Acquire)
 }
@@ -63,8 +78,8 @@ pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Acquire) || REMEMBERED_CONNECTED.load(Ordering::Acquire)
 }
 
-/// Stops the reader, clears cached state, and waits for it (plugin shutdown).
-pub fn stop() {
+/// Stops the reader, clears cached state, and optionally joins it (on non-quitting unloads).
+pub fn stop(join: bool) {
     ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
     let handle = THREAD
@@ -72,22 +87,22 @@ pub fn stop() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     if let Some(thread) = handle {
-        let _ = thread.join();
+        thread.thread().unpark();
+        if join {
+            let _ = thread.join();
+        }
     }
     CONNECTED.store(false, Ordering::Release);
     REMEMBERED_CONNECTED.store(false, Ordering::Release);
     LATEST.store(0, Ordering::Release);
-    *WANTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    WANTED_AT_MS.store(0, Ordering::Release);
+    WORKER_IDLE.store(true, Ordering::Release);
     ACTIVE_SHUTDOWN.store(false, Ordering::Release);
 }
 
 fn wanted() -> bool {
-    WANTED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some_and(|at| at.elapsed() <= IDLE)
+    let at = WANTED_AT_MS.load(Ordering::Acquire);
+    at != 0 && mono_ms().saturating_sub(at) <= IDLE_MS
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +180,8 @@ pub fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<u16> {
 
 mod reader {
     use super::{
-        parse, wanted, Duration, Instant, Ordering, Sony, CONNECTED, LATEST, REMEMBERED_CONNECTED,
-        STOP,
+        parse, wanted, Duration, Instant, NonNull, Ordering, Sony, CONNECTED, LATEST,
+        REMEMBERED_CONNECTED, STOP, WORKER_IDLE,
     };
     use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -175,7 +190,8 @@ mod reader {
         SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
     };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-        HidD_GetAttributes, HidD_GetHidGuid, HIDD_ATTRIBUTES,
+        HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData,
+        HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -187,18 +203,25 @@ mod reader {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-    /// Pads are looked for this often while the panel is open and none is found.
+    /// Pads are looked for this often while the panel is open.
     const SCAN: Duration = Duration::from_secs(2);
     /// The Bluetooth HID service's id, in the device path of a pad paired over Bluetooth.
     const BLUETOOTH_HID: &str = "00001124-0000-1000-8000-00805f9b34fb";
+    /// HID Generic Desktop page + Joystick / Gamepad usages.
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_JOYSTICK: u16 = 0x04;
+    const HID_USAGE_GAMEPAD: u16 = 0x05;
 
     struct Pad {
+        path_key: String,
         kind: Sony,
         bluetooth: bool,
         handle: HANDLE,
-        /// Boxed: the system writes into both while a read is pending.
-        overlapped: Box<OVERLAPPED>,
-        buffer: Box<[u8; 128]>,
+        event: HANDLE,
+        /// Raw heap allocations: the Windows kernel concurrently writes into both while an
+        /// overlapped `ReadFile` is pending, so we never hold `&`/`&mut` `Box` references to them.
+        overlapped: NonNull<OVERLAPPED>,
+        buffer: NonNull<[u8; 128]>,
         pending: bool,
         state: u16,
     }
@@ -206,15 +229,15 @@ mod reader {
     impl Pad {
         /// Starts a read. False when the pad is gone.
         fn start(&mut self) -> bool {
-            // SAFETY: the buffer and the OVERLAPPED are boxed and outlive the read (Drop waits
-            // for it after cancelling it); `GetLastError` reads thread-local Win32 error state.
+            // SAFETY: `buffer` and `overlapped` are valid heap allocations owned by `self` and
+            // remain live until `Drop` cancels and waits for any pending overlapped I/O.
             let (ok, err) = unsafe {
                 let ok = ReadFile(
                     self.handle,
-                    self.buffer.as_mut_ptr(),
-                    self.buffer.len() as u32,
+                    self.buffer.as_ptr().cast::<u8>(),
+                    128,
                     std::ptr::null_mut(),
-                    std::ptr::from_mut(&mut *self.overlapped),
+                    self.overlapped.as_ptr(),
                 );
                 (ok, if ok == 0 { GetLastError() } else { 0 })
             };
@@ -231,25 +254,27 @@ mod reader {
                 if !self.pending && !self.start() {
                     return false;
                 }
-                // SAFETY: `hEvent` is a valid manual-reset Win32 event owned by `self`.
-                if unsafe { WaitForSingleObject(self.overlapped.hEvent, 0) } != WAIT_OBJECT_0 {
+                // SAFETY: `event` is a valid manual-reset Win32 event owned directly by `self`.
+                if unsafe { WaitForSingleObject(self.event, 0) } != WAIT_OBJECT_0 {
                     return true;
                 }
                 let mut read = 0u32;
                 self.pending = false;
-                // SAFETY: `handle` and boxed `overlapped` remain live for the completed read.
+                // SAFETY: `handle` and `overlapped` are valid and the I/O has signaled complete.
                 if unsafe {
-                    GetOverlappedResult(
-                        self.handle,
-                        std::ptr::from_ref(&*self.overlapped),
-                        &raw mut read,
-                        0,
-                    )
+                    GetOverlappedResult(self.handle, self.overlapped.as_ptr(), &raw mut read, 0)
                 } == 0
                 {
                     return false;
                 }
-                let report = &self.buffer[..(read as usize).min(self.buffer.len())];
+                // SAFETY: the overlapped `ReadFile` completed above (`pending == false`), so no
+                // concurrent kernel write to `buffer` is active while reading `report`.
+                let report = unsafe {
+                    std::slice::from_raw_parts(
+                        self.buffer.as_ptr().cast::<u8>(),
+                        (read as usize).min(128),
+                    )
+                };
                 if let Some(state) = parse(self.kind, report, self.bluetooth) {
                     self.state = state;
                 }
@@ -260,20 +285,19 @@ mod reader {
 
     impl Drop for Pad {
         fn drop(&mut self) {
-            // SAFETY: a pending read is cancelled and waited for before its buffers are freed.
+            // SAFETY: any pending overlapped read is cancelled and awaited before releasing
+            // Win32 handles and freeing the raw `OVERLAPPED` and `[u8; 128]` allocations.
             unsafe {
                 if self.pending {
-                    CancelIoEx(self.handle, std::ptr::from_ref(&*self.overlapped));
+                    CancelIoEx(self.handle, self.overlapped.as_ptr());
                     let mut read = 0u32;
-                    GetOverlappedResult(
-                        self.handle,
-                        std::ptr::from_ref(&*self.overlapped),
-                        &raw mut read,
-                        1,
-                    );
+                    GetOverlappedResult(self.handle, self.overlapped.as_ptr(), &raw mut read, 1);
+                    self.pending = false;
                 }
                 CloseHandle(self.handle);
-                CloseHandle(self.overlapped.hEvent);
+                CloseHandle(self.event);
+                drop(Box::from_raw(self.overlapped.as_ptr()));
+                drop(Box::from_raw(self.buffer.as_ptr()));
             }
         }
     }
@@ -288,11 +312,17 @@ mod reader {
                 CONNECTED.store(false, Ordering::Release);
                 LATEST.store(0, Ordering::Release);
                 next_scan = None;
-                std::thread::sleep(Duration::from_millis(50));
+                WORKER_IDLE.store(true, Ordering::Release);
+                if !wanted() && !STOP.load(Ordering::Acquire) {
+                    std::thread::park();
+                }
+                WORKER_IDLE.store(false, Ordering::Release);
                 continue;
             }
-            if pads.is_empty() && next_scan.is_none_or(|at| Instant::now() >= at) {
-                pads = scan();
+            if next_scan.is_none_or(|at| Instant::now() >= at) {
+                let existing: Vec<String> = pads.iter().map(|p| p.path_key.clone()).collect();
+                let new_pads = scan(&existing);
+                pads.extend(new_pads);
                 next_scan = Some(Instant::now() + SCAN);
                 REMEMBERED_CONNECTED.store(!pads.is_empty(), Ordering::Release);
                 if !pads.is_empty() && !logged {
@@ -321,11 +351,12 @@ mod reader {
                 Ordering::Release,
             );
             let rest = if pads.is_empty() { 50 } else { 4 };
-            std::thread::sleep(Duration::from_millis(rest));
+            std::thread::park_timeout(Duration::from_millis(rest));
         }
+        WORKER_IDLE.store(true, Ordering::Release);
     }
 
-    fn scan() -> Vec<Pad> {
+    fn scan(already_open: &[String]) -> Vec<Pad> {
         let mut found = Vec::new();
         // SAFETY: SetupAPI calls with structs sized as the API asks; the detail buffer is u64
         // aligned and as large as SetupDiGetDeviceInterfaceDetailW said.
@@ -385,7 +416,12 @@ mod reader {
                 }
                 let len = (size as usize - start) / 2;
                 let path = std::slice::from_raw_parts((*detail).DevicePath.as_ptr(), len);
-                if let Some(pad) = open(path) {
+                let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                let path_key = String::from_utf16_lossy(&path[..end]).to_ascii_lowercase();
+                if already_open.iter().any(|k| k == &path_key) {
+                    continue;
+                }
+                if let Some(pad) = open(path, path_key) {
                     found.push(pad);
                 }
             }
@@ -395,14 +431,14 @@ mod reader {
     }
 
     /// `path`: a NUL-terminated device path.
-    unsafe fn open(path: &[u16]) -> Option<Pad> {
+    unsafe fn open(path: &[u16], path_key: String) -> Option<Pad> {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
         // SAFETY: caller passes a NUL-terminated UTF-16 device path; all Win32 handles opened here
         // are either closed before returning or transferred into the returned `Pad` (which closes
         // them in `Drop`).
         unsafe {
-            // Without access rights first: enough to ask a keyboard or a mouse who it is, which
-            // refuse a read.
+            // Without access rights first: enough to ask VID/PID and HID UsagePage/Usage without
+            // disturbing keyboards, mice, or Sony USB audio/consumer-control interfaces.
             let probe = CreateFileW(
                 path.as_ptr(),
                 0,
@@ -418,8 +454,22 @@ mod reader {
             let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
             attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
             let ok = HidD_GetAttributes(probe, &raw mut attrs) != 0;
+            let is_gamepad = if ok {
+                let mut preparsed = 0isize;
+                if HidD_GetPreparsedData(probe, &raw mut preparsed) != 0 && preparsed != 0 {
+                    let mut caps: HIDP_CAPS = std::mem::zeroed();
+                    let got = HidP_GetCaps(preparsed, &raw mut caps) == HIDP_STATUS_SUCCESS;
+                    HidD_FreePreparsedData(preparsed);
+                    got && caps.UsagePage == HID_USAGE_PAGE_GENERIC
+                        && matches!(caps.Usage, HID_USAGE_GAMEPAD | HID_USAGE_JOYSTICK)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             CloseHandle(probe);
-            let kind = Sony::of(attrs.VendorID, attrs.ProductID).filter(|_| ok)?;
+            let kind = Sony::of(attrs.VendorID, attrs.ProductID).filter(|_| is_gamepad)?;
             let handle = CreateFileW(
                 path.as_ptr(),
                 FILE_GENERIC_READ,
@@ -437,18 +487,19 @@ mod reader {
                 CloseHandle(handle);
                 return None;
             }
-            let mut overlapped: Box<OVERLAPPED> = Box::new(std::mem::zeroed());
-            overlapped.hEvent = event;
-            let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-            let bluetooth = String::from_utf16_lossy(&path[..end])
-                .to_ascii_lowercase()
-                .contains(BLUETOOTH_HID);
+            let mut overlapped_box: Box<OVERLAPPED> = Box::new(std::mem::zeroed());
+            overlapped_box.hEvent = event;
+            let overlapped = Box::into_non_null(overlapped_box);
+            let buffer = Box::into_non_null(Box::new([0u8; 128]));
+            let bluetooth = path_key.contains(BLUETOOTH_HID);
             Some(Pad {
+                path_key,
                 kind,
                 bluetooth,
                 handle,
+                event,
                 overlapped,
-                buffer: Box::new([0; 128]),
+                buffer,
                 pending: false,
                 state: 0,
             })
@@ -520,7 +571,7 @@ mod tests {
     fn stop_clears_cached_state_and_allows_clean_restart() {
         LATEST.store(PAD_A, Ordering::Release);
         CONNECTED.store(true, Ordering::Release);
-        stop();
+        stop(true);
         assert!(!is_connected());
         assert_eq!(LATEST.load(Ordering::Acquire), 0);
         assert!(!ACTIVE_SHUTDOWN.load(Ordering::Acquire));

@@ -24,7 +24,13 @@ const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
 
-const MAX_CACHE_ENTRIES: usize = 64;
+/// Cap live CJK GPU canvases well under VISE's process-wide `kMaxLiveCanvases = 16` limit
+/// so `NativeQuit` coexists cleanly with sibling plugins and VISE Settings.
+const MAX_CACHE_ENTRIES: usize = 6;
+/// Separate CPU-only dimension cache cap (zero GPU canvas cost) for `fit_text_px`/`layout_choices`.
+const MAX_MEASURE_ENTRIES: usize = 64;
+/// Matches VISE's `kMaxLiveCanvasDim = 1024`.
+pub const MAX_CANVAS_DIM: u32 = 1024;
 const PAD_PX: u32 = 2;
 
 #[repr(C)]
@@ -118,8 +124,8 @@ fn font_face_for_lang(lang: Lang) -> &'static str {
 
 fn gdi_weight(vise_weight: i32) -> i32 {
     match vise_weight {
-        1 => FW_BOLD,
-        2 => FW_SEMIBOLD,
+        1 => FW_SEMIBOLD,
+        2 => FW_BOLD,
         _ => FW_NORMAL,
     }
 }
@@ -148,6 +154,53 @@ fn make_font(size_px: u16, weight: i32, face: &str) -> *mut c_void {
     }
 }
 
+/// Measures UTF-16 text on `hdc`, shrinking the selected font proportionally if the text would
+/// exceed VISE's `kMaxLiveCanvasDim = 1024` limit. Returns `(selected_font, prev_font, size)`.
+unsafe fn select_fitted_font(
+    hdc: *mut c_void,
+    utf16: &[u16],
+    len: i32,
+    size_px: u16,
+    weight: i32,
+    face: &str,
+) -> Option<(*mut c_void, *mut c_void, Size)> {
+    let mut font = make_font(size_px, weight, face);
+    if font.is_null() {
+        return None;
+    }
+    let mut sz = Size { cx: 0, cy: 0 };
+    // SAFETY: `hdc` and `font` are valid GDI handles and `utf16` has `len` elements.
+    let (prev_font, mut measured) = unsafe {
+        let prev = SelectObject(hdc, font);
+        let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
+        (prev, ok)
+    };
+    let max_text_w = MAX_CANVAS_DIM.saturating_sub(PAD_PX * 2);
+    if measured != 0 && sz.cx > 0 && (sz.cx as u32) > max_text_w && size_px > 8 {
+        let scaled_px = ((f32::from(size_px) * (max_text_w as f32 / sz.cx as f32)).floor() as u16)
+            .clamp(8, size_px.saturating_sub(1).max(8));
+        let smaller = make_font(scaled_px, weight, face);
+        if !smaller.is_null() {
+            // SAFETY: replaces the temporary font on `hdc`, frees the previous font, and re-measures.
+            unsafe {
+                SelectObject(hdc, smaller);
+                DeleteObject(font);
+                font = smaller;
+                measured = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
+            }
+        }
+    }
+    if measured == 0 || sz.cx <= 0 || sz.cy <= 0 {
+        // SAFETY: restores the original font and frees the temporary font created above.
+        unsafe {
+            SelectObject(hdc, prev_font);
+            DeleteObject(font);
+        }
+        return None;
+    }
+    Some((font, prev_font, sz))
+}
+
 /// Rasterizes `text` into a tightly fitted RGBA8888 white-with-alpha pixel buffer.
 pub fn rasterize_text_rgba(
     text: &str,
@@ -166,31 +219,18 @@ pub fn rasterize_text_rgba(
     if hdc.is_null() {
         return None;
     }
-    let font = make_font(size_px, weight, face);
-    if font.is_null() {
-        // SAFETY: `hdc` was created by `CreateCompatibleDC` above and has no selected custom GDI
-        // objects.
+    // SAFETY: `hdc` is a live memory DC and `utf16` has length `len`.
+    let Some((font, prev_font, sz)) =
+        (unsafe { select_fitted_font(hdc, &utf16, len, size_px, weight, face) })
+    else {
+        // SAFETY: `hdc` has no selected custom objects after `select_fitted_font` cleans up.
         unsafe { DeleteDC(hdc) };
         return None;
-    }
-    let mut sz = Size { cx: 0, cy: 0 };
-    // SAFETY: `hdc` and `font` are valid GDI handles and `utf16` has `len` elements.
-    let (prev_font, measured) = unsafe {
-        let prev = SelectObject(hdc, font);
-        let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
-        (prev, ok)
     };
-    if measured == 0 || sz.cx <= 0 || sz.cy <= 0 {
-        // SAFETY: restores the original font and frees the temporary font and DC created above.
-        unsafe {
-            SelectObject(hdc, prev_font);
-            DeleteObject(font);
-            DeleteDC(hdc);
-        }
-        return None;
-    }
 
-    let w = (sz.cx as u32).saturating_add(PAD_PX * 2).min(2048);
+    let w = (sz.cx as u32)
+        .saturating_add(PAD_PX * 2)
+        .min(MAX_CANVAS_DIM);
     let h = (sz.cy as u32).saturating_add(PAD_PX * 2).min(512);
     let bmi = BitmapInfo {
         header: BitmapInfoHeader {
@@ -293,10 +333,68 @@ struct CanvasCache {
     entries: Vec<CachedCanvas>,
 }
 
+struct DynamicSlot {
+    ctx_key: usize,
+    key: Option<CacheKey>,
+    canvas_id: u32,
+    w: u32,
+    h: u32,
+}
+
+struct MeasuredEntry {
+    key: CacheKey,
+    w: f32,
+    h: f32,
+}
+
 static CACHE: Mutex<CanvasCache> = Mutex::new(CanvasCache {
     ctx_key: 0,
     entries: Vec::new(),
 });
+
+static DYNAMIC_SLOT: Mutex<DynamicSlot> = Mutex::new(DynamicSlot {
+    ctx_key: 0,
+    key: None,
+    canvas_id: 0,
+    w: 0,
+    h: 0,
+});
+
+static MEASURE_CACHE: Mutex<Vec<MeasuredEntry>> = Mutex::new(Vec::new());
+
+/// Destroys all live CJK GPU canvases owned by this module (called on modal/toast close or
+/// shutdown so we return slots to VISE's process-wide 16-canvas pool).
+pub unsafe fn release_all(draw_ctx: *mut c_void, destroy_canvas: Option<DestroyCanvasFn>) {
+    let mut to_destroy = Vec::new();
+    {
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in cache.entries.drain(..) {
+            if entry.canvas_id != 0 {
+                to_destroy.push(entry.canvas_id);
+            }
+        }
+    }
+    {
+        let mut dyn_slot = DYNAMIC_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dyn_slot.canvas_id != 0 {
+            to_destroy.push(dyn_slot.canvas_id);
+            dyn_slot.canvas_id = 0;
+            dyn_slot.key = None;
+            dyn_slot.w = 0;
+            dyn_slot.h = 0;
+        }
+    }
+    if let Some(destroy_fn) = destroy_canvas {
+        for id in to_destroy {
+            // SAFETY: `id` was created on `draw_ctx` and removed from the cache above.
+            unsafe { destroy_fn(draw_ctx, id) };
+        }
+    }
+}
 
 /// Clears cached canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
 pub fn reset() {
@@ -305,9 +403,22 @@ pub fn reset() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.ctx_key = 0;
     cache.entries.clear();
+    let mut dyn_slot = DYNAMIC_SLOT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dyn_slot.ctx_key = 0;
+    dyn_slot.key = None;
+    dyn_slot.canvas_id = 0;
+    dyn_slot.w = 0;
+    dyn_slot.h = 0;
+    MEASURE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
-/// Measures a CJK/non-Latin string using GDI so modal buttons and cards size accurately.
+/// Measures a CJK/non-Latin string using GDI (memoized in a CPU-only dimension cache so
+/// per-frame `fit_text_px`/`layout_choices` calls never re-create GDI DCs/fonts).
 pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     let lang = crate::lang::current();
     let px = size_px.round().clamp(8.0, 256.0) as u16;
@@ -319,6 +430,16 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
                 && e.key.text == text
         }) {
             return (hit.w as f32, hit.h as f32);
+        }
+    }
+    if let Ok(mcache) = MEASURE_CACHE.lock() {
+        if let Some(hit) = mcache.iter().find(|e| {
+            e.key.size_px == px
+                && e.key.weight == weight
+                && e.key.lang == lang.index()
+                && e.key.text == text
+        }) {
+            return (hit.w, hit.h);
         }
     }
     let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -348,13 +469,140 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
         ok
     };
     if ok != 0 && sz.cx > 0 && sz.cy > 0 {
-        (
+        let res = (
             (sz.cx as u32 + PAD_PX * 2) as f32,
             (sz.cy as u32 + PAD_PX * 2) as f32,
-        )
+        );
+        if let Ok(mut mcache) = MEASURE_CACHE.lock() {
+            if mcache.len() >= MAX_MEASURE_ENTRIES {
+                mcache.remove(0);
+            }
+            mcache.push(MeasuredEntry {
+                key: CacheKey {
+                    text: text.to_owned(),
+                    size_px: px,
+                    weight,
+                    lang: lang.index(),
+                },
+                w: res.0,
+                h: res.1,
+            });
+        }
+        res
     } else {
         (0.0, size_px)
     }
+}
+
+/// Draws frequently-changing CJK strings (such as per-second toast countdowns) using a single
+/// dedicated canvas slot so countdown ticks never churn or exhaust the shared LRU cache.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE text draw API parameters alongside canvas FFI function pointers"
+)]
+pub unsafe fn draw_dynamic_text(
+    draw_ctx: *mut c_void,
+    create_canvas: CreateCanvasFn,
+    update_canvas: UpdateCanvasFn,
+    draw_canvas: DrawCanvasFn,
+    destroy_canvas: Option<DestroyCanvasFn>,
+    text: &str,
+    x: f32,
+    y: f32,
+    size_px: f32,
+    weight: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    align: i32,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let lang = crate::lang::current();
+    let px = size_px.round().clamp(8.0, 256.0) as u16;
+    let ctx_key = draw_ctx as usize;
+    let key = CacheKey {
+        text: text.to_owned(),
+        size_px: px,
+        weight,
+        lang: lang.index(),
+    };
+
+    let (canvas_id, w, h) = {
+        let Ok(mut slot) = DYNAMIC_SLOT.lock() else {
+            return false;
+        };
+        if slot.ctx_key != ctx_key {
+            slot.ctx_key = ctx_key;
+            slot.canvas_id = 0;
+            slot.key = None;
+            slot.w = 0;
+            slot.h = 0;
+        }
+        if slot.canvas_id != 0 && slot.key.as_ref() == Some(&key) {
+            (slot.canvas_id, slot.w, slot.h)
+        } else {
+            let Some((w, h, rgba)) =
+                rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))
+            else {
+                return false;
+            };
+            let mut cid = slot.canvas_id;
+            if cid != 0 && (slot.w != w || slot.h != h) {
+                if let Some(destroy_fn) = destroy_canvas {
+                    // SAFETY: `cid` was created on `draw_ctx` and dimensions changed.
+                    unsafe { destroy_fn(draw_ctx, cid) };
+                }
+                cid = 0;
+                slot.canvas_id = 0;
+            }
+            if cid == 0 {
+                // SAFETY: `draw_ctx` and `create_canvas` are valid for this draw callback.
+                cid = unsafe { create_canvas(draw_ctx, w, h) };
+                if cid == 0 {
+                    return false;
+                }
+            }
+            // SAFETY: `rgba` has `w * h * 4` bytes and `cid` is a live canvas on `draw_ctx`.
+            if unsafe { update_canvas(draw_ctx, cid, rgba.as_ptr(), rgba.len(), w * 4) } == 0 {
+                if let Some(destroy_fn) = destroy_canvas {
+                    // SAFETY: `cid` failed upload; release it immediately.
+                    unsafe { destroy_fn(draw_ctx, cid) };
+                }
+                slot.canvas_id = 0;
+                slot.key = None;
+                return false;
+            }
+            slot.canvas_id = cid;
+            slot.key = Some(key);
+            slot.w = w;
+            slot.h = h;
+            (cid, w, h)
+        }
+    };
+
+    let wf = w as f32;
+    let hf = h as f32;
+    let draw_x = match align {
+        1 => (x - wf * 0.5).round(),
+        2 => (x - wf).round(),
+        _ => x.round(),
+    };
+    let draw_y = (y - PAD_PX as f32).round();
+    // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
+    let drawn =
+        unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
+    if !drawn {
+        if let Ok(mut slot) = DYNAMIC_SLOT.lock() {
+            if slot.ctx_key == ctx_key && slot.canvas_id == canvas_id {
+                slot.canvas_id = 0;
+                slot.key = None;
+            }
+        }
+    }
+    drawn
 }
 
 /// Draws `text` via a cached VISE ABI 1.10 RGBA8888 canvas. Returns `true` if drawn.
@@ -397,13 +645,19 @@ pub unsafe fn draw_text(
         cache
             .entries
             .iter()
-            .find(|e| {
+            .position(|e| {
                 e.key.size_px == px
                     && e.key.weight == weight
                     && e.key.lang == lang.index()
                     && e.key.text == text
             })
-            .map(|hit| (hit.canvas_id, hit.w, hit.h))
+            .map(|pos| {
+                // Touch LRU order: move hit to back so active labels are not evicted.
+                let entry = cache.entries.remove(pos);
+                let hit = (entry.canvas_id, entry.w, entry.h);
+                cache.entries.push(entry);
+                hit
+            })
     };
 
     let (canvas_id, w, h) = if let Some(hit) = cached {
@@ -428,6 +682,7 @@ pub unsafe fn draw_text(
             return false;
         }
         let mut evicted_id = 0u32;
+        let mut ctx_changed = false;
         if let Ok(mut cache) = CACHE.lock() {
             if cache.ctx_key == ctx_key {
                 if cache.entries.len() >= MAX_CACHE_ENTRIES {
@@ -446,13 +701,17 @@ pub unsafe fn draw_text(
                 });
             } else {
                 evicted_id = id;
+                ctx_changed = true;
             }
         }
-        if evicted_id != 0 && evicted_id != id {
+        if evicted_id != 0 {
             if let Some(destroy_fn) = destroy_canvas {
-                // SAFETY: `evicted_id` was previously created on `draw_ctx` and evicted from cache.
+                // SAFETY: `evicted_id` was created on `draw_ctx` and evicted or superseded.
                 unsafe { destroy_fn(draw_ctx, evicted_id) };
             }
+        }
+        if ctx_changed {
+            return false;
         }
         (id, w, h)
     };
@@ -466,7 +725,17 @@ pub unsafe fn draw_text(
     };
     let draw_y = (y - PAD_PX as f32).round();
     // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
-    unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 }
+    let drawn =
+        unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
+    if !drawn {
+        // Evict stale canvas ID after a DX12 renderer reset so the next frame re-uploads cleanly.
+        if let Ok(mut cache) = CACHE.lock() {
+            if cache.ctx_key == ctx_key {
+                cache.entries.retain(|e| e.canvas_id != canvas_id);
+            }
+        }
+    }
+    drawn
 }
 
 #[cfg(test)]
@@ -570,5 +839,109 @@ mod tests {
         assert_eq!(LAST_DESTROYED.load(Ordering::Relaxed), 2);
         reset();
         assert!(CACHE.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn long_cjk_lines_clamp_within_1024_px_and_evict_on_draw_reset() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        static NEXT_ID: AtomicU32 = AtomicU32::new(100);
+        static FAIL_DRAW: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_draw(
+            _: *mut c_void,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            i32::from(!FAIL_DRAW.load(Ordering::Relaxed))
+        }
+
+        let long = "保存できませんでした。もう一度お試しいただくか、保存せずに終了してください。"
+            .repeat(3);
+        let (w, h, _) = rasterize_text_rgba(&long, 32, 0, "Yu Gothic UI").expect("rasterize long");
+        assert!(
+            w <= MAX_CANVAS_DIM && h <= 512,
+            "expected <= {MAX_CANVAS_DIM}px width, got {w}x{h}"
+        );
+
+        reset();
+        let ctx = ptr::null_mut();
+        // SAFETY: mock callbacks match VISE ABI signatures and do not dereference `ctx`.
+        unsafe {
+            assert!(draw_text(
+                ctx,
+                mock_create,
+                mock_update,
+                mock_draw,
+                None,
+                "退出",
+                0.0,
+                0.0,
+                20.0,
+                0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0
+            ));
+            FAIL_DRAW.store(true, Ordering::Relaxed);
+            assert!(!draw_text(
+                ctx,
+                mock_create,
+                mock_update,
+                mock_draw,
+                None,
+                "退出",
+                0.0,
+                0.0,
+                20.0,
+                0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0
+            ));
+            // Stale ID was evicted despite `ctx == null`, so next frame recreates and succeeds.
+            FAIL_DRAW.store(false, Ordering::Relaxed);
+            assert!(draw_text(
+                ctx,
+                mock_create,
+                mock_update,
+                mock_draw,
+                None,
+                "退出",
+                0.0,
+                0.0,
+                20.0,
+                0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0
+            ));
+        }
+        assert!(NEXT_ID.load(Ordering::Relaxed) >= 102);
+        reset();
     }
 }

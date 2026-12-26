@@ -35,6 +35,24 @@ const MAX_CREATE_RETRIES: u8 = 8;
 static CANVAS: Mutex<Option<RingCache>> = Mutex::new(None);
 static FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// Destroys the live busy-ring GPU canvas when leaving the saving panel or closing the modal.
+pub unsafe fn release(ctx: *mut c_void, destroy_canvas: Option<DestroyCanvasFn>) {
+    let old_id = {
+        let mut guard = CANVAS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_mut()
+            .map_or(0, |c| std::mem::replace(&mut c.id, 0))
+    };
+    if old_id != 0 {
+        if let Some(destroy_fn) = destroy_canvas {
+            // SAFETY: `old_id` was created on `ctx` and detached from `CANVAS` above.
+            unsafe { destroy_fn(ctx, old_id) };
+        }
+    }
+}
+
 /// Clears the cached canvas handle and scratch buffer on plugin shutdown.
 pub fn reset() {
     *CANVAS
@@ -175,7 +193,13 @@ pub unsafe fn draw(
         ) != 0
     };
     if !updated {
-        cache.id = 0;
+        let dead_id = std::mem::replace(&mut cache.id, 0);
+        if dead_id != 0 {
+            if let Some(destroy_fn) = destroy_canvas {
+                // SAFETY: `dead_id` was created on `ctx` and failed upload; destroy it immediately.
+                unsafe { destroy_fn(ctx, dead_id) };
+            }
+        }
         cache.failed_attempts = cache.failed_attempts.saturating_add(1);
         if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
             crate::log::line("NativeQuit: busy ring update_canvas returned 0");

@@ -420,8 +420,6 @@ pub fn last_gamepad_kind() -> GamepadKind {
 struct Sdl3GamepadApi {
     get_gamepads: unsafe extern "C" fn(*mut i32) -> *mut u32,
     get_gamepad_from_id: unsafe extern "C" fn(u32) -> *mut c_void,
-    open_gamepad: unsafe extern "C" fn(u32) -> *mut c_void,
-    close_gamepad: unsafe extern "C" fn(*mut c_void),
     get_button: unsafe extern "C" fn(*mut c_void, i32) -> bool,
     get_axis: unsafe extern "C" fn(*mut c_void, i32) -> i16,
     get_type: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
@@ -460,8 +458,6 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
                 "SDL_GetGamepadFromID",
                 unsafe extern "C" fn(u32) -> *mut c_void
             ),
-            open_gamepad: sym!("SDL_OpenGamepad", unsafe extern "C" fn(u32) -> *mut c_void),
-            close_gamepad: sym!("SDL_CloseGamepad", unsafe extern "C" fn(*mut c_void)),
             get_button: sym!(
                 "SDL_GetGamepadButton",
                 unsafe extern "C" fn(*mut c_void, i32) -> bool
@@ -477,16 +473,19 @@ fn resolve_sdl3_api() -> Option<&'static Sdl3GamepadApi> {
     Some(API.get_or_init(|| resolved))
 }
 
-/// The SDL3 pads, and whether SDL3 lists any. A host may load SDL3 and still keep pads out of it
-/// (reading `PlayStation` pads from HID itself and having SDL ignore them), so SDL3 being loaded
-/// does not mean it sees the controller.
+static LAST_SDL_ACTIVE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The SDL3 pads already opened by the host, and whether SDL3 lists any.
+/// Never calls `SDL_OpenGamepad`/`SDL_CloseGamepad` on the DX12 Present thread (avoids HID/COM
+/// churn and respects SDL3 main-thread ownership); hosts that keep pads out of SDL3 are covered
+/// by `XInput` and `sony_hid`.
 fn sample_sdl3_mask() -> (u16, bool) {
     let Some(sdl) = resolve_sdl3_api() else {
         return (0, false);
     };
     let mut count = 0i32;
     // SAFETY: `SDL_GetGamepads` returns an SDL-owned `u32` array of length `count` freed via
-    // `SDL_free` below; each opened pad is closed before returning.
+    // `SDL_free` below; we only read already-opened pads via `SDL_GetGamepadFromID`.
     unsafe {
         let ids = (sdl.get_gamepads)(&raw mut count);
         if ids.is_null() || count <= 0 {
@@ -496,18 +495,17 @@ fn sample_sdl3_mask() -> (u16, bool) {
             return (0, false);
         }
         let mut mask = 0u16;
+        let mut any_open = false;
+        let mut active_kind: Option<GamepadKind> = None;
+        let mut fallback_kind: Option<GamepadKind> = None;
+        let last_active = LAST_SDL_ACTIVE_ID.load(Ordering::Relaxed);
         let slice = std::slice::from_raw_parts(ids, count as usize);
-        for (idx, &id) in slice.iter().enumerate() {
-            let existing = (sdl.get_gamepad_from_id)(id);
-            let (pad, owned) = if existing.is_null() {
-                let opened = (sdl.open_gamepad)(id);
-                if opened.is_null() {
-                    continue;
-                }
-                (opened, true)
-            } else {
-                (existing, false)
-            };
+        for &id in slice {
+            let pad = (sdl.get_gamepad_from_id)(id);
+            if pad.is_null() {
+                continue;
+            }
+            any_open = true;
             let mut pad_mask = 0u16;
             if (sdl.get_button)(pad, SDL_BUTTON_DPAD_LEFT)
                 || (sdl.get_axis)(pad, SDL_AXIS_LEFTX) < -STICK_DEADZONE
@@ -526,18 +524,21 @@ fn sample_sdl3_mask() -> (u16, bool) {
                 pad_mask |= XINPUT_B;
             }
             if let Some(get_type) = sdl.get_type {
-                if pad_mask != 0 || idx == 0 {
-                    let kind = GamepadKind::from_sdl_type(get_type(pad));
-                    LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
+                let kind = GamepadKind::from_sdl_type(get_type(pad));
+                if pad_mask != 0 {
+                    LAST_SDL_ACTIVE_ID.store(id, Ordering::Relaxed);
+                    active_kind = Some(kind);
+                } else if id == last_active || fallback_kind.is_none() {
+                    fallback_kind = Some(kind);
                 }
             }
             mask |= pad_mask;
-            if owned {
-                (sdl.close_gamepad)(pad);
-            }
+        }
+        if let Some(kind) = active_kind.or(fallback_kind) {
+            LAST_GAMEPAD_KIND.store(kind as u8, Ordering::Relaxed);
         }
         (sdl.free)(ids.cast::<c_void>());
-        (mask, true)
+        (mask, any_open)
     }
 }
 
@@ -622,6 +623,36 @@ struct CombinedPadSample {
     winmm_connected: bool,
 }
 
+fn any_tracked_key_or_modifier_down() -> bool {
+    // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
+    unsafe {
+        if ((GetAsyncKeyState(i32::from(VK_MENU)) as u16 & 0x8000) != 0)
+            || ((GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000) != 0)
+        {
+            return true;
+        }
+        POLLED_VKS
+            .iter()
+            .any(|&vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+    }
+}
+
+/// Filters `GameInput` fallback output so a host's permanently-connected virtual keyboard-to-pad
+/// device can never inject `Alt+Enter` as Confirm or fire duplicate gamepad navigation while
+/// tracked keyboard keys or `Ctrl`/`Alt` modifiers are held.
+const fn filter_gameinput_fallback(
+    physical_connected: bool,
+    mods_or_kb_active: bool,
+    gi_mask: u16,
+    gi_connected: bool,
+) -> (u16, bool) {
+    if physical_connected || mods_or_kb_active {
+        (0, false)
+    } else {
+        (gi_mask, gi_connected)
+    }
+}
+
 fn sample_combined_mask() -> CombinedPadSample {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     // Always merge live XInput alongside SDL3: empty XInput slots are gated by the 2-second
@@ -635,9 +666,23 @@ fn sample_combined_mask() -> CombinedPadSample {
     } else {
         (0, false)
     };
-    // Non-blocking atomic snapshot from the background GameInput reader (handles Switch Pro,
-    // 8BitDo, Steam Input, and host-bridged pads without stalling the UI/render thread).
-    let (gi_mask, gi_connected) = crate::game_input::buttons();
+    let physical_connected = sdl_connected || xi_connected || sony_connected;
+    let mods_or_kb_active = any_tracked_key_or_modifier_down();
+    // Strict fallback contract: only query the title's `GameInput` bridge when no physical
+    // backend (`SDL3`, `XInput`, `sony_hid`) sees a controller AND no tracked keyboard keys or
+    // `Ctrl`/`Alt` modifiers are held. Prevents host virtual KB-to-gamepad devices from turning
+    // `Alt+Enter` into Quit Confirm, stealing host taps, or flickering KB+M prompts to Xbox.
+    let (raw_gi_mask, raw_gi_connected) = if !physical_connected && !mods_or_kb_active {
+        crate::game_input::buttons()
+    } else {
+        (0, false)
+    };
+    let (gi_mask, gi_connected) = filter_gameinput_fallback(
+        physical_connected,
+        mods_or_kb_active,
+        raw_gi_mask,
+        raw_gi_connected,
+    );
     if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
     } else if (xi_mask != 0 && sdl_mask == 0) || (xi_connected && !sdl_connected && !sony_connected)
@@ -645,10 +690,8 @@ fn sample_combined_mask() -> CombinedPadSample {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     let mut mask = sdl_mask | xi_mask | sony_mask | gi_mask;
-    let primary_connected = sdl_connected || xi_connected || sony_connected || gi_connected;
-    // Only fall back to winmm (polled off-thread by the GameInput worker) when no primary
-    // backend sees a controller, avoiding double-mapping Xbox buttons or blocking the UI thread.
-    let winmm_connected = if primary_connected {
+    // Do not let a virtual `GameInput`-only connection suppress `winmm` fallback.
+    let winmm_connected = if physical_connected {
         false
     } else {
         let (wm_mask, wm_connected) = crate::game_input::winmm_buttons();
@@ -666,8 +709,33 @@ fn sample_combined_mask() -> CombinedPadSample {
 }
 
 static PREWARM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static HELPER_THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Pre-warms `XInput`, SDL3, `GameInput`, and Sony HID handles off the render/UI thread at startup
+fn track_helper_thread(handle: JoinHandle<()>) {
+    let mut guard = HELPER_THREADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|h| !h.is_finished());
+    guard.push(handle);
+}
+
+/// Joins short-lived background helper threads (`nq-audio-fade`, `nq-sdl-start`, `nq-esc-release`)
+/// on non-quitting plugin unloads / hot-reloads before `FreeLibrary`.
+pub fn join_helper_threads(join: bool) {
+    let handles: Vec<JoinHandle<()>> = std::mem::take(
+        &mut *HELPER_THREADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for h in handles {
+        h.thread().unpark();
+        if join {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Pre-warms `XInput`, SDL3, `winmm`, and Sony HID handles off the render/UI thread at startup
 /// so the first time the user opens the Quit Game modal there is zero DLL-load or enumeration hitch.
 pub fn prewarm_input_backends() {
     let mut guard = PREWARM_THREAD
@@ -689,20 +757,19 @@ pub fn prewarm_input_backends() {
 }
 
 /// Runs a one-shot live gamepad probe once the overlay is active (well after hosts have
-/// finished loading `SDL3.dll`) so `SDL3` exports, gamepad handles, and `GamepadKind` are
-/// already cached before the user opens the confirmation modal for the first time.
+/// finished loading `SDL3.dll`) so `SDL3` exports and `GamepadKind` are cached before the
+/// user opens the confirmation modal for the first time.
 pub fn prewarm_live_gamepad() -> (bool, GamepadKind) {
     let (_, sdl_connected) = sample_sdl3_mask();
     let (_, xi_connected) = sample_xinput_mask();
     let sony_connected = crate::sony_hid::is_connected();
-    let gi_connected = crate::game_input::is_connected();
     if sony_connected && !sdl_connected && !xi_connected {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
     } else if xi_connected && !sdl_connected && !sony_connected {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     (
-        sdl_connected || xi_connected || sony_connected || gi_connected,
+        sdl_connected || xi_connected || sony_connected,
         last_gamepad_kind(),
     )
 }
@@ -742,10 +809,11 @@ impl GamepadPoller {
         self.opened_fg = capture_open_external_fg();
         let (fg_own, fg_allowed, _) = modal_input_focus_state(self.opened_fg);
         let sample = sample_combined_mask();
+        // Do not let a host's always-connected virtual `GameInput` keyboard stand-in force
+        // Xbox prompts when the user has no physical controller connected.
         let connected = sample.sdl_connected
             || sample.xi_connected
             || sample.sony_connected
-            || sample.gi_connected
             || sample.winmm_connected;
         self.prev_mask = sample.mask | XINPUT_A;
         self.was_focused = fg_allowed;
@@ -841,6 +909,7 @@ fn scale_client_to_viewport(
 pub struct MouseTracker {
     prev_down: bool,
     last_pos: Option<(f32, f32)>,
+    opened_fg: isize,
 }
 
 impl MouseTracker {
@@ -848,6 +917,7 @@ impl MouseTracker {
         Self {
             prev_down: false,
             last_pos: None,
+            opened_fg: 0,
         }
     }
 
@@ -860,10 +930,19 @@ impl MouseTracker {
     pub fn reset_on_open(&mut self) {
         self.prev_down = true;
         self.last_pos = None;
+        self.opened_fg = capture_open_external_fg();
     }
 
     pub fn poll(&mut self, viewport_w: f32, viewport_h: f32) -> Option<MouseSnapshot> {
-        let Some(hwnd) = foreground_own_window() else {
+        let (own_fg, allowed, _) = modal_input_focus_state(self.opened_fg);
+        let hwnd = if own_fg {
+            foreground_own_window()
+        } else if allowed {
+            find_game_window()
+        } else {
+            None
+        };
+        let Some(hwnd) = hwnd else {
             // Latch `prev_down = true` while unfocused so clicking back into the game window
             // to activate it cannot immediately trigger a modal button or outside-click cancel.
             self.prev_down = true;
@@ -1074,12 +1153,12 @@ fn press_sdl3_start() -> bool {
             let _ = (api.detach)(id);
         }
     };
-    if std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("nq-sdl-start".into())
         .spawn(pulse)
-        .is_err()
     {
-        pulse();
+        Ok(h) => track_helper_thread(h),
+        Err(_) => pulse(),
     }
     true
 }
@@ -1125,12 +1204,12 @@ fn send_escape_key() -> bool {
         // SAFETY: `up` is a single initialized `INPUT` struct of byte size `size`.
         unsafe { SendInput(1, &raw const up, size) };
     };
-    if std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("nq-esc-release".into())
         .spawn(release)
-        .is_err()
     {
-        release();
+        Ok(h) => track_helper_thread(h),
+        Err(_) => release(),
     }
     true
 }
@@ -1237,6 +1316,7 @@ static GAMEPLAY_READY: AtomicBool = AtomicBool::new(false);
 static AUDIO_GEN: AtomicU64 = AtomicU64::new(0);
 static AUDIO_OP_LOCK: Mutex<()> = Mutex::new(());
 static RESTORE_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static SAVED_AUDIO_VOL_CAPTURED: AtomicBool = AtomicBool::new(false);
 static SAVED_AUDIO_VOL_BITS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(f32::to_bits(1.0));
 static AUDIO_RESTORE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -1356,15 +1436,18 @@ fn plan_startup_audio_restore(
     if sessions.is_empty() {
         return Vec::new();
     }
+    // Once all currently active sessions have already been inspected/restored (`prev_seen`),
+    // only react when a new late-created WASAPI session appears so we never fight manual
+    // Volume Mixer changes the user makes during boot.
+    if sessions.len() <= prev_seen {
+        return vec![None; sessions.len()];
+    }
     if let Some(target) = marker {
         let clamped = target.clamp(0.05, 1.0);
         return sessions
             .iter()
             .map(|&(v, _)| (v < clamped - 0.02).then_some(clamped))
             .collect();
-    }
-    if sessions.len() <= prev_seen {
-        return vec![None; sessions.len()];
     }
     let recovery = sessions
         .iter()
@@ -1477,18 +1560,22 @@ pub fn set_process_audio_faded(fade_out: bool) {
         if AUDIO_FADED_BY_US.swap(true, Ordering::AcqRel) {
             return;
         }
+        SAVED_AUDIO_VOL_CAPTURED.store(false, Ordering::Release);
     } else if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
     }
     let gen = AUDIO_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let _ = std::thread::Builder::new()
+    if let Ok(h) = std::thread::Builder::new()
         .name("nq-audio-fade".into())
         .spawn(move || {
             // SAFETY: runs COM/WASAPI session fade on its own dedicated worker thread.
             unsafe {
                 apply_process_audio_fade(fade_out, gen);
             }
-        });
+        })
+    {
+        track_helper_thread(h);
+    }
 }
 
 /// During an active Save & Quit shutdown we leave the process muted at 0% until termination
@@ -1523,6 +1610,9 @@ pub fn shutdown_audio(join_watcher: bool, restore_volume: bool) {
         return;
     }
     let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if !SAVED_AUDIO_VOL_CAPTURED.swap(false, Ordering::AcqRel) {
+        return;
+    }
     let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
     // SAFETY: serialized under `AUDIO_OP_LOCK` and initializes/uninitializes COM locally.
     let _ = unsafe { apply_process_audio_restore(target) };
@@ -1901,6 +1991,7 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                     return;
                 };
                 SAVED_AUDIO_VOL_BITS.store(saved_vol.to_bits(), Ordering::Release);
+                SAVED_AUDIO_VOL_CAPTURED.store(true, Ordering::Release);
                 write_audio_restore_marker(saved_vol);
 
                 let mut audible = Vec::with_capacity(volumes.len());
@@ -1942,7 +2033,7 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
                     }
                 }
                 if step < STEPS {
-                    std::thread::sleep(Duration::from_millis(12));
+                    std::thread::park_timeout(Duration::from_millis(12));
                 }
             }
             for (vol, _) in audible {
@@ -1957,6 +2048,9 @@ unsafe fn apply_process_audio_fade(fade_out: bool, gen: u64) {
     } else {
         let _guard = AUDIO_OP_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         if AUDIO_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        if !SAVED_AUDIO_VOL_CAPTURED.swap(false, Ordering::AcqRel) {
             return;
         }
         let restore = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
@@ -2008,12 +2102,12 @@ fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> 
 
 unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
     let mut win_pid: u32 = 0;
-    // SAFETY: `EnumWindows` passes valid top-level `hwnd` handles; `WM_CLOSE` is only posted to
-    // visible windows belonging to our own PID.
+    // SAFETY: `EnumWindows` passes valid top-level `hwnd` handles; `SC_CLOSE` is only posted to
+    // visible windows belonging to our own PID so all 5 ports drain saves cleanly.
     unsafe {
         GetWindowThreadProcessId(hwnd, &raw mut win_pid);
         if win_pid == pid_param as u32 && IsWindowVisible(hwnd) != 0 {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
         }
     }
     1
@@ -2059,43 +2153,65 @@ unsafe extern "system" fn pick_game_window(hwnd: HWND, search_param: LPARAM) -> 
     1
 }
 
+fn validate_own_game_window(hwnd: HWND, pid: u32) -> Option<i64> {
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: read-only Win32 window queries on `hwnd`.
+    unsafe {
+        if IsWindow(hwnd) == 0
+            || IsWindowVisible(hwnd) == 0
+            || GetAncestor(hwnd, GA_ROOTOWNER) != hwnd
+        {
+            return None;
+        }
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &raw mut win_pid);
+        if win_pid != pid {
+            return None;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &raw mut rect) == 0 {
+            return None;
+        }
+        candidate_window_area(
+            style,
+            ex_style,
+            i64::from(rect.right - rect.left),
+            i64::from(rect.bottom - rect.top),
+        )
+    }
+}
+
 fn find_game_window() -> Option<HWND> {
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
+    let pid = unsafe { GetCurrentProcessId() };
     // Prefer the process's own visible root foreground window first (exact target of Alt+F4),
     // skipping child/tool/overlay windows.
     if let Some(fg) = foreground_own_window() {
-        // SAFETY: `fg` belongs to our process and Win32 window queries are read-only.
-        let fg_area = unsafe {
-            if IsWindowVisible(fg) != 0 && GetAncestor(fg, GA_ROOTOWNER) == fg {
-                let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-                let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
-                let mut rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(fg, &raw mut rect) != 0 {
-                    candidate_window_area(
-                        style,
-                        ex_style,
-                        i64::from(rect.right - rect.left),
-                        i64::from(rect.bottom - rect.top),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(area) = fg_area {
+        if let Some(area) = validate_own_game_window(fg, pid) {
             LAST_GAME_WINDOW.store(fg as isize, Ordering::Relaxed);
             LAST_GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
             return Some(fg);
         }
     }
-    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
-    let pid = unsafe { GetCurrentProcessId() };
+    // Fast path: revalidate our cached game HWND before walking the entire desktop via
+    // `EnumWindows` (prevents 2x per-frame desktop enumerations behind click-through overlays).
+    let cached = LAST_GAME_WINDOW.load(Ordering::Relaxed);
+    if cached != 0 {
+        let hwnd = cached as HWND;
+        if let Some(area) = validate_own_game_window(hwnd, pid) {
+            LAST_GAME_WINDOW_AREA.store(area, Ordering::Relaxed);
+            return Some(hwnd);
+        }
+    }
     let mut search = WindowSearch {
         pid,
         best_hwnd: std::ptr::null_mut(),
@@ -2110,7 +2226,6 @@ fn find_game_window() -> Option<HWND> {
         LAST_GAME_WINDOW_AREA.store(search.best_area, Ordering::Relaxed);
         return Some(search.best_hwnd);
     }
-    let cached = LAST_GAME_WINDOW.load(Ordering::Relaxed);
     // SAFETY: `IsWindow` safely validates whether a cached `HWND` is still valid.
     if cached != 0 && unsafe { IsWindow(cached as HWND) != 0 } {
         return Some(cached as HWND);
@@ -2472,5 +2587,25 @@ mod tests {
         // Audio restores on hot-unload/non-quit shutdown, but stays silent during confirmed quit.
         assert!(should_restore_audio_on_shutdown(false));
         assert!(!should_restore_audio_on_shutdown(true));
+
+        // After initial marker restore succeeded, user lowering Volume Mixer is preserved.
+        assert_eq!(
+            super::plan_startup_audio_restore(Some(0.8), &[(0.3, false)], 1),
+            vec![None]
+        );
+
+        // Virtual GameInput fallback is suppressed when physical pads or keyboard/Alt+Enter are active.
+        assert_eq!(
+            super::filter_gameinput_fallback(false, false, super::XINPUT_A, true),
+            (super::XINPUT_A, true)
+        );
+        assert_eq!(
+            super::filter_gameinput_fallback(true, false, super::XINPUT_A, true),
+            (0, false)
+        );
+        assert_eq!(
+            super::filter_gameinput_fallback(false, true, super::XINPUT_A, true),
+            (0, false)
+        );
     }
 }
