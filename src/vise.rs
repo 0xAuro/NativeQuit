@@ -4,7 +4,7 @@
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -74,7 +74,7 @@ const VISE_KEY_MOD_CTRL: u32 = 1 << 1;
 const VISE_KEY_MOD_ALT: u32 = 1 << 2;
 const VISE_KEY_MOD_REPEAT: u32 = 1 << 3;
 const VISE_FONT_REGULAR: i32 = 0;
-const VISE_FONT_BOLD: i32 = 1;
+const VISE_FONT_BOLD: i32 = 2;
 const VISE_GRADIENT_HORIZONTAL: i32 = 0;
 const VISE_PAUSE_ICON_STOCK: u32 = 2;
 /// Stock Pause Menu "Game" icon index (ABI 1.9 fallback).
@@ -336,13 +336,16 @@ struct ViseDrawApi {
     ctx: *mut c_void,
     viewport_width: f32,
     viewport_height: f32,
-    draw_rect: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
+    draw_rect:
+        Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
     draw_rect_outline:
-        unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    draw_line: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    draw_text:
+        Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    draw_line:
+        Option<unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    draw_text: Option<
         unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, f32, f32, f32, f32, i32),
-    measure_text: unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32),
+    >,
+    measure_text: Option<unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32)>,
     draw_text_px: Option<
         unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, i32, f32, f32, f32, f32, i32),
     >,
@@ -358,14 +361,165 @@ struct ViseDrawApi {
     destroy_canvas: Option<button_icons::DestroyCanvasFn>,
 }
 
+type DrawRectFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+type DrawRectOutlineFn =
+    unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+type DrawTextFn =
+    unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, f32, f32, f32, f32, i32);
+type MeasureTextFn = unsafe extern "C" fn(*mut c_void, ViseStrView, f32, *mut f32, *mut f32);
+type DrawTextPxFn =
+    unsafe extern "C" fn(*mut c_void, f32, f32, ViseStrView, f32, i32, f32, f32, f32, f32, i32);
+type MeasureTextPxFn = unsafe extern "C" fn(*mut c_void, ViseStrView, f32, i32, *mut f32, *mut f32);
+type PushClipRectFn = unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32);
+type PopClipRectFn = unsafe extern "C" fn(*mut c_void);
+
+/// Size-checked view copied from `*const ViseDrawApi` without creating an oversized `&ViseDrawApi`
+/// reference over smaller ABI 1.4-1.9 host stack structs.
+#[derive(Clone, Copy)]
+struct DrawView {
+    size: usize,
+    ctx: *mut c_void,
+    viewport_width: f32,
+    viewport_height: f32,
+    draw_rect: DrawRectFn,
+    draw_rect_outline: DrawRectOutlineFn,
+    draw_text: DrawTextFn,
+    measure_text: MeasureTextFn,
+    draw_text_px: Option<DrawTextPxFn>,
+    measure_text_px: Option<MeasureTextPxFn>,
+    draw_rect_gradient: Option<ViseDrawRectGradientFn>,
+    push_clip_rect: Option<PushClipRectFn>,
+    pop_clip_rect: Option<PopClipRectFn>,
+    create_canvas: Option<button_icons::CreateCanvasFn>,
+    update_canvas: Option<button_icons::UpdateCanvasFn>,
+    draw_canvas: Option<button_icons::DrawCanvasFn>,
+    destroy_canvas: Option<button_icons::DestroyCanvasFn>,
+}
+
+impl DrawView {
+    unsafe fn read_opt<T: Copy>(raw: *const ViseDrawApi, size: usize, offset: usize) -> Option<T> {
+        if size < offset + size_of::<Option<T>>() {
+            return None;
+        }
+        // SAFETY: caller guarantees `raw` points to at least `size` readable bytes.
+        unsafe {
+            raw.cast::<u8>()
+                .add(offset)
+                .cast::<Option<T>>()
+                .read_unaligned()
+        }
+    }
+
+    unsafe fn from_raw(raw: *const ViseDrawApi) -> Option<Self> {
+        if raw.is_null() {
+            return None;
+        }
+        let base_min = std::mem::offset_of!(ViseDrawApi, measure_text) + size_of::<usize>();
+        // SAFETY: VISE guarantees `raw` begins with the `u32 size` field.
+        let size = unsafe { raw.cast::<u32>().read_unaligned() as usize };
+        if size < base_min {
+            return None;
+        }
+        // SAFETY: `size >= base_min` covers all base ABI 1.4 fields up through `measure_text`.
+        let (ctx, viewport_width, viewport_height) = unsafe {
+            let base = raw.cast::<u8>();
+            let ctx = base
+                .add(std::mem::offset_of!(ViseDrawApi, ctx))
+                .cast::<*mut c_void>()
+                .read_unaligned();
+            let vw = base
+                .add(std::mem::offset_of!(ViseDrawApi, viewport_width))
+                .cast::<f32>()
+                .read_unaligned();
+            let vh = base
+                .add(std::mem::offset_of!(ViseDrawApi, viewport_height))
+                .cast::<f32>()
+                .read_unaligned();
+            (ctx, vw, vh)
+        };
+        // SAFETY: each optional slot is bounds-checked against `size` by `read_opt`.
+        unsafe {
+            let draw_rect =
+                Self::read_opt(raw, size, std::mem::offset_of!(ViseDrawApi, draw_rect))?;
+            let draw_rect_outline = Self::read_opt(
+                raw,
+                size,
+                std::mem::offset_of!(ViseDrawApi, draw_rect_outline),
+            )?;
+            let draw_text =
+                Self::read_opt(raw, size, std::mem::offset_of!(ViseDrawApi, draw_text))?;
+            let measure_text =
+                Self::read_opt(raw, size, std::mem::offset_of!(ViseDrawApi, measure_text))?;
+            Some(Self {
+                size,
+                ctx,
+                viewport_width,
+                viewport_height,
+                draw_rect,
+                draw_rect_outline,
+                draw_text,
+                measure_text,
+                draw_text_px: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, draw_text_px),
+                ),
+                measure_text_px: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, measure_text_px),
+                ),
+                draw_rect_gradient: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, draw_rect_gradient),
+                ),
+                push_clip_rect: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, push_clip_rect),
+                ),
+                pop_clip_rect: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, pop_clip_rect),
+                ),
+                create_canvas: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, create_canvas),
+                ),
+                update_canvas: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, update_canvas),
+                ),
+                draw_canvas: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, draw_canvas),
+                ),
+                destroy_canvas: Self::read_opt(
+                    raw,
+                    size,
+                    std::mem::offset_of!(ViseDrawApi, destroy_canvas),
+                ),
+            })
+        }
+    }
+}
+
 static INPUT_IS_GAMEPAD: AtomicBool = AtomicBool::new(false);
 static INPUT_DEVICE_INIT: AtomicBool = AtomicBool::new(false);
 static LAST_KB_INPUT_MS: AtomicU64 = AtomicU64::new(0);
 static CANVAS_ABI_WARN_LOGGED: AtomicBool = AtomicBool::new(false);
+static HOST_ABI_MINOR: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+static LAST_CANVAS_DESTROY: Mutex<Option<(usize, button_icons::DestroyCanvasFn)>> =
+    Mutex::new(None);
 
-fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
+fn has_abi_110_canvas(draw: &DrawView) -> bool {
     let min_size = std::mem::offset_of!(ViseDrawApi, destroy_canvas) + size_of::<usize>();
-    let ok = (draw.size as usize) >= min_size
+    let ok = draw.size >= min_size
         && draw.create_canvas.is_some()
         && draw.update_canvas.is_some()
         && draw.draw_canvas.is_some();
@@ -382,9 +536,8 @@ fn has_abi_110_canvas(draw: &ViseDrawApi) -> bool {
     ok
 }
 
-fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
-    let min_size = std::mem::offset_of!(ViseDrawApi, pop_clip_rect) + size_of::<usize>();
-    (draw.size as usize) >= min_size
+fn has_abi_110_clip(draw: &DrawView) -> bool {
+    draw.push_clip_rect.is_some() && draw.pop_clip_rect.is_some()
 }
 
 #[allow(
@@ -392,7 +545,7 @@ fn has_abi_110_clip(draw: &ViseDrawApi) -> bool {
     reason = "thin forwarding wrapper over VISE icon draw parameters"
 )]
 unsafe fn try_draw_icon(
-    d: &ViseDrawApi,
+    d: &DrawView,
     id: IconId,
     x: f32,
     y: f32,
@@ -431,7 +584,7 @@ unsafe fn try_draw_icon(
     reason = "mirrors VISE ABI 1.10 draw_rect_gradient signature"
 )]
 unsafe fn try_draw_gradient(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     x: f32,
     y: f32,
     w: f32,
@@ -446,17 +599,14 @@ unsafe fn try_draw_gradient(
     a1: f32,
     direction: i32,
 ) -> bool {
-    let min_size = std::mem::offset_of!(ViseDrawApi, draw_rect_gradient) + size_of::<usize>();
-    if (draw.size as usize) >= min_size {
-        if let Some(f) = draw.draw_rect_gradient {
-            // SAFETY: `draw.size` confirms `draw_rect_gradient` is present for this frame.
-            unsafe {
-                f(
-                    draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
-                );
-            }
-            return true;
+    if let Some(f) = draw.draw_rect_gradient {
+        // SAFETY: `draw_rect_gradient` was validated present within `draw.size`.
+        unsafe {
+            f(
+                draw.ctx, x, y, w, h, r0, g0, b0, a0, r1, g1, b1, a1, direction,
+            );
         }
+        return true;
     }
     false
 }
@@ -467,8 +617,8 @@ unsafe fn try_draw_gradient(
     clippy::too_many_arguments,
     reason = "mirrors VISE draw_text_px FFI callback parameters"
 )]
-unsafe fn draw_crisp_text(
-    draw: &ViseDrawApi,
+unsafe fn draw_crisp_text_impl(
+    draw: &DrawView,
     x: f32,
     y: f32,
     text: ViseStrView,
@@ -479,6 +629,7 @@ unsafe fn draw_crisp_text(
     b: f32,
     a: f32,
     align: i32,
+    dynamic_cjk: bool,
 ) {
     let sx = x.round();
     let sy = y.round();
@@ -492,55 +643,94 @@ unsafe fn draw_crisp_text(
                 {
                     // SAFETY: `draw` is the active VISE draw context with verified ABI 1.10 canvas
                     // callbacks.
-                    if unsafe {
-                        crate::cjk_text::draw_text(
-                            draw.ctx,
-                            create,
-                            update,
-                            draw_c,
-                            draw.destroy_canvas,
-                            s,
-                            sx,
-                            sy,
-                            size_px,
-                            weight,
-                            r,
-                            g,
-                            b,
-                            a,
-                            align,
-                        )
-                    } {
+                    let ok = unsafe {
+                        if dynamic_cjk {
+                            crate::cjk_text::draw_dynamic_text(
+                                draw.ctx,
+                                create,
+                                update,
+                                draw_c,
+                                draw.destroy_canvas,
+                                s,
+                                sx,
+                                sy,
+                                size_px,
+                                weight,
+                                r,
+                                g,
+                                b,
+                                a,
+                                align,
+                            )
+                        } else {
+                            crate::cjk_text::draw_text(
+                                draw.ctx,
+                                create,
+                                update,
+                                draw_c,
+                                draw.destroy_canvas,
+                                s,
+                                sx,
+                                sy,
+                                size_px,
+                                weight,
+                                r,
+                                g,
+                                b,
+                                a,
+                                align,
+                            )
+                        }
+                    };
+                    if ok {
                         return;
                     }
                 }
             }
         }
     }
-    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
-    if (draw.size as usize) >= min_size {
-        if let Some(f) = draw.draw_text_px {
-            // SAFETY: `draw.size` confirms `draw_text_px` is present for this frame.
-            unsafe {
-                f(
-                    draw.ctx,
-                    sx,
-                    sy,
-                    text,
-                    size_px.round(),
-                    weight,
-                    r,
-                    g,
-                    b,
-                    a,
-                    align,
-                );
-            }
-            return;
+    if let Some(f) = draw.draw_text_px {
+        // SAFETY: `draw_text_px` was validated present within `draw.size`.
+        unsafe {
+            f(
+                draw.ctx,
+                sx,
+                sy,
+                text,
+                size_px.round(),
+                weight,
+                r,
+                g,
+                b,
+                a,
+                align,
+            );
         }
+        return;
     }
     // SAFETY: `draw.draw_text` is part of the base VISE draw ABI and `text` is valid UTF-8.
     unsafe { (draw.draw_text)(draw.ctx, sx, sy, text, size_px / 16.0, r, g, b, a, align) };
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors VISE draw_text_px FFI callback parameters"
+)]
+unsafe fn draw_crisp_text(
+    draw: &DrawView,
+    x: f32,
+    y: f32,
+    text: ViseStrView,
+    size_px: f32,
+    weight: i32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    align: i32,
+) {
+    // SAFETY: forwards to `draw_crisp_text_impl` with the active draw context.
+    unsafe { draw_crisp_text_impl(draw, x, y, text, size_px, weight, r, g, b, a, align, false) };
 }
 
 #[repr(C)]
@@ -722,6 +912,7 @@ struct ToastBoardHandle {
 }
 
 static TOAST_BOARD: Mutex<Option<ToastBoardHandle>> = Mutex::new(None);
+static TOAST_BOARD_INIT: AtomicBool = AtomicBool::new(false);
 static SAVE_DRIVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 static CLOSING_EVENT: AtomicUsize = AtomicUsize::new(0);
 static HUD_FIRST_SEEN: OnceLock<Instant> = OnceLock::new();
@@ -826,6 +1017,7 @@ fn open_toast_board() -> Option<ToastBoardHandle> {
 }
 
 fn close_toast_board() {
+    TOAST_BOARD_INIT.store(false, Ordering::Release);
     let prev = TOAST_BOARD
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -847,15 +1039,18 @@ fn close_toast_board() {
     }
 }
 
-fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) {
-    if board.version != 1 {
+fn board_expire_stale(board: &mut ToastBoard, now_ms: u64) -> bool {
+    if board.version == 0 {
         board.version = 1;
+    } else if board.version != 1 {
+        return false;
     }
     for e in &mut board.entries {
         if e.active != 0 && now_ms.saturating_sub(e.heartbeat_ms) > TOAST_STALE_MS {
             e.active = 0;
         }
     }
+    true
 }
 
 fn board_try_acquire_in(
@@ -944,46 +1139,74 @@ fn board_release_in(board: &mut ToastBoard, owner_key: u64) {
     }
 }
 
-fn with_toast_board<R>(f: impl FnOnce(&mut ToastBoard, u64) -> R) -> Option<R> {
+enum ToastBoardResult<R> {
+    Ok(R),
+    Unavailable,
+    Contended,
+}
+
+fn with_toast_board<R>(
+    wait_ms: u32,
+    f: impl FnOnce(&mut ToastBoard, u64) -> R,
+) -> ToastBoardResult<R> {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
     let mut guard = TOAST_BOARD.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.is_none() {
+    if !TOAST_BOARD_INIT.swap(true, Ordering::AcqRel) {
         *guard = open_toast_board();
     }
-    let h = guard.as_ref()?;
+    let Some(h) = guard.as_ref() else {
+        return ToastBoardResult::Unavailable;
+    };
     // SAFETY: `h.mutex` serializes cross-plugin access to the `ToastBoard` shared memory view
     // `h.board` (sized to `size_of::<ToastBoard>()`), and is always released before returning.
     unsafe {
-        let wait = WaitForSingleObject(h.mutex as HANDLE, 50);
+        let wait = WaitForSingleObject(h.mutex as HANDLE, wait_ms);
         if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
-            return None;
+            return ToastBoardResult::Contended;
         }
         let now_ms = GetTickCount64();
         let board = &mut *(h.board as *mut ToastBoard);
-        board_expire_stale(board, now_ms);
+        if !board_expire_stale(board, now_ms) {
+            ReleaseMutex(h.mutex as HANDLE);
+            return ToastBoardResult::Unavailable;
+        }
         let result = f(board, now_ms);
         ReleaseMutex(h.mutex as HANDLE);
-        Some(result)
+        ToastBoardResult::Ok(result)
     }
 }
 
 fn board_try_acquire(owner_key: u64, priority: u32, initial_height: f32) -> bool {
-    with_toast_board(|board, now_ms| {
+    match with_toast_board(0, |board, now_ms| {
         board_try_acquire_in(board, now_ms, owner_key, priority, initial_height)
-    })
-    .unwrap_or(false)
+    }) {
+        ToastBoardResult::Ok(acquired) => acquired,
+        // If shared ToastBoard is unavailable (sandbox/version mismatch), fall back locally so
+        // toasts still display instead of blacking out permanently.
+        ToastBoardResult::Unavailable => true,
+        ToastBoardResult::Contended => false,
+    }
 }
 
-fn board_update_and_target_y(owner_key: u64, height_px: f32, base_y: f32, gap_px: f32) -> f32 {
-    with_toast_board(|board, now_ms| {
+fn board_update_and_target_y(
+    owner_key: u64,
+    height_px: f32,
+    base_y: f32,
+    gap_px: f32,
+    fallback_y: f32,
+) -> f32 {
+    match with_toast_board(0, |board, now_ms| {
         board_target_y_in(board, now_ms, owner_key, height_px, base_y, gap_px)
-    })
-    .unwrap_or(base_y)
+    }) {
+        ToastBoardResult::Ok(y) => y,
+        ToastBoardResult::Unavailable => base_y,
+        ToastBoardResult::Contended => fallback_y,
+    }
 }
 
 fn board_release(owner_key: u64) {
-    let _ = with_toast_board(|board, _now| board_release_in(board, owner_key));
+    let _ = with_toast_board(10, |board, _now| board_release_in(board, owner_key));
 }
 
 struct ToastActiveState {
@@ -991,6 +1214,7 @@ struct ToastActiveState {
     last_frame: Instant,
     owner_key: u64,
     smooth_y: Option<f32>,
+    cached_requesters: Option<(Instant, String)>,
 }
 
 impl ToastActiveState {
@@ -1004,11 +1228,26 @@ impl ToastActiveState {
             last_frame: now,
             owner_key,
             smooth_y: None,
+            cached_requesters: None,
         })
     }
 
+    fn requesters_line(&mut self) -> String {
+        let now = Instant::now();
+        if let Some((at, ref line)) = self.cached_requesters {
+            if now.duration_since(at) < Duration::from_secs(1) {
+                return line.clone();
+            }
+        }
+        let line = update_check::vise_requesters_line();
+        self.cached_requesters = Some((now, line.clone()));
+        line
+    }
+
     fn advance_y(&mut self, card_h: f32, base_y: f32, gap_px: f32) -> f32 {
-        let target_y = board_update_and_target_y(self.owner_key, card_h, base_y, gap_px);
+        let fallback_y = self.smooth_y.unwrap_or(base_y);
+        let target_y =
+            board_update_and_target_y(self.owner_key, card_h, base_y, gap_px, fallback_y);
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -1044,18 +1283,22 @@ static HINT_STATE: Mutex<UpdateHintState> = Mutex::new(UpdateHintState {
     attempts: 0,
 });
 
-fn host_ptr<T>(host: *const ViseHostHeader, byte_off: usize) -> Option<T> {
+fn host_ptr<T: Copy>(host: *const ViseHostHeader, byte_off: usize) -> Option<T> {
     if host.is_null() {
         return None;
     }
-    // SAFETY: `host` is a valid VISE host API table header; we check `size` before reading `T`
-    // at `byte_off` via `read_unaligned`.
+    // SAFETY: `host` is a valid VISE host API table header; we check `size` and read the slot as
+    // `Option<T>` so a NULL optional vtable entry safely returns `None` without violating Rust's
+    // non-null function-pointer validity invariant.
     unsafe {
         let size = (*host).size as usize;
-        if size < byte_off + size_of::<T>() {
+        if size < byte_off + size_of::<Option<T>>() {
             return None;
         }
-        Some(host.cast::<u8>().add(byte_off).cast::<T>().read_unaligned())
+        host.cast::<u8>()
+            .add(byte_off)
+            .cast::<Option<T>>()
+            .read_unaligned()
     }
 }
 
@@ -1143,7 +1386,7 @@ fn emit_log(host: Option<usize>, level: i32, msg: &str) {
     }
 }
 
-fn release_pause_page_to_host() {
+fn release_pause_page_to_host(restore_focus: bool) {
     LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     let close_ctx = {
         let guard = SESSION
@@ -1164,11 +1407,16 @@ fn release_pause_page_to_host() {
         let host_ptr_raw = host as *const ViseHostHeader;
         // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE session.
         unsafe {
-            if let Some(f) = set_active {
+            if restore_focus {
+                let returned =
+                    return_entry.is_some_and(|f| f((*host_ptr_raw).ctx, entry) == VISE_OK);
+                if !returned {
+                    if let Some(f) = set_active {
+                        let _ = f((*host_ptr_raw).ctx, entry, 0);
+                    }
+                }
+            } else if let Some(f) = set_active {
                 let _ = f((*host_ptr_raw).ctx, entry, 0);
-            }
-            if let Some(f) = return_entry {
-                let _ = f((*host_ptr_raw).ctx, entry);
             }
         }
     }
@@ -1177,7 +1425,7 @@ fn release_pause_page_to_host() {
 fn close_modal_now() {
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
-    release_pause_page_to_host();
+    release_pause_page_to_host(false);
 }
 
 fn start_modal_close(selected: ModalButton) {
@@ -1245,7 +1493,7 @@ fn drive_save_without_hud() {
                 if !is_saving_panel() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
+                std::thread::sleep(Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
             }
         })
         .ok();
@@ -1343,7 +1591,7 @@ fn draw_and_update_save() {
     let now = monotonic_ms();
     if release_at != 0 && now >= release_at {
         SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
-        release_pause_page_to_host();
+        release_pause_page_to_host(false);
     }
     if !flow_active {
         return;
@@ -1378,7 +1626,7 @@ fn draw_and_update_save() {
             quit_modal::set_process_audio_faded(false);
             set_closing_event(false);
             if SAVE_PENDING_RELEASE_MS.swap(0, Ordering::AcqRel) != 0 {
-                release_pause_page_to_host();
+                release_pause_page_to_host(false);
             }
             *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             SAVE_FAILED_VISIBLE.store(true, Ordering::Release);
@@ -1455,7 +1703,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, entry: ViseHandle) -> i
     ) {
         return 1;
     }
-    if !is_gameplay_paused() {
+    if HOST_ABI_MINOR.load(Ordering::Acquire) < 9 && !is_gameplay_paused() {
         return 0;
     }
     if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) {
@@ -1578,7 +1826,7 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
     reason = "matches VISE draw rectangle geometry and RGBA color parameters"
 )]
 unsafe fn draw_fading_rule(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     x: f32,
     y: f32,
     w: f32,
@@ -1639,7 +1887,7 @@ struct Choice {
 /// Places the three choices from left to right, ending at `right`, shrinking spacing/widths
 /// slightly on narrow aspect ratios so the leftmost option never clips off-screen.
 unsafe fn layout_choices(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     right: f32,
     avail_w: f32,
     scale: f32,
@@ -1682,7 +1930,7 @@ unsafe fn layout_choices(
 }
 
 unsafe fn fit_text_px(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     text: &str,
     target_px: f32,
     min_px: f32,
@@ -1692,19 +1940,19 @@ unsafe fn fit_text_px(
     if text.is_empty() || max_w <= 1.0 {
         return target_px;
     }
-    let w = if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(draw) {
+    let is_cjk_canvas = crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(draw);
+    let effective_max_w = if is_cjk_canvas {
+        max_w.min((crate::cjk_text::MAX_CANVAS_DIM - 4) as f32)
+    } else {
+        max_w
+    };
+    let w = if is_cjk_canvas {
         crate::cjk_text::measure_text(text, target_px, weight).0
     } else {
         let (mut mw, mut mh) = (0.0f32, 0.0f32);
-        let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
-        let sized = if (draw.size as usize) >= min_size {
-            draw.measure_text_px
-        } else {
-            None
-        };
         // SAFETY: `draw` is the active VISE draw context and `mw`/`mh` are valid stack outputs.
         unsafe {
-            match sized {
+            match draw.measure_text_px {
                 Some(f) => f(
                     draw.ctx,
                     view_of(text),
@@ -1724,27 +1972,21 @@ unsafe fn fit_text_px(
         }
         mw
     };
-    if w > max_w {
-        (target_px * (max_w / w)).max(min_px)
+    if w > effective_max_w {
+        (target_px * (effective_max_w / w)).max(min_px)
     } else {
         target_px
     }
 }
 
-unsafe fn prompt_label_width(draw: &ViseDrawApi, label: &'static str, size_px: f32) -> f32 {
+unsafe fn prompt_label_width(draw: &DrawView, label: &'static str, size_px: f32) -> f32 {
     if crate::cjk_text::needs_canvas_text(label) && has_abi_110_canvas(draw) {
         return crate::cjk_text::measure_text(label, size_px, VISE_FONT_BOLD).0;
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
-    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
-    let sized = if (draw.size as usize) >= min_size {
-        draw.measure_text_px
-    } else {
-        None
-    };
     // SAFETY: `draw` is the active VISE draw context and `w`/`h` are valid stack outputs.
     unsafe {
-        match sized {
+        match draw.measure_text_px {
             Some(f) => f(
                 draw.ctx,
                 static_view(label),
@@ -1772,7 +2014,7 @@ const PROMPT_LABEL_PX: f32 = 23.0;
     reason = "draws a fallback keycap/button badge using modal prompt geometry"
 )]
 unsafe fn draw_modal_prompt_fallback_badge(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     rx: f32,
     ry: f32,
     rw: f32,
@@ -1850,7 +2092,7 @@ unsafe fn draw_modal_prompt_fallback_badge(
     reason = "draws a modal action prompt with explicit box geometry, icon, and highlight state"
 )]
 unsafe fn draw_modal_prompt(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     x: f32,
     y: f32,
     w: f32,
@@ -2132,7 +2374,7 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
                 MODAL_VISIBLE.store(false, Ordering::Release);
                 drop(anim);
                 if !QUITTING.load(Ordering::Acquire) {
-                    release_pause_page_to_host();
+                    release_pause_page_to_host(true);
                 }
                 return None;
             }
@@ -2170,7 +2412,7 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
     reason = "draws modal bottom-right choice prompts and yes/no fallback buttons"
 )]
 unsafe fn render_modal_prompts(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     geom: &ModalGeometry,
     choices: &[Choice],
     choice_scale: f32,
@@ -2262,7 +2504,7 @@ unsafe fn render_modal_prompts(
 }
 
 unsafe fn render_modal_closing_overlay(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     geom: &ModalGeometry,
     showing_saving: bool,
     exiting: bool,
@@ -2312,7 +2554,7 @@ unsafe fn render_modal_closing_overlay(
     reason = "draws modal backdrop scrim, slate sheet, rule, and title/body typography"
 )]
 unsafe fn render_modal_backdrop_and_copy(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     geom: &ModalGeometry,
     panel_y: f32,
     scrim_alpha: f32,
@@ -2406,7 +2648,7 @@ unsafe fn render_modal_backdrop_and_copy(
     reason = "renders modal sheet backdrop, typography, prompts, and busy ring from precomputed frame state"
 )]
 unsafe fn render_modal_sheet(
-    draw: &ViseDrawApi,
+    draw: &DrawView,
     geom: &ModalGeometry,
     choices: &[Choice],
     choice_scale: f32,
@@ -2477,8 +2719,10 @@ unsafe fn render_modal_sheet(
     }
 }
 
-unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
+unsafe fn draw_and_update_modal(draw: &DrawView) {
     if !MODAL_VISIBLE.load(Ordering::Acquire) {
+        // SAFETY: modal is hidden; free any leftover busy-ring canvas immediately.
+        unsafe { busy_ring::release(draw.ctx, draw.destroy_canvas) };
         return;
     }
     let vw = draw.viewport_width;
@@ -2506,6 +2750,14 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
         ModalFrameInteraction::default_cancel()
     };
     let Some(frame) = advance_modal_anim(geom.scale, inter.selected) else {
+        // Modal just finished closing: release button icon, busy ring, and CJK canvases back to
+        // VISE's process-wide 16-canvas pool so sibling mods and VISE Settings never starve.
+        // SAFETY: `draw` is the active VISE draw context for this frame.
+        unsafe {
+            button_icons::release_all(draw.ctx, draw.destroy_canvas);
+            busy_ring::release(draw.ctx, draw.destroy_canvas);
+            crate::cjk_text::release_all(draw.ctx, draw.destroy_canvas);
+        }
         return;
     };
     let saves = MODAL_SAVES.load(Ordering::Acquire);
@@ -2526,7 +2778,7 @@ unsafe fn draw_and_update_modal(draw: &ViseDrawApi) {
 
 /// Tells the player that the save was refused and how to leave anyway. Same look as the
 /// confirmation panel, without taking any input: the game is running again.
-unsafe fn draw_save_failed_notice(draw: &ViseDrawApi) {
+unsafe fn draw_save_failed_notice(draw: &DrawView) {
     if !SAVE_FAILED_VISIBLE.load(Ordering::Acquire) {
         return;
     }
@@ -2639,7 +2891,7 @@ struct ToastLayout {
 }
 
 unsafe fn measure_toast_text(
-    d: &ViseDrawApi,
+    d: &DrawView,
     text: &str,
     px: f32,
     font: i32,
@@ -2649,13 +2901,10 @@ unsafe fn measure_toast_text(
         return crate::cjk_text::measure_text(text, px, font);
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
-    let min_size = std::mem::offset_of!(ViseDrawApi, measure_text_px) + size_of::<usize>();
-    if (d.size as usize) >= min_size {
-        if let Some(f) = d.measure_text_px {
-            // SAFETY: `d` is the active VISE draw context and `w`/`h` are valid stack outputs.
-            unsafe { f(d.ctx, view_of(text), px, font, &raw mut w, &raw mut h) };
-            return (w.max(0.0), h.max(px));
-        }
+    if let Some(f) = d.measure_text_px {
+        // SAFETY: `d` is the active VISE draw context and `w`/`h` are valid stack outputs.
+        unsafe { f(d.ctx, view_of(text), px, font, &raw mut w, &raw mut h) };
+        return (w.max(0.0), h.max(px));
     }
     // SAFETY: `d` is the active VISE draw context and `w`/`h` are valid stack outputs.
     unsafe { (d.measure_text)(d.ctx, view_of(text), fallback_scale, &raw mut w, &raw mut h) };
@@ -2663,18 +2912,18 @@ unsafe fn measure_toast_text(
 }
 
 unsafe fn compute_toast_layout(
-    d: &ViseDrawApi,
+    d: &DrawView,
     notice: &update_check::UpdateNotice,
     elapsed_s: f32,
     total_s: f32,
     vw: f32,
     vh: f32,
+    cached_line3: Option<String>,
 ) -> ToastLayout {
     let s = (vh / 1080.0).clamp(0.75, 2.0);
     let title = notice.hint_title();
     let (line1, line2) = notice.toast_lines();
-    let line3 = matches!(notice, update_check::UpdateNotice::OutdatedVise { .. })
-        .then(update_check::vise_requesters_line);
+    let line3 = cached_line3;
     let remaining_s = (total_s - elapsed_s).ceil().max(1.0) as u32;
     let seconds_text = remaining_s.to_string();
     let timer_text = crate::lang::fill(
@@ -2727,7 +2976,7 @@ unsafe fn compute_toast_layout(
     }
 }
 
-unsafe fn draw_toast_text_lines(d: &ViseDrawApi, l: &ToastLayout, x: f32, y: f32, alpha: f32) {
+unsafe fn draw_toast_text_lines(d: &DrawView, l: &ToastLayout, x: f32, y: f32, alpha: f32) {
     let tx = x + l.accent_w + l.pad_x;
     let mut ty = y + l.pad_y;
     // SAFETY: `d` is the active VISE draw context for this frame.
@@ -2745,7 +2994,7 @@ unsafe fn draw_toast_text_lines(d: &ViseDrawApi, l: &ToastLayout, x: f32, y: f32
             alpha,
             VISE_TEXT_ALIGN_LEFT,
         );
-        draw_crisp_text(
+        draw_crisp_text_impl(
             d,
             x + l.card_w - l.pad_x,
             ty + 2.0 * l.s,
@@ -2757,6 +3006,7 @@ unsafe fn draw_toast_text_lines(d: &ViseDrawApi, l: &ToastLayout, x: f32, y: f32
             0.84,
             0.90 * alpha,
             VISE_TEXT_ALIGN_RIGHT,
+            true,
         );
         ty += l.th + l.gap;
         draw_crisp_text(
@@ -2806,7 +3056,7 @@ unsafe fn draw_toast_text_lines(d: &ViseDrawApi, l: &ToastLayout, x: f32, y: f32
 }
 
 unsafe fn draw_toast_card(
-    d: &ViseDrawApi,
+    d: &DrawView,
     notice: &update_check::UpdateNotice,
     elapsed_s: f32,
     total_s: f32,
@@ -2817,6 +3067,12 @@ unsafe fn draw_toast_card(
     if alpha <= 0.001 || d.viewport_width < 320.0 || d.viewport_height < 240.0 {
         return;
     }
+    let cached_line3 = if matches!(notice, update_check::UpdateNotice::OutdatedVise { .. }) {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_mut().map(ToastActiveState::requesters_line)
+    } else {
+        None
+    };
     // SAFETY: `d` is the active VISE draw context for this frame.
     let l = unsafe {
         compute_toast_layout(
@@ -2826,6 +3082,7 @@ unsafe fn draw_toast_card(
             total_s,
             d.viewport_width,
             d.viewport_height,
+            cached_line3,
         )
     };
     let base_y = (d.viewport_height * 0.34).max(24.0 * l.s);
@@ -2911,7 +3168,7 @@ unsafe fn draw_toast_card(
     reason = "coordinates toast slot acquisition, lifetime callbacks, and rendering per toast channel"
 )]
 unsafe fn tick_and_draw_toast(
-    d: &ViseDrawApi,
+    d: &DrawView,
     notice: Option<update_check::UpdateNotice>,
     state: &Mutex<Option<ToastActiveState>>,
     clear: fn(),
@@ -2961,6 +3218,10 @@ unsafe fn tick_and_draw_toast(
     if elapsed_s >= total_s {
         clear();
         *state.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if !MODAL_VISIBLE.load(Ordering::Acquire) && !SAVE_FAILED_VISIBLE.load(Ordering::Acquire) {
+            // SAFETY: toast finished while modal is closed; return CJK canvases to VISE pool.
+            unsafe { crate::cjk_text::release_all(d.ctx, d.destroy_canvas) };
+        }
         return;
     }
     let accent = notice.toast_accent();
@@ -2971,7 +3232,7 @@ unsafe fn tick_and_draw_toast(
 /// Spreads one-time modal resource warmup (VISE bold font atlas rebuild, post-boot SDL3
 /// resolution, and GPU upload of the two active button-prompt canvases) across early idle
 /// `on_hud` frames so the very first modal open is as instant as every subsequent open.
-unsafe fn maybe_prewarm_modal_resources(draw: &ViseDrawApi) {
+unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
     if HUD_PREWARM_DONE.load(Ordering::Acquire)
         || MODAL_VISIBLE.load(Ordering::Acquire)
         || QUITTING.load(Ordering::Acquire)
@@ -3010,25 +3271,30 @@ unsafe fn maybe_prewarm_modal_resources(draw: &ViseDrawApi) {
 }
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
-    if draw.is_null() {
+    // SAFETY: `DrawView::from_raw` checks `draw.is_null()` and `size` before copying fields.
+    let Some(draw) = (unsafe { DrawView::from_raw(draw) }) else {
         return;
+    };
+    if let Some(destroy_fn) = draw.destroy_canvas {
+        let mut slot = LAST_CANVAS_DESTROY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = Some((draw.ctx as usize, destroy_fn));
     }
     LAST_HUD_MS.store(monotonic_ms(), Ordering::Release);
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
-    // SAFETY: VISE passes a valid `ViseDrawApi` pointer for the duration of `on_hud`.
-    let draw = unsafe { &*draw };
-    // SAFETY: `draw` is the active VISE draw context for this frame.
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
     unsafe {
-        maybe_prewarm_modal_resources(draw);
-        draw_and_update_modal(draw);
+        maybe_prewarm_modal_resources(&draw);
+        draw_and_update_modal(&draw);
     }
     draw_and_update_save();
-    // SAFETY: `draw` is the active VISE draw context for this frame.
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
     unsafe {
-        draw_save_failed_notice(draw);
+        draw_save_failed_notice(&draw);
         if update_check::has_pending_vise() {
             tick_and_draw_toast(
-                draw,
+                &draw,
                 update_check::peek_pending_vise(),
                 &VISE_TOAST_STATE,
                 update_check::clear_pending_vise,
@@ -3040,7 +3306,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         }
         if update_check::has_pending_mod() {
             tick_and_draw_toast(
-                draw,
+                &draw,
                 update_check::peek_pending_mod(),
                 &TOAST_STATE,
                 update_check::clear_pending_mod,
@@ -3052,7 +3318,7 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
         }
         if feature_alert::has_pending() {
             tick_and_draw_toast(
-                draw,
+                &draw,
                 feature_alert::peek_pending(),
                 &FEATURE_TOAST_STATE,
                 feature_alert::clear_pending,
@@ -3592,6 +3858,11 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(now, Ordering::Relaxed);
     maybe_sync_target_image();
     tick_save_flow();
+    if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) && !is_hud_drawing() {
+        // Keep Save & Quit progressing even if the game window was minimized (pausing DX12 Present).
+        draw_and_update_save();
+    }
+    feature_alert::flush_pending_seen();
     if should_tick_close_modal(
         MODAL_VISIBLE.load(Ordering::Acquire),
         QUITTING.load(Ordering::Acquire),
@@ -3662,9 +3933,11 @@ pub unsafe extern "C" fn vise_plugin_init(
         return VISE_ERR_INVALID_ARG;
     }
     // SAFETY: caller guarantees `host` is a valid, aligned `ViseHostHeader` pointer.
-    if unsafe { (*host).abi_major } != VISE_ABI_MAJOR {
+    let (abi_major, abi_minor) = unsafe { ((*host).abi_major, (*host).abi_minor) };
+    if abi_major != VISE_ABI_MAJOR {
         return VISE_ERR_ABI_MISMATCH;
     }
+    HOST_ABI_MINOR.store(abi_minor, Ordering::Release);
     let Some(_log_fn) = host_ptr::<ViseLogFn>(host, 16) else {
         return VISE_ERR_INVALID_ARG;
     };
@@ -3765,59 +4038,16 @@ pub unsafe extern "C" fn vise_plugin_init(
 }
 
 /// VISE plugin shutdown entrypoint.
+///
+/// # Safety
+/// `_host` may be null or a valid `ViseHostHeader` pointer provided by the VISE host on unload.
 #[no_mangle]
-pub extern "C" fn vise_plugin_shutdown() {
+pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
     SHUTTING_DOWN.store(true, Ordering::Release);
     let quitting = QUITTING.load(Ordering::Acquire);
-    let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
-    quit_modal::shutdown_audio(!quitting, restore_audio);
-    crate::game_input::stop(!quitting);
-    crate::sony_hid::stop();
-    TARGET_IMAGE_RESOLVED.store(false, Ordering::Release);
-    SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
-    HUD_ACTIVE.store(false, Ordering::Release);
-    MODAL_OPEN.store(false, Ordering::Release);
-    MODAL_VISIBLE.store(false, Ordering::Release);
-    PAUSE_ENTRY_DONE.store(false, Ordering::Release);
-    close_closing_event();
-    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
-    *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();
-    SAVE_FLOW_ACTIVE.store(false, Ordering::Release);
-    *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    *VISE_TOAST_STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
-    *FEATURE_TOAST_STATE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
-    let join_bg = !QUITTING.load(Ordering::Acquire);
-    join_save_driver_thread(join_bg);
-    update_check::shutdown(join_bg);
-    quit_modal::join_prewarm_thread(join_bg);
-    crate::cjk_text::reset();
-    button_icons::reset();
-    HUD_PREWARM_DONE.store(false, Ordering::Release);
-    HUD_PREWARM
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .reset();
-    CANVAS_ABI_WARN_LOGGED.store(false, Ordering::Release);
-    LAST_KB_INPUT_MS.store(0, Ordering::Release);
-    close_toast_board();
-    REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
-    TICK_COUNT.store(0, Ordering::Release);
-    LAST_TICK_MS.store(0, Ordering::Release);
-    LAST_HUD_MS.store(0, Ordering::Release);
-    SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
-    *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
-    SAVE_FAILED_ONCE.store(false, Ordering::Release);
-    PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
-    LANG_FAILURE_LOGGED.store(false, Ordering::Release);
-    if join_bg {
-        QUITTING.store(false, Ordering::Release);
-    }
-    busy_ring::reset();
+    let join_bg = !quitting;
+
+    // Unregister host callbacks first so no new `on_hud`/`on_tick`/`on_key` runs race teardown.
     let session = SESSION
         .get()
         .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take());
@@ -3852,6 +4082,74 @@ pub extern "C" fn vise_plugin_shutdown() {
             }
         }
     }
+
+    if join_bg {
+        feature_alert::flush_pending_seen();
+        if let Some((ctx_addr, destroy_fn)) = LAST_CANVAS_DESTROY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let ctx = ctx_addr as *mut c_void;
+            // SAFETY: VISE's `destroy_canvas` is mutex-serialized; releasing on hot-reload frees
+            // global slots from VISE's 16-canvas cap.
+            unsafe {
+                button_icons::release_all(ctx, Some(destroy_fn));
+                busy_ring::release(ctx, Some(destroy_fn));
+                crate::cjk_text::release_all(ctx, Some(destroy_fn));
+            }
+        }
+    }
+
+    let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
+    quit_modal::shutdown_audio(join_bg, restore_audio);
+    quit_modal::join_helper_threads(join_bg);
+    crate::game_input::stop(join_bg);
+    crate::sony_hid::stop(join_bg);
+    TARGET_IMAGE_RESOLVED.store(false, Ordering::Release);
+    SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
+    HUD_ACTIVE.store(false, Ordering::Release);
+    MODAL_OPEN.store(false, Ordering::Release);
+    MODAL_VISIBLE.store(false, Ordering::Release);
+    PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+    close_closing_event();
+    *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
+    *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();
+    SAVE_FLOW_ACTIVE.store(false, Ordering::Release);
+    *TOAST_STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *VISE_TOAST_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    *FEATURE_TOAST_STATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    join_save_driver_thread(join_bg);
+    update_check::shutdown(join_bg);
+    quit_modal::join_prewarm_thread(join_bg);
+    crate::cjk_text::reset();
+    button_icons::reset();
+    HUD_PREWARM_DONE.store(false, Ordering::Release);
+    HUD_PREWARM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
+    CANVAS_ABI_WARN_LOGGED.store(false, Ordering::Release);
+    LAST_KB_INPUT_MS.store(0, Ordering::Release);
+    close_toast_board();
+    REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
+    TICK_COUNT.store(0, Ordering::Release);
+    LAST_TICK_MS.store(0, Ordering::Release);
+    LAST_HUD_MS.store(0, Ordering::Release);
+    SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
+    *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
+    SAVE_FAILED_ONCE.store(false, Ordering::Release);
+    PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
+    LANG_FAILURE_LOGGED.store(false, Ordering::Release);
+    if join_bg {
+        QUITTING.store(false, Ordering::Release);
+    }
+    busy_ring::reset();
 }
 
 #[cfg(test)]
@@ -4219,5 +4517,106 @@ mod toast_board_tests {
             prompt_icons_for_device(true, quit_modal::GamepadKind::PlayStation),
             (IconId::PsCross, "X", IconId::PsCircle, "O")
         );
+    }
+
+    #[test]
+    fn draw_view_and_host_ptr_safely_handle_truncated_abi_and_null_slots() {
+        unsafe extern "C" fn noop_rect(
+            _: *mut c_void,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) {
+        }
+        unsafe extern "C" fn noop_outline(
+            _: *mut c_void,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) {
+        }
+        unsafe extern "C" fn noop_text(
+            _: *mut c_void,
+            _: f32,
+            _: f32,
+            _: ViseStrView,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: i32,
+        ) {
+        }
+        unsafe extern "C" fn noop_measure(
+            _: *mut c_void,
+            _: ViseStrView,
+            _: f32,
+            _: *mut f32,
+            _: *mut f32,
+        ) {
+        }
+        #[repr(C)]
+        struct FakeHost {
+            hdr: ViseHostHeader,
+            slot_16: usize,
+        }
+
+        // Simulate a 64-byte ABI 1.4 stack struct (no ABI 1.8/1.10 tail fields).
+        let base_sz = std::mem::offset_of!(ViseDrawApi, measure_text) + size_of::<usize>();
+        let mut raw = ViseDrawApi {
+            size: base_sz as u32,
+            reserved: 0,
+            ctx: std::ptr::null_mut(),
+            viewport_width: 1920.0,
+            viewport_height: 1080.0,
+            draw_rect: Some(noop_rect),
+            draw_rect_outline: Some(noop_outline),
+            draw_line: None,
+            draw_text: Some(noop_text),
+            measure_text: Some(noop_measure),
+            draw_text_px: None,
+            measure_text_px: None,
+            draw_rect_gradient: None,
+            push_clip_rect: None,
+            pop_clip_rect: None,
+            create_canvas: None,
+            update_canvas: None,
+            draw_canvas: None,
+            destroy_canvas: None,
+        };
+        // SAFETY: `raw` is initialized up through `measure_text` (`base_sz` bytes).
+        let view = unsafe { DrawView::from_raw(&raw const raw) }.expect("valid ABI 1.4 draw view");
+        assert!(view.draw_text_px.is_none());
+        assert!(view.create_canvas.is_none());
+        assert!(!has_abi_110_canvas(&view));
+
+        // Null optional slot in host table must return None rather than reading null as fn.
+        let fake = FakeHost {
+            hdr: ViseHostHeader {
+                size: size_of::<FakeHost>() as u32,
+                abi_major: 1,
+                abi_minor: 9,
+                ctx: std::ptr::null_mut(),
+            },
+            slot_16: 0,
+        };
+        assert!(host_ptr::<ViseLogFn>(&raw const fake.hdr, 16).is_none());
+        raw.size = 16;
+        // SAFETY: `raw` has a valid `size` header field (`16 < base_sz`).
+        assert!(unsafe { DrawView::from_raw(&raw const raw) }.is_none());
     }
 }

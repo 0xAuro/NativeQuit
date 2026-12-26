@@ -625,9 +625,15 @@ impl IconId {
     }
 }
 
+/// Cap live button-icon canvases to 4 (`NativeQuit` only displays 2 at a time) so we stay well
+/// inside VISE's process-wide `kMaxLiveCanvases = 16` budget across sibling plugins.
+const MAX_LIVE_ICONS: usize = 4;
+
 struct IconCache {
     ctx_key: usize,
     ids: [u32; ICON_COUNT],
+    last_used: [u64; ICON_COUNT],
+    use_clock: u64,
     failed_attempts: [u8; ICON_COUNT],
 }
 
@@ -636,10 +642,38 @@ const MAX_CREATE_RETRIES: u8 = 8;
 static CACHE: Mutex<IconCache> = Mutex::new(IconCache {
     ctx_key: 0,
     ids: [0; ICON_COUNT],
+    last_used: [0; ICON_COUNT],
+    use_clock: 0,
     failed_attempts: [0; ICON_COUNT],
 });
 
 static FAILURE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Destroys all live button-icon canvases and returns slots to VISE's global 16-canvas pool.
+pub unsafe fn release_all(ctx: *mut c_void, destroy_canvas: Option<DestroyCanvasFn>) {
+    let mut to_destroy = [0u32; ICON_COUNT];
+    let mut count = 0usize;
+    {
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in &mut guard.ids {
+            if *slot != 0 {
+                to_destroy[count] = *slot;
+                count += 1;
+                *slot = 0;
+            }
+        }
+        guard.last_used = [0; ICON_COUNT];
+        guard.failed_attempts = [0; ICON_COUNT];
+    }
+    if let Some(destroy_fn) = destroy_canvas {
+        for &cid in &to_destroy[..count] {
+            // SAFETY: `cid` was created on `ctx` and removed from `CACHE` above.
+            unsafe { destroy_fn(ctx, cid) };
+        }
+    }
+}
 
 /// Clears cached icon canvas handles on plugin shutdown so re-initialization never reuses stale IDs.
 pub fn reset() {
@@ -648,6 +682,8 @@ pub fn reset() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.ctx_key = 0;
     guard.ids = [0; ICON_COUNT];
+    guard.last_used = [0; ICON_COUNT];
+    guard.use_clock = 0;
     guard.failed_attempts = [0; ICON_COUNT];
     FAILURE_LOGGED.store(false, std::sync::atomic::Ordering::Release);
 }
@@ -714,9 +750,28 @@ pub unsafe fn draw_icon(
         if guard.ctx_key != ctx_key {
             guard.ctx_key = ctx_key;
             guard.ids = [0; ICON_COUNT];
+            guard.last_used = [0; ICON_COUNT];
             guard.failed_attempts = [0; ICON_COUNT];
         }
         if guard.ids[idx] == 0 && guard.failed_attempts[idx] < MAX_CREATE_RETRIES {
+            let live_count = guard.ids.iter().filter(|&&c| c != 0).count();
+            if live_count >= MAX_LIVE_ICONS {
+                if let Some((evict_idx, _)) = guard
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, &c)| i != idx && c != 0)
+                    .min_by_key(|&(i, _)| guard.last_used[i])
+                {
+                    let old_cid = guard.ids[evict_idx];
+                    guard.ids[evict_idx] = 0;
+                    guard.last_used[evict_idx] = 0;
+                    if let Some(destroy_fn) = destroy_canvas {
+                        // SAFETY: `old_cid` was created on `ctx` and evicted by LRU.
+                        unsafe { destroy_fn(ctx, old_cid) };
+                    }
+                }
+            }
             // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
             let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
             if new_id != 0 {
@@ -748,6 +803,10 @@ pub unsafe fn draw_icon(
                     ));
                 }
             }
+        }
+        if guard.ids[idx] != 0 {
+            guard.use_clock = guard.use_clock.saturating_add(1);
+            guard.last_used[idx] = guard.use_clock;
         }
         guard.ids[idx]
     };

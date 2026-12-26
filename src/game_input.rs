@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,11 +37,11 @@ const GI_BUTTON_DPAD_RIGHT: u32 = 0x0000_0200;
 const GI_STICK_DEADZONE: f32 = 0.45;
 const GI_KIND_GAMEPAD: u32 = 0x0004_0000;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+const IDLE_TIMEOUT_MS: u64 = 1_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
-const IDLE_SLEEP: Duration = Duration::from_millis(120);
 const WINMM_EMPTY_RETRY_MS: i64 = 2_000;
 const JOY_RETURNALL: u32 = 0x00FF;
+const SONY_VENDOR_ID: u16 = 0x054C;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -86,6 +86,9 @@ struct JoyInfoEx {
 }
 
 type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+type JoyGetDevCapsWFn = unsafe extern "system" fn(usize, *mut u8, u32) -> u32;
+
+const JOYCAPSW_SIZE: u32 = 728;
 
 static TARGET_IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static GI_MASK: AtomicU16 = AtomicU16::new(0);
@@ -96,7 +99,8 @@ static WINMM_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WINMM_WANTED: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static WANTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static WORKER_IDLE: AtomicBool = AtomicBool::new(true);
+static WANTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static WINMM_EPOCH: OnceLock<Instant> = OnceLock::new();
 static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
@@ -105,6 +109,44 @@ static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
     AtomicI64::new(0),
     AtomicI64::new(0),
 ];
+/// Cached vendor classification per `winmm` slot (`0 = unknown`, `1 = standard`, `2 = Sony`).
+static WINMM_VENDOR_KIND: [AtomicU8; 4] = [
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+];
+static LOGGED_NO_BASE: AtomicBool = AtomicBool::new(false);
+static LOGGED_NO_IAT: AtomicBool = AtomicBool::new(false);
+static LOGGED_CREATE_FAIL: AtomicBool = AtomicBool::new(false);
+static LOGGED_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+fn mono_ms() -> u64 {
+    (WINMM_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+/// Maps `winmm` `JOYINFOEX::dwButtons` to modal confirm/cancel bits using the device's vendor.
+/// `PlayStation` HID descriptors expose Cross/Circle on buttons 2/3 (`0x0002`/`0x0004`), whereas
+/// Xbox, Switch, and standard `DirectInput` pads expose A/B on buttons 1/2 (`0x0001`/`0x0002`).
+pub(crate) const fn winmm_buttons_to_mask(dw_buttons: u32, is_sony: bool) -> u16 {
+    let mut mask = 0u16;
+    if is_sony {
+        if (dw_buttons & 0x0002) != 0 {
+            mask |= PAD_A;
+        }
+        if (dw_buttons & 0x0004) != 0 {
+            mask |= PAD_B;
+        }
+    } else {
+        if (dw_buttons & 0x0001) != 0 {
+            mask |= PAD_A;
+        }
+        if (dw_buttons & 0x0002) != 0 {
+            mask |= PAD_B;
+        }
+    }
+    mask
+}
 
 /// Records the matched game image base from VISE's `target_image` API so the worker can locate
 /// the title's host-bound `GameInput.dll` IAT entry without scanning unrelated modules.
@@ -164,33 +206,45 @@ fn ensure_worker_running() {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
+    // Fast path: once the worker is already awake and polling, avoid taking `WORKER` lock
+    // or calling `unpark()` every Present frame (which would break `park_timeout` into a spin).
+    if !WORKER_IDLE.load(Ordering::Acquire) {
+        return;
+    }
     let mut guard = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(handle) = guard.as_ref() {
-        handle.thread().unpark();
+        if WORKER_IDLE.swap(false, Ordering::AcqRel) {
+            handle.thread().unpark();
+        }
         return;
     }
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
     STOP.store(false, Ordering::Release);
+    WORKER_IDLE.store(false, Ordering::Release);
     *guard = std::thread::Builder::new()
         .name("nq-gameinput".into())
         .spawn(worker_main)
         .ok();
+    if guard.is_none() {
+        WORKER_IDLE.store(true, Ordering::Release);
+    }
 }
 
 fn touch_wanted() {
-    *WANTED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    WANTED_AT_MS.store(mono_ms(), Ordering::Release);
     ensure_worker_running();
 }
 
-/// Wakes the background worker once during startup prewarm so the host's `GameInput` IAT entry
-/// is resolved off the UI and render threads before the user opens the modal.
+/// Resolves fallback `winmm.dll` exports off the render thread during startup without calling
+/// `GameInputCreate` or `GetCurrentReading` prematurely before the modal is opened.
 pub fn prewarm() {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
-    touch_wanted();
+    let _ = resolve_joy_get_pos_ex();
+    let _ = resolve_joy_get_dev_caps_w();
 }
 
 /// Returns the latest non-blocking `(mask, connected)` snapshot from the title's `GameInput`
@@ -207,6 +261,7 @@ pub fn buttons() -> (u16, bool) {
 }
 
 /// Returns whether a `GameInput` gamepad was observed without spawning the worker thread.
+#[cfg(test)]
 pub fn is_connected() -> bool {
     GI_CONNECTED.load(Ordering::Acquire) || GI_REMEMBERED.load(Ordering::Acquire)
 }
@@ -242,15 +297,21 @@ pub fn stop(join: bool) {
     GI_REMEMBERED.store(false, Ordering::Release);
     WINMM_MASK.store(0, Ordering::Release);
     WINMM_CONNECTED.store(false, Ordering::Release);
-    *WANTED_AT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    WANTED_AT_MS.store(0, Ordering::Release);
+    WORKER_IDLE.store(true, Ordering::Release);
+    LOGGED_NO_BASE.store(false, Ordering::Release);
+    LOGGED_NO_IAT.store(false, Ordering::Release);
+    LOGGED_CREATE_FAIL.store(false, Ordering::Release);
+    LOGGED_SUPPRESSED.store(false, Ordering::Release);
+    for slot in &WINMM_VENDOR_KIND {
+        slot.store(0, Ordering::Release);
+    }
     ACTIVE_SHUTDOWN.store(false, Ordering::Release);
 }
 
 fn is_wanted() -> bool {
-    WANTED_AT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .is_some_and(|at| at.elapsed() <= IDLE_TIMEOUT)
+    let at = WANTED_AT_MS.load(Ordering::Acquire);
+    at != 0 && mono_ms().saturating_sub(at) <= IDLE_TIMEOUT_MS
 }
 
 fn readable_memory(address: *const u8, bytes: usize) -> bool {
@@ -476,8 +537,11 @@ fn find_gameinput_create(image_base: u64) -> Option<*const c_void> {
                 break;
             }
             let desc = read_copy::<PeImportDescriptor>(base.wrapping_add(off as usize))?;
-            if !plausible_descriptor(base, image_size, desc) {
+            if desc.name == 0 && desc.first_thunk == 0 {
                 break;
+            }
+            if !plausible_descriptor(base, image_size, desc) {
+                continue;
             }
             if ascii_name_equals(base, image_size, desc.name, b"GameInput.dll") {
                 return bound_gameinput_create(base, image_size, desc);
@@ -597,9 +661,12 @@ fn release_com(obj: NonNull<c_void>) {
 struct GameInputSession {
     create_fn: Option<*const c_void>,
     input_obj: Option<NonNull<c_void>>,
-    device: Option<NonNull<c_void>>,
+    get_reading_slot: Option<*const c_void>,
+    cached_reading_vtbl: usize,
+    cached_get_pad_slot: Option<*const c_void>,
     native_input_checked_at: Option<Instant>,
     native_input_present: bool,
+    iat_probed_base: u64,
 }
 
 impl GameInputSession {
@@ -607,32 +674,27 @@ impl GameInputSession {
         Self {
             create_fn: None,
             input_obj: None,
-            device: None,
+            get_reading_slot: None,
+            cached_reading_vtbl: 0,
+            cached_get_pad_slot: None,
             native_input_checked_at: None,
             native_input_present: false,
-        }
-    }
-
-    fn drop_device(&mut self) {
-        if let Some(dev) = self.device.take() {
-            release_com(dev);
+            iat_probed_base: 0,
         }
     }
 
     fn cleanup(&mut self) {
-        self.drop_device();
+        self.get_reading_slot = None;
+        self.cached_reading_vtbl = 0;
+        self.cached_get_pad_slot = None;
         if let Some(obj) = self.input_obj.take() {
             release_com(obj);
         }
     }
 
-    fn ensure_input_obj(&mut self) -> Option<NonNull<c_void>> {
-        if let Some(obj) = self.input_obj {
-            if readable_memory(obj.as_ptr().cast::<u8>(), size_of::<*const c_void>()) {
-                return Some(obj);
-            }
-            self.input_obj = None;
-            self.device = None;
+    fn ensure_input_obj(&mut self) -> Option<(NonNull<c_void>, *const c_void)> {
+        if let (Some(obj), Some(slot)) = (self.input_obj, self.get_reading_slot) {
+            return Some((obj, slot));
         }
         let create_ptr = self.create_fn?;
         let mut made: *mut c_void = std::ptr::null_mut();
@@ -643,26 +705,65 @@ impl GameInputSession {
             create(&raw mut made)
         };
         if made.is_null() {
+            if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
+                crate::log::line(&format!(
+                    "NativeQuit: GameInputCreate returned null (hr=0x{:08X})",
+                    hr as u32
+                ));
+            }
             return None;
         }
         let made_nn = NonNull::new(made)?;
         if hr < 0 {
+            if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
+                crate::log::line(&format!(
+                    "NativeQuit: GameInputCreate failed (hr=0x{:08X})",
+                    hr as u32
+                ));
+            }
             release_com(made_nn);
             return None;
         }
+        let Some(vtbl) = read_copy::<*const *const c_void>(made_nn.as_ptr().cast::<u8>()) else {
+            release_com(made_nn);
+            return None;
+        };
+        let Some(slot) = read_vtable_slot(vtbl, 4) else {
+            release_com(made_nn);
+            return None;
+        };
         self.input_obj = Some(made_nn);
-        Some(made_nn)
+        self.get_reading_slot = Some(slot);
+        Some((made_nn, slot))
     }
 
     fn poll(&mut self) -> (u16, bool) {
         let mode = core_fallback_mode();
         if mode == FallbackMode::Off {
-            self.drop_device();
+            if !LOGGED_SUPPRESSED.swap(true, Ordering::AcqRel) {
+                crate::log::line("NativeQuit: GameInput fallback disabled by VISE setting");
+            }
             return (0, false);
         }
         if self.create_fn.is_none() {
             let base = TARGET_IMAGE_BASE.load(Ordering::Acquire);
-            self.create_fn = find_gameinput_create(base);
+            if base == 0 {
+                if !LOGGED_NO_BASE.swap(true, Ordering::AcqRel) {
+                    crate::log::line(
+                        "NativeQuit: GameInput IAT lookup waiting for VISE target_image base",
+                    );
+                }
+                return (0, false);
+            }
+            if self.iat_probed_base != base {
+                self.iat_probed_base = base;
+                self.create_fn = find_gameinput_create(base);
+                if self.create_fn.is_none() && !LOGGED_NO_IAT.swap(true, Ordering::AcqRel) {
+                    crate::log::line(
+                        "NativeQuit: GameInput.dll IAT entry not present on this host; skipping GameInput fallback",
+                    );
+                }
+            }
         }
         let recheck_due = self
             .native_input_checked_at
@@ -672,23 +773,20 @@ impl GameInputSession {
             self.native_input_checked_at = Some(Instant::now());
         }
         if !should_query_gameinput(mode, self.native_input_present) {
-            self.drop_device();
+            if !LOGGED_SUPPRESSED.swap(true, Ordering::AcqRel) {
+                crate::log::line(
+                    "NativeQuit: GameInput fallback suppressed due to native_input.dll",
+                );
+            }
             return (0, false);
         }
-        let Some(input_obj) = self.ensure_input_obj() else {
+        let Some((input_obj, get_reading_slot)) = self.ensure_input_obj() else {
             return (0, false);
         };
         let input_raw = input_obj.as_ptr();
-        let Some(vtbl) = read_copy::<*const *const c_void>(input_raw.cast::<u8>()) else {
-            return (0, false);
-        };
-        let Some(get_reading_slot) = read_vtable_slot(vtbl, 4) else {
-            return (0, false);
-        };
         let mut reading: *mut c_void = std::ptr::null_mut();
-        let device_raw = self
-            .device
-            .map_or(std::ptr::null(), |d| d.as_ptr().cast_const());
+        // Query without pinning a single slot-0 device so active secondary controllers are never
+        // shadowed by an idle virtual or primary device.
         // SAFETY: slot 4 of `IGameInput` is `GetCurrentReading(kind, device, out_reading)`.
         let hr = unsafe {
             let get_reading: unsafe extern "system" fn(
@@ -697,59 +795,89 @@ impl GameInputSession {
                 *const c_void,
                 *mut *mut c_void,
             ) -> i32 = std::mem::transmute(get_reading_slot);
-            get_reading(input_raw, GI_KIND_GAMEPAD, device_raw, &raw mut reading)
+            get_reading(
+                input_raw,
+                GI_KIND_GAMEPAD,
+                std::ptr::null(),
+                &raw mut reading,
+            )
         };
         if reading.is_null() {
-            self.drop_device();
             return (0, false);
         }
         let Some(reading_nn) = NonNull::new(reading) else {
-            self.drop_device();
             return (0, false);
         };
         if hr < 0 {
             release_com(reading_nn);
-            self.drop_device();
             return (0, false);
         }
 
         let reading_raw = reading_nn.as_ptr();
-        let reading_vtbl = read_copy::<*const *const c_void>(reading_raw.cast::<u8>());
-        if self.device.is_none() {
-            if let Some(rv) = reading_vtbl {
-                if let Some(get_dev_slot) = read_vtable_slot(rv, 6) {
-                    let mut found: *mut c_void = std::ptr::null_mut();
-                    // SAFETY: slot 6 of `IGameInputReading` is `GetDevice(out_device)`.
-                    unsafe {
-                        let get_dev: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
-                            std::mem::transmute(get_dev_slot);
-                        get_dev(reading_raw, &raw mut found);
-                    }
-                    self.device = NonNull::new(found);
+        let get_pad_slot =
+            read_copy::<*const *const c_void>(reading_raw.cast::<u8>()).and_then(|rv| {
+                let rv_addr = rv as usize;
+                if rv_addr == self.cached_reading_vtbl && self.cached_get_pad_slot.is_some() {
+                    return self.cached_get_pad_slot;
                 }
-            }
-        }
+                let slot = read_vtable_slot(rv, 22)?;
+                self.cached_reading_vtbl = rv_addr;
+                self.cached_get_pad_slot = Some(slot);
+                Some(slot)
+            });
 
         let mut out = (0u16, false);
-        if let Some(rv) = reading_vtbl {
-            if let Some(get_pad_slot) = read_vtable_slot(rv, 22) {
-                let mut raw = GameInputGamepadState::default();
-                // SAFETY: slot 22 of `IGameInputReading` is `GetGamepadState(out_state)` (28-byte ABI).
-                let ok = unsafe {
-                    let get_pad: unsafe extern "system" fn(
-                        *mut c_void,
-                        *mut GameInputGamepadState,
-                    ) -> bool = std::mem::transmute(get_pad_slot);
-                    get_pad(reading_raw, &raw mut raw)
-                };
-                if ok {
-                    out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
-                }
+        if let Some(slot) = get_pad_slot {
+            let mut raw = GameInputGamepadState::default();
+            // SAFETY: slot 22 of `IGameInputReading` is `GetGamepadState(out_state)` (28-byte ABI).
+            let ok = unsafe {
+                let get_pad: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut GameInputGamepadState,
+                ) -> bool = std::mem::transmute(slot);
+                get_pad(reading_raw, &raw mut raw)
+            };
+            if ok {
+                out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
             }
         }
         release_com(reading_nn);
         out
     }
+}
+
+fn resolve_joy_get_dev_caps_w() -> Option<JoyGetDevCapsWFn> {
+    static FN: OnceLock<Option<JoyGetDevCapsWFn>> = OnceLock::new();
+    // SAFETY: resolves `joyGetDevCapsW` from `winmm.dll`; its ABI matches `JoyGetDevCapsWFn`.
+    *FN.get_or_init(|| unsafe {
+        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
+        if h.is_null() {
+            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, c"joyGetDevCapsW".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            JoyGetDevCapsWFn,
+        >(p))
+    })
+}
+
+fn winmm_slot_is_sony(idx: u32) -> bool {
+    let cached = WINMM_VENDOR_KIND[idx as usize].load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let is_sony = resolve_joy_get_dev_caps_w().is_some_and(|get_caps| {
+        let mut buf = [0u8; JOYCAPSW_SIZE as usize];
+        // SAFETY: `buf` is sized to `sizeof(JOYCAPSW)` (728 bytes) and `wMid` is the first `u16`.
+        let res = unsafe { get_caps(idx as usize, buf.as_mut_ptr(), JOYCAPSW_SIZE) };
+        res == 0 && u16::from_le_bytes([buf[0], buf[1]]) == SONY_VENDOR_ID
+    });
+    WINMM_VENDOR_KIND[idx as usize].store(if is_sony { 2 } else { 1 }, Ordering::Relaxed);
+    is_sony
 }
 
 fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
@@ -794,6 +922,7 @@ fn poll_winmm_bg() -> (u16, bool) {
                 now_ms.saturating_add(WINMM_EMPTY_RETRY_MS),
                 Ordering::Relaxed,
             );
+            WINMM_VENDOR_KIND[idx as usize].store(0, Ordering::Relaxed);
             continue;
         }
         WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
@@ -810,12 +939,7 @@ fn poll_winmm_bg() -> (u16, bool) {
                 mask |= PAD_RIGHT;
             }
         }
-        if (info.dw_buttons & 0x0002) != 0 {
-            mask |= PAD_A;
-        }
-        if (info.dw_buttons & 0x0004) != 0 {
-            mask |= PAD_B;
-        }
+        mask |= winmm_buttons_to_mask(info.dw_buttons, winmm_slot_is_sony(idx));
     }
     (mask, any_connected)
 }
@@ -827,7 +951,11 @@ fn worker_main() {
             GI_MASK.store(0, Ordering::Release);
             WINMM_MASK.store(0, Ordering::Release);
             WINMM_WANTED.store(false, Ordering::Release);
-            std::thread::park_timeout(IDLE_SLEEP);
+            WORKER_IDLE.store(true, Ordering::Release);
+            if !is_wanted() && !STOP.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            WORKER_IDLE.store(false, Ordering::Release);
             continue;
         }
 
@@ -838,17 +966,18 @@ fn worker_main() {
             GI_REMEMBERED.store(true, Ordering::Release);
         }
 
-        if !gi_conn && WINMM_WANTED.swap(false, Ordering::AcqRel) {
+        if WINMM_WANTED.swap(false, Ordering::AcqRel) {
             let (wm_mask, wm_conn) = poll_winmm_bg();
             WINMM_MASK.store(wm_mask, Ordering::Release);
             WINMM_CONNECTED.store(wm_conn, Ordering::Release);
-        } else if gi_conn {
+        } else {
             WINMM_MASK.store(0, Ordering::Release);
             WINMM_CONNECTED.store(false, Ordering::Release);
         }
 
         std::thread::park_timeout(POLL_INTERVAL);
     }
+    WORKER_IDLE.store(true, Ordering::Release);
     session.cleanup();
 }
 
@@ -859,9 +988,9 @@ mod tests {
 
     use super::{
         find_gameinput_create, gameinput_state_to_mask, is_connected, is_native_input_basename,
-        rva_in_image, set_target_image_base, should_query_gameinput, stop, FallbackMode,
-        GameInputGamepadState, GameInputSession, PeImportDescriptor, GI_BUTTON_A, GI_BUTTON_B,
-        GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A, PAD_B, PAD_LEFT, PAD_RIGHT,
+        rva_in_image, set_target_image_base, should_query_gameinput, stop, winmm_buttons_to_mask,
+        FallbackMode, GameInputGamepadState, GameInputSession, PeImportDescriptor, GI_BUTTON_A,
+        GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A, PAD_B, PAD_LEFT, PAD_RIGHT,
     };
 
     unsafe extern "system" fn dummy_gameinput_create(_out: *mut *mut c_void) -> i32 {
@@ -1127,10 +1256,22 @@ mod tests {
         assert_eq!(mask2, 0);
 
         sess.cleanup();
-        assert!(FAKE_RELEASES.load(Ordering::Relaxed) >= 3);
+        assert!(FAKE_RELEASES.load(Ordering::Relaxed) >= 2);
 
         set_target_image_base(0);
         stop(true);
         assert!(!is_connected());
+    }
+
+    #[test]
+    fn winmm_buttons_map_differently_for_sony_vs_standard_controllers() {
+        // Xbox / Switch / standard DirectInput: button 1 = A (Confirm), button 2 = B (Cancel).
+        assert_eq!(winmm_buttons_to_mask(0x0001, false), PAD_A);
+        assert_eq!(winmm_buttons_to_mask(0x0002, false), PAD_B);
+        assert_eq!(winmm_buttons_to_mask(0x0004, false), 0);
+        // Sony PlayStation HID: button 2 = Cross (Confirm), button 3 = Circle (Cancel).
+        assert_eq!(winmm_buttons_to_mask(0x0001, true), 0);
+        assert_eq!(winmm_buttons_to_mask(0x0002, true), PAD_A);
+        assert_eq!(winmm_buttons_to_mask(0x0004, true), PAD_B);
     }
 }

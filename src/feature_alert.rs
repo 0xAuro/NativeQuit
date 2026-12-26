@@ -200,7 +200,10 @@ pub fn peek_pending() -> Option<UpdateNotice> {
     })
 }
 
-/// Marks the front pending feature alert as seen on disk once it starts displaying.
+static PENDING_SEEN_WRITE: Mutex<Option<(&'static str, PathBuf)>> = Mutex::new(None);
+static HAS_PENDING_SEEN_WRITE: AtomicBool = AtomicBool::new(false);
+
+/// Queues the front pending feature alert to be persisted off the DX12 Present thread.
 pub fn mark_shown() {
     let entry = {
         let guard = PENDING
@@ -210,6 +213,23 @@ pub fn mark_shown() {
             .as_ref()
             .and_then(|q| q.entries.front().map(|f| (f.id, q.path.clone())))
     };
+    if let Some((id, path)) = entry {
+        *PENDING_SEEN_WRITE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((id, path));
+        HAS_PENDING_SEEN_WRITE.store(true, Ordering::Release);
+    }
+}
+
+/// Flushes any queued seen-feature write on the script tick or shutdown (never inside `on_hud`).
+pub fn flush_pending_seen() {
+    if !HAS_PENDING_SEEN_WRITE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let entry = PENDING_SEEN_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some((id, path)) = entry {
         if let Err(err) = record_seen(&path, id) {
             log::line(&format!(
