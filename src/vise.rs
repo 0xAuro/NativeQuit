@@ -881,6 +881,13 @@ const SAVE_RELEASE_DELAY_MS: u64 = 240;
 /// The question was asked on the game's alert, or not at all: nothing of the panel is drawn on
 /// the way out, only the ring or the fade to black.
 static CLOSING_WITHOUT_PANEL: AtomicBool = AtomicBool::new(false);
+/// The bottom confirmation modal is drawn over a dimmed, buttonless native alert.
+static MODAL_OVER_NATIVE_ALERT: AtomicBool = AtomicBool::new(false);
+/// The bottom confirmation modal is specifically confirming "Quit Without Saving".
+static MODAL_CONFIRMING_UNSAVED: AtomicBool = AtomicBool::new(false);
+/// When the bottom confirmation modal finishes fading out after pressing No, restore the
+/// 3-button native Exit Game alert instead of returning straight to the Pause Menu.
+static MODAL_RESTORE_ALERT_ON_CLOSE: AtomicBool = AtomicBool::new(false);
 /// How long the save may wait for the game to run under the alert before the alert gives way.
 const ALERT_RESUME_GRACE_MS: u64 = 2_000;
 /// The script thread is stopped, not just late.
@@ -1436,18 +1443,37 @@ fn release_pause_page_to_host(restore_focus: bool) {
 
 fn close_modal_now() {
     // The picture behind the panel has no button: nothing else would take it down.
-    native_alert::close();
+    native_alert::close_on_title_thread();
+    MODAL_OVER_NATIVE_ALERT.store(false, Ordering::Release);
+    MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
+    MODAL_RESTORE_ALERT_ON_CLOSE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
     release_pause_page_to_host(false);
 }
 
+const fn should_restore_alert_on_modal_cancel(
+    over_native_alert: bool,
+    confirming_unsaved: bool,
+    hud_can_close_alert: bool,
+) -> bool {
+    over_native_alert && confirming_unsaved && hud_can_close_alert
+}
+
 fn start_modal_close(selected: ModalButton) {
-    // The picture behind the panel, if any.
-    native_alert::close();
+    let restore = should_restore_alert_on_modal_cancel(
+        MODAL_OVER_NATIVE_ALERT.load(Ordering::Acquire),
+        MODAL_CONFIRMING_UNSAVED.load(Ordering::Acquire),
+        native_alert::hud_can_close_alert(),
+    );
+    MODAL_RESTORE_ALERT_ON_CLOSE.store(restore, Ordering::Release);
+    if !restore {
+        // Runs on `on_hud`, which may lack title TLS on external D3D11 overlays (e.g. Frame Gen).
+        let _ = native_alert::try_close_off_thread(monotonic_ms());
+    }
     // Keep MODAL_VISIBLE true and hold pause-page ownership until the 160ms fade-out
     // completes so the B/Esc press that closed the prompt is swallowed by `on_pause_command`
-    // and cannot leak through to exit the Pause Menu.
+    // and cannot leak through to cancel the restored 3-button alert or exit the Pause Menu.
     MODAL_OPEN.store(false, Ordering::Release);
     LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
     *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::FadingOut {
@@ -1602,8 +1628,8 @@ fn alert_holds_the_game(saving_ms: u64, last_tick_ms: u64, now_ms: u64) -> bool 
         && now_ms.saturating_sub(last_tick_ms) >= ALERT_TICK_STOPPED_MS
 }
 
-/// The save needs the game to run. If it stays stopped under the alert, the alert is taken down
-/// and the screen stays black instead.
+/// The save needs the game to run. If it stays stopped under the alert, ask the host to take
+/// the alert down safely (never invoking raw game functions from off-thread drivers).
 fn give_way_if_alert_holds_the_game(now: u64) {
     if !native_alert::is_open() {
         return;
@@ -1614,7 +1640,7 @@ fn give_way_if_alert_holds_the_game(now: u64) {
     };
     if alert_holds_the_game(saving_ms, LAST_TICK_MS.load(Ordering::Relaxed), now) {
         log::line("NativeQuit: alert: the game does not run under it, going on without");
-        native_alert::close();
+        let _ = native_alert::try_close_off_thread(now);
     }
 }
 
@@ -1746,8 +1772,12 @@ fn quit_without_saving() {
     quit_modal::request_clean_exit();
 }
 
-/// Opens the drawn panel over the Pause Menu, which stops taking input until it closes.
-fn open_panel(saves: bool) {
+/// Opens the drawn panel over the Pause Menu (or over a dimmed buttonless native alert),
+/// holding pause-page input ownership until it closes.
+fn open_panel(saves: bool, over_native_alert: bool, confirming_unsaved: bool) {
+    MODAL_OVER_NATIVE_ALERT.store(over_native_alert, Ordering::Release);
+    MODAL_CONFIRMING_UNSAVED.store(confirming_unsaved, Ordering::Release);
+    MODAL_RESTORE_ALERT_ON_CLOSE.store(false, Ordering::Release);
     let open_log = initialize_modal_open_input(saves);
     let active_fn = {
         let guard = SESSION
@@ -1766,23 +1796,122 @@ fn open_panel(saves: bool) {
     log::line(&open_log);
 }
 
-/// The player's answer on the game's own alert. Called on the Pause Menu thread.
-fn on_alert_choice(choice: AlertChoice) {
-    // The press that answered must not select the row again.
-    LAST_CLOSED_MS.store(monotonic_ms(), Ordering::Release);
-    if native_alert::needs_confirmation(choice, MODAL_SAVES.load(Ordering::Acquire))
-        && is_hud_drawing()
-    {
-        // From here on it is the plain yes/no panel, with its warning about unsaved progress.
-        MODAL_SAVES.store(false, Ordering::Release);
-        open_panel(false);
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsavedConfirmAction {
+    /// Keep the native alert background + text dimmed behind the bottom YES/NO modal.
+    ModalOverDimmedAlert,
+    /// HUD cannot close a buttonless native alert (e.g. external D3D11 Frame Gen overlay):
+    /// close the alert on the title thread first, then show the bottom YES/NO modal.
+    ModalOverPauseMenu,
+    /// No overlay is drawing: ask YES/NO directly on the native alert.
+    NativeTwoButtonAlert,
+}
+
+const fn select_unsaved_confirm_action(
+    hud_drawing: bool,
+    hud_can_close_alert: bool,
+) -> UnsavedConfirmAction {
+    if !hud_drawing {
+        UnsavedConfirmAction::NativeTwoButtonAlert
+    } else if hud_can_close_alert {
+        UnsavedConfirmAction::ModalOverDimmedAlert
+    } else {
+        UnsavedConfirmAction::ModalOverPauseMenu
     }
-    CLOSING_WITHOUT_PANEL.store(choice != AlertChoice::Cancel, Ordering::Release);
+}
+
+/// Snapshots controller, keyboard, and mouse activity so `INPUT_IS_GAMEPAD` stays accurate
+/// even when the native alert handled the prompt without opening the drawn panel.
+fn refresh_input_device_state() {
+    let pad_info = PAD_POLLER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+    let kb_active = KEY_POLLER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+    MOUSE_TRACKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+    let mouse_active = MouseTracker::is_left_button_down_in_foreground();
+    let now = monotonic_ms();
+    let last_kb = LAST_KB_INPUT_MS.load(Ordering::Acquire);
+    let recent_kb = last_kb != 0 && now.saturating_sub(last_kb) < RECENT_KB_OPEN_WINDOW_MS;
+    let already_init = INPUT_DEVICE_INIT.swap(true, Ordering::AcqRel);
+    let prev_is_pad = INPUT_IS_GAMEPAD.load(Ordering::Acquire);
+    let open_is_pad = resolve_opening_gamepad_mode(
+        already_init,
+        prev_is_pad,
+        pad_info.active,
+        pad_info.connected,
+        kb_active || mouse_active,
+        recent_kb,
+    );
+    INPUT_IS_GAMEPAD.store(open_is_pad, Ordering::Release);
+}
+
+/// The player's answer on the game's own alert. Called on the Pause Menu title thread.
+fn on_alert_choice(choice: AlertChoice) {
+    let now = monotonic_ms();
+    // The press that answered must not select the row again.
+    LAST_CLOSED_MS.store(now, Ordering::Release);
     match choice {
-        AlertChoice::SaveAndQuit => start_save_then_quit(false),
-        AlertChoice::QuitWithoutSaving => quit_without_saving(),
-        AlertChoice::Cancel => {}
+        AlertChoice::Cancel => {
+            native_alert::close_on_title_thread();
+        }
+        AlertChoice::BackToThree => {
+            LAST_OPENED_MS.store(now, Ordering::Release);
+            if !native_alert::restore_three_button_alert() {
+                native_alert::close_on_title_thread();
+            }
+        }
+        AlertChoice::ConfirmUnsaved => {
+            // Stamp open time before transitioning so `on_tick` cannot race and close it.
+            LAST_OPENED_MS.store(now, Ordering::Release);
+            match select_unsaved_confirm_action(
+                is_hud_drawing(),
+                native_alert::hud_can_close_alert(),
+            ) {
+                UnsavedConfirmAction::ModalOverDimmedAlert => {
+                    let over_alert = native_alert::show_backdrop_with_text();
+                    if !over_alert {
+                        native_alert::close_on_title_thread();
+                    }
+                    MODAL_SAVES.store(false, Ordering::Release);
+                    open_panel(false, over_alert, true);
+                }
+                UnsavedConfirmAction::ModalOverPauseMenu => {
+                    native_alert::close_on_title_thread();
+                    MODAL_SAVES.store(false, Ordering::Release);
+                    open_panel(false, false, true);
+                }
+                UnsavedConfirmAction::NativeTwoButtonAlert => {
+                    if !native_alert::show_confirm_unsaved() {
+                        native_alert::close_on_title_thread();
+                    }
+                }
+            }
+        }
+        AlertChoice::QuitWithoutSaving => {
+            if !is_hud_drawing() {
+                native_alert::close_on_title_thread();
+            }
+            CLOSING_WITHOUT_PANEL.store(true, Ordering::Release);
+            quit_without_saving();
+        }
+        AlertChoice::SaveAndQuit => {
+            refresh_input_device_state();
+            let keep_alert = is_hud_drawing()
+                && native_alert::hud_can_close_alert()
+                && native_alert::show_saving(None);
+            if !keep_alert {
+                native_alert::close_on_title_thread();
+            }
+            CLOSING_WITHOUT_PANEL.store(keep_alert, Ordering::Release);
+            start_save_then_quit(false);
+        }
     }
 }
 
@@ -1811,9 +1940,10 @@ fn sync_native_alert() {
 }
 
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
+    native_alert::drain_pending_close_on_title_thread();
     if should_ignore_pause_select(
         QUITTING.load(Ordering::Acquire),
-        MODAL_OPEN.load(Ordering::Acquire),
+        MODAL_OPEN.load(Ordering::Acquire) || native_alert::is_open(),
         MODAL_VISIBLE.load(Ordering::Acquire),
         LAST_CLOSED_MS.load(Ordering::Acquire),
         monotonic_ms(),
@@ -1843,7 +1973,12 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
         save_failed_before,
     ) {
         PauseSelectAction::SaveAndQuit => {
-            if native && is_hud_drawing() && native_alert::show_saving(Some(background)) {
+            refresh_input_device_state();
+            if native
+                && is_hud_drawing()
+                && native_alert::hud_can_close_alert()
+                && native_alert::show_saving(Some(background))
+            {
                 CLOSING_WITHOUT_PANEL.store(true, Ordering::Release);
             }
             start_save_then_quit(false);
@@ -1856,12 +1991,16 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
         PauseSelectAction::ShowModal => {}
     }
 
-    if native && native_alert::show(saves, background) {
+    if native {
+        // Stamp open time before publishing `ALERT` so `on_tick` cannot race and auto-close it.
         LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
-        return 1;
+        if native_alert::show(saves, background) {
+            refresh_input_device_state();
+            return 1;
+        }
     }
 
-    open_panel(saves);
+    open_panel(saves, false, false);
     1
 }
 
@@ -1870,6 +2009,7 @@ unsafe extern "C" fn on_pause_command(
     _entry: ViseHandle,
     _cmd: *const VisePauseCommand,
 ) -> i32 {
+    native_alert::drain_pending_close_on_title_thread();
     // Swallow Pause Menu commands while the modal is visible, and also during the brief
     // post-confirm window of "Save and quit" so the confirming A/Enter press cannot leak
     // into a Pause Menu submenu before we release the page and send Esc.
@@ -2377,12 +2517,13 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
             let opened_ms = LAST_OPENED_MS.load(Ordering::Acquire);
             let past_open_debounce =
                 opened_ms == 0 || now.saturating_sub(opened_ms) >= KEY_OPEN_DEBOUNCE_MS;
-            if (m.clicked || (m.moved && past_open_debounce))
+            let clicked = m.clicked && past_open_debounce;
+            if (clicked || (m.moved && past_open_debounce))
                 && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel)
             {
                 log::line(&format!(
                     "NativeQuit: modal input switched to keyboard via mouse (clicked={} moved={})",
-                    m.clicked, m.moved
+                    clicked, m.moved
                 ));
             }
             let above_sheet = m.y < geom.base_panel_y;
@@ -2393,17 +2534,17 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
             if st.choices {
                 out.hover_cancel = hovered == Some(ModalButton::Cancel);
                 match hovered {
-                    Some(button) if m.clicked => st.choose(button),
+                    Some(button) if clicked => st.choose(button),
                     Some(button) if m.moved && button != ModalButton::Cancel => {
                         st.selected = button;
                     }
-                    None if m.clicked && above_sheet => st.choose(ModalButton::Cancel),
+                    None if clicked && above_sheet => st.choose(ModalButton::Cancel),
                     _ => {}
                 }
             } else {
                 out.hover_yes = hit(m.x, m.y, geom.yes_x, geom.opt_y, geom.opt_w, geom.opt_h);
                 out.hover_no = hit(m.x, m.y, geom.no_x, geom.opt_y, geom.opt_w, geom.opt_h);
-                if m.clicked {
+                if clicked {
                     if out.hover_yes {
                         st.choose(ModalButton::Quit);
                     } else if out.hover_no || above_sheet {
@@ -2474,10 +2615,25 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
             let t = started.elapsed().as_secs_f32() / MODAL_FADE_OUT_S;
             if t >= 1.0 {
                 *anim = ModalAnim::Hidden;
+                let restore_alert = MODAL_RESTORE_ALERT_ON_CLOSE.swap(false, Ordering::AcqRel);
                 MODAL_VISIBLE.store(false, Ordering::Release);
+                MODAL_OVER_NATIVE_ALERT.store(false, Ordering::Release);
+                MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
                 drop(anim);
                 if !QUITTING.load(Ordering::Acquire) {
-                    release_pause_page_to_host(true);
+                    if restore_alert {
+                        LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
+                        if native_alert::hud_can_close_alert()
+                            && native_alert::restore_three_button_alert()
+                        {
+                            release_pause_page_to_host(false);
+                        } else {
+                            let _ = native_alert::try_close_off_thread(monotonic_ms());
+                            release_pause_page_to_host(true);
+                        }
+                    } else {
+                        release_pause_page_to_host(true);
+                    }
                 }
                 return None;
             }
@@ -2697,12 +2853,22 @@ unsafe fn render_modal_backdrop_and_copy(
         (draw.draw_rect)(
             draw.ctx, 0.0, panel_y, geom.vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0,
         );
+        let target_title_px = 48.0 * geom.scale;
+        let title_px = fit_text_px(
+            draw,
+            title,
+            target_title_px,
+            (22.0 * geom.scale).max(14.0),
+            geom.content_max_w,
+            VISE_FONT_BOLD,
+        );
+        let title_y = panel_y + 36.0 * geom.scale + (target_title_px - title_px) * 0.5;
         draw_crisp_text(
             draw,
             geom.margin_x,
-            panel_y + 36.0 * geom.scale,
+            title_y,
             static_view(title),
-            48.0 * geom.scale,
+            title_px,
             VISE_FONT_BOLD,
             0.97,
             0.97,
@@ -2771,10 +2937,17 @@ unsafe fn render_modal_sheet(
     let prompts_alpha = frame.alpha * (1.0 - busy_t);
     let panel_y = (geom.base_panel_y + frame.slide_y).round();
     let draw_opt_y = geom.opt_y + frame.slide_y;
-    let scrim_alpha = 0.38 * frame.alpha + 0.62 * busy_t;
+    let base_scrim = if MODAL_OVER_NATIVE_ALERT.load(Ordering::Acquire) {
+        0.48
+    } else {
+        0.38
+    };
+    let scrim_alpha = base_scrim * frame.alpha + (1.0 - base_scrim) * busy_t;
     let showing_saving = frame.saving_elapsed.is_some() || after_save;
     let title = if showing_saving {
-        strings.save_and_quit
+        strings.exiting_title
+    } else if MODAL_CONFIRMING_UNSAVED.load(Ordering::Acquire) {
+        strings.confirm_unsaved_title
     } else {
         strings.modal_title
     };
@@ -3993,7 +4166,7 @@ fn maybe_sync_target_image() {
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now = monotonic_ms();
     LAST_TICK_MS.store(now, Ordering::Relaxed);
-    native_alert::on_script_tick();
+    native_alert::drain_pending_close_on_title_thread();
     maybe_sync_target_image();
     tick_save_flow();
     if SAVE_FLOW_ACTIVE.load(Ordering::Acquire) && !is_hud_drawing() {
@@ -4019,7 +4192,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         now,
     ) {
         log::line("NativeQuit: alert: the game resumed without an answer");
-        native_alert::close();
+        native_alert::close_on_title_thread();
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     if ticks >= REGISTER_DELAY_TICKS {
@@ -4089,9 +4262,10 @@ pub unsafe extern "C" fn vise_plugin_init(
         return VISE_ERR_ABI_MISMATCH;
     }
     HOST_ABI_MINOR.store(abi_minor, Ordering::Release);
-    let Some(_log_fn) = host_ptr::<ViseLogFn>(host, 16) else {
+    let Some(log_fn) = host_ptr::<ViseLogFn>(host, 16) else {
         return VISE_ERR_INVALID_ARG;
     };
+    native_alert::set_host_module_from_fn(log_fn as usize);
     let Some(register_tick) = host_ptr::<ViseRegisterTickFn>(host, 24) else {
         return VISE_ERR_INVALID_ARG;
     };
@@ -4270,6 +4444,9 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
     HUD_ACTIVE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);
     MODAL_VISIBLE.store(false, Ordering::Release);
+    MODAL_OVER_NATIVE_ALERT.store(false, Ordering::Release);
+    MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
+    MODAL_RESTORE_ALERT_ON_CLOSE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
     close_closing_event();
     *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
@@ -4316,8 +4493,8 @@ mod closing_panel_tests {
     use super::*;
 
     #[test]
-    fn a_panel_closed_by_the_game_takes_its_picture_along() {
-        native_alert::pretend_backdrop();
+    fn a_panel_closed_by_the_game_takes_its_alert_along() {
+        native_alert::pretend_answered();
         assert!(native_alert::is_open() && !native_alert::is_asking());
         close_modal_now();
         assert!(!native_alert::is_open());
@@ -4333,6 +4510,26 @@ mod closing_panel_tests {
     #[test]
     fn screen_is_covered_before_the_pause_menu_is_released() {
         assert!(CLOSING_FADE_S * 1000.0 < SAVE_RELEASE_DELAY_MS as f32);
+    }
+
+    #[test]
+    fn unsaved_confirm_picks_safe_surface_for_every_host_hud_mode() {
+        assert_eq!(
+            select_unsaved_confirm_action(true, true),
+            UnsavedConfirmAction::ModalOverDimmedAlert
+        );
+        assert_eq!(
+            select_unsaved_confirm_action(true, false),
+            UnsavedConfirmAction::ModalOverPauseMenu
+        );
+        assert_eq!(
+            select_unsaved_confirm_action(false, true),
+            UnsavedConfirmAction::NativeTwoButtonAlert
+        );
+        assert_eq!(
+            select_unsaved_confirm_action(false, false),
+            UnsavedConfirmAction::NativeTwoButtonAlert
+        );
     }
 }
 
@@ -4792,5 +4989,13 @@ mod toast_board_tests {
         raw.size = 16;
         // SAFETY: `raw` has a valid `size` header field (`16 < base_sz`).
         assert!(unsafe { DrawView::from_raw(&raw const raw) }.is_none());
+    }
+
+    #[test]
+    fn restore_alert_on_modal_cancel_requires_dimmed_unsaved_modal_and_hud_tls() {
+        assert!(should_restore_alert_on_modal_cancel(true, true, true));
+        assert!(!should_restore_alert_on_modal_cancel(false, true, true));
+        assert!(!should_restore_alert_on_modal_cancel(true, false, true));
+        assert!(!should_restore_alert_on_modal_cancel(true, true, false));
     }
 }
