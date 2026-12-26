@@ -740,7 +740,11 @@ pub unsafe fn draw_text(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::PoisonError;
+
     use super::*;
+
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn detects_cjk_and_keeps_latin_cyrillic_on_native_path() {
@@ -810,6 +814,9 @@ mod tests {
             LAST_DESTROYED.store(id, Ordering::Relaxed);
         }
 
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         reset();
         let ctx = 0xCAFEusize as *mut c_void;
         for idx in 0..(MAX_CACHE_ENTRIES + 2) {
@@ -882,6 +889,9 @@ mod tests {
             "expected <= {MAX_CANVAS_DIM}px width, got {w}x{h}"
         );
 
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         reset();
         let ctx = ptr::null_mut();
         // SAFETY: mock callbacks match VISE ABI signatures and do not dereference `ctx`.

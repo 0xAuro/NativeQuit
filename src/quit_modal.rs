@@ -659,13 +659,10 @@ fn sample_combined_mask() -> CombinedPadSample {
     // cooldown, while connected Xbox pads read live hardware state with zero SDL pump lag.
     let (xi_mask, xi_connected) = sample_xinput_mask();
     // PlayStation pads from HID: neither XInput nor, on some hosts, SDL3 sees them (sony_hid.rs).
-    // Skip waking/spawning the HID enumerator thread when an Xbox/XInput pad is already active
-    // and startup prewarm did not see a PlayStation pad, avoiding a modal-open hitch.
-    let (sony_mask, sony_connected) = if !xi_connected || crate::sony_hid::is_connected() {
-        (crate::sony_hid::buttons(), crate::sony_hid::is_connected())
-    } else {
-        (0, false)
-    };
+    // Always poll lock-free while the modal is open so a PlayStation Bluetooth pad woken up after
+    // launch still works even when an Xbox controller or virtual XInput slot is also present.
+    let sony_mask = crate::sony_hid::buttons();
+    let sony_connected = crate::sony_hid::is_connected();
     let physical_connected = sdl_connected || xi_connected || sony_connected;
     let mods_or_kb_active = any_tracked_key_or_modifier_down();
     // Strict fallback contract: only query the title's `GameInput` bridge when no physical
