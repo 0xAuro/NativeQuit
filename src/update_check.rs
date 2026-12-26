@@ -766,7 +766,11 @@ pub fn check_vise_version(plugin_dir: Option<&Path>) {
     let exe = std::env::current_exe().ok();
     let Some((path, json)) = vise_manifest_candidates(plugin_dir, exe.as_deref())
         .into_iter()
-        .find_map(|p| std::fs::read_to_string(&p).ok().map(|text| (p, text)))
+        .find_map(|p| {
+            crate::read_bounded_utf8(&p, crate::MAX_CONFIG_FILE_BYTES)
+                .ok()
+                .map(|text| (p, text))
+        })
     else {
         log::line("NativeQuit: vise-bundle.json not found; skipping VISE version check");
         return;

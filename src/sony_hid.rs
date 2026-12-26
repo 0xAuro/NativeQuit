@@ -464,13 +464,16 @@ mod reader {
                     continue;
                 }
                 let len = (size as usize - start) / 2;
-                let path = std::slice::from_raw_parts((*detail).DevicePath.as_ptr(), len);
-                let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                let path_ptr = storage.as_ptr().cast::<u16>().add(start / 2);
+                let path = std::slice::from_raw_parts(path_ptr, len);
+                let Some(end) = path.iter().position(|&c| c == 0) else {
+                    continue;
+                };
                 let path_key = String::from_utf16_lossy(&path[..end]).to_ascii_lowercase();
                 if already_open.iter().any(|k| k == &path_key) {
                     continue;
                 }
-                if let Some(pad) = open(path, path_key) {
+                if let Some(pad) = open(&path[..=end], path_key) {
                     found.push(pad);
                 }
             }
