@@ -623,6 +623,19 @@ struct CombinedPadSample {
     winmm_connected: bool,
 }
 
+/// Suppresses `GameInput` fallback briefly after a keyboard key or modifier is released so
+/// virtual KB-to-gamepad readings cannot flicker prompts to Xbox on key release.
+const KB_GAMEINPUT_HOLDOFF_MS: u64 = 250;
+static LAST_KB_OR_MOD_DOWN_MS: AtomicU64 = AtomicU64::new(0);
+
+fn modal_mono_ms() -> u64 {
+    (XINPUT_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+const fn is_kb_or_mod_recently_active(kb_now: bool, last_down_ms: u64, now_ms: u64) -> bool {
+    kb_now || (last_down_ms != 0 && now_ms.saturating_sub(last_down_ms) < KB_GAMEINPUT_HOLDOFF_MS)
+}
+
 fn any_tracked_key_or_modifier_down() -> bool {
     // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
     unsafe {
@@ -664,7 +677,13 @@ fn sample_combined_mask() -> CombinedPadSample {
     let sony_mask = crate::sony_hid::buttons();
     let sony_connected = crate::sony_hid::is_connected();
     let physical_connected = sdl_connected || xi_connected || sony_connected;
-    let mods_or_kb_active = any_tracked_key_or_modifier_down();
+    let now_ms = modal_mono_ms();
+    let kb_now = any_tracked_key_or_modifier_down();
+    if kb_now {
+        LAST_KB_OR_MOD_DOWN_MS.store(now_ms, Ordering::Release);
+    }
+    let last_kb_ms = LAST_KB_OR_MOD_DOWN_MS.load(Ordering::Acquire);
+    let mods_or_kb_active = is_kb_or_mod_recently_active(kb_now, last_kb_ms, now_ms);
     // Strict fallback contract: only query the title's `GameInput` bridge when no physical
     // backend (`SDL3`, `XInput`, `sony_hid`) sees a controller AND no tracked keyboard keys or
     // `Ctrl`/`Alt` modifiers are held. Prevents host virtual KB-to-gamepad devices from turning
@@ -707,6 +726,19 @@ fn sample_combined_mask() -> CombinedPadSample {
 
 static PREWARM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static HELPER_THREADS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static HELPER_ABORT: AtomicBool = AtomicBool::new(false);
+
+fn helper_wait(dur: Duration) -> bool {
+    let start = Instant::now();
+    while !HELPER_ABORT.load(Ordering::Acquire) {
+        let remaining = dur.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::park_timeout(remaining);
+    }
+    true
+}
 
 fn track_helper_thread(handle: JoinHandle<()>) {
     let mut guard = HELPER_THREADS
@@ -719,6 +751,7 @@ fn track_helper_thread(handle: JoinHandle<()>) {
 /// Joins short-lived background helper threads (`nq-audio-fade`, `nq-sdl-start`, `nq-esc-release`)
 /// on non-quitting plugin unloads / hot-reloads before `FreeLibrary`.
 pub fn join_helper_threads(join: bool) {
+    HELPER_ABORT.store(true, Ordering::Release);
     let handles: Vec<JoinHandle<()>> = std::mem::take(
         &mut *HELPER_THREADS
             .lock()
@@ -730,6 +763,7 @@ pub fn join_helper_threads(join: bool) {
             let _ = h.join();
         }
     }
+    HELPER_ABORT.store(false, Ordering::Release);
 }
 
 /// Pre-warms `XInput`, SDL3, `winmm`, and Sony HID handles off the render/UI thread at startup
@@ -747,7 +781,7 @@ pub fn prewarm_input_backends() {
             let _ = resolve_sdl3_api();
             let _ = resolve_xinput_get_state();
             let _ = sample_xinput_mask();
-            let _ = crate::sony_hid::buttons();
+            crate::sony_hid::prewarm_scan_once();
             crate::game_input::prewarm();
         })
         .ok();
@@ -1132,18 +1166,19 @@ fn press_sdl3_start() -> bool {
         let joy_ptr = joy_addr as *mut c_void;
         // Let the host's SDL polling loop open the virtual pad in its idle state first,
         // so setting Start produces a clean rising edge.
-        std::thread::sleep(Duration::from_millis(30));
-        // SAFETY: `joy_ptr` and `id` were opened/attached above and are owned exclusively by this
-        // closure until closed and detached below.
-        unsafe {
-            let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, true);
+        if !helper_wait(Duration::from_millis(30)) {
+            // SAFETY: `joy_ptr` and `id` were opened/attached above and are owned exclusively by
+            // this closure until closed and detached below.
+            unsafe {
+                let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, true);
+            }
+            let _ = helper_wait(Duration::from_millis(90));
+            // SAFETY: `joy_ptr` and `id` remain live until closed and detached immediately below.
+            unsafe {
+                let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, false);
+            }
+            let _ = helper_wait(Duration::from_millis(30));
         }
-        std::thread::sleep(Duration::from_millis(90));
-        // SAFETY: `joy_ptr` and `id` remain live until closed and detached immediately below.
-        unsafe {
-            let _ = (api.set_virtual_button)(joy_ptr, SDL_GAMEPAD_BUTTON_START, false);
-        }
-        std::thread::sleep(Duration::from_millis(30));
         // SAFETY: releases the joystick handle and detaches the virtual device we created above.
         unsafe {
             (api.close_joystick)(joy_ptr);
@@ -1196,7 +1231,7 @@ fn send_escape_key() -> bool {
         return false;
     }
     let release = move || {
-        std::thread::sleep(Duration::from_millis(60));
+        let _ = helper_wait(Duration::from_millis(60));
         let up = key(KEYEVENTF_KEYUP);
         // SAFETY: `up` is a single initialized `INPUT` struct of byte size `size`.
         unsafe { SendInput(1, &raw const up, size) };
@@ -1239,7 +1274,9 @@ fn try_vise_pause_close() -> bool {
             return false;
         }
         let copied_size = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        if copied_size < VISE_GAMEUI_API_PAUSE_CLOSE_SIZE {
+        let version = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let available = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        if copied_size < VISE_GAMEUI_API_PAUSE_CLOSE_SIZE || version != 1 || available == 0 {
             return false;
         }
         let ctx = std::ptr::read_unaligned(
@@ -1367,7 +1404,7 @@ fn write_audio_restore_marker(vol: f32) {
             let _ = std::fs::create_dir_all(parent);
         }
         let payload = format!("{vol:.4}\n");
-        let tmp = path.with_extension("txt.tmp");
+        let tmp = path.with_file_name(format!("audio_restore.txt.tmp.{}", std::process::id()));
         let wrote_atomic = std::fs::File::create(&tmp)
             .and_then(|mut f| {
                 f.write_all(payload.as_bytes())?;
@@ -1385,6 +1422,9 @@ fn write_audio_restore_marker(vol: f32) {
 fn clear_audio_restore_marker() {
     if let Some(path) = AUDIO_RESTORE_PATH.get() {
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(
+            path.with_file_name(format!("audio_restore.txt.tmp.{}", std::process::id())),
+        );
         let _ = std::fs::remove_file(path.with_extension("txt.tmp"));
     }
 }
@@ -1466,6 +1506,23 @@ enum StartupAudioOutcome {
     RestoreFailed,
 }
 
+fn consume_marker_after_outcome(
+    marker_target: &mut Option<f32>,
+    outcome: StartupAudioOutcome,
+) -> bool {
+    if marker_target.is_some()
+        && matches!(
+            outcome,
+            StartupAudioOutcome::Healthy(_) | StartupAudioOutcome::Restored(_)
+        )
+    {
+        *marker_target = None;
+        true
+    } else {
+        false
+    }
+}
+
 /// Registers `<plugin_dir>/NativeSeries/NativeQuit/audio_restore.txt` and spawns a startup
 /// watcher that waits for the game's WASAPI audio sessions (up to 10 minutes, covering long
 /// shader rebuilds) and keeps watching until gameplay UI is live + 8s so late-created engine
@@ -1473,7 +1530,7 @@ enum StartupAudioOutcome {
 pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
     AUDIO_SHUTDOWN.store(false, Ordering::Release);
     GAMEPLAY_READY.store(false, Ordering::Release);
-    let marker_target = if let Some(dir) = plugin_dir {
+    let mut marker_target = if let Some(dir) = plugin_dir {
         let path = dir
             .join("NativeSeries")
             .join("NativeQuit")
@@ -1514,6 +1571,11 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
                     }
                     StartupAudioOutcome::RestoreFailed => {}
                     StartupAudioOutcome::Healthy(count) | StartupAudioOutcome::Restored(count) => {
+                        if consume_marker_after_outcome(&mut marker_target, outcome)
+                            && !AUDIO_FADED_BY_US.load(Ordering::Acquire)
+                        {
+                            clear_audio_restore_marker();
+                        }
                         let first = *first_session_at.get_or_insert_with(Instant::now);
                         max_healthy_seen = max_healthy_seen.max(count);
 
@@ -1523,10 +1585,6 @@ pub fn init_audio_restore(plugin_dir: Option<&std::path::Path>) {
                         let fallback_settled = first.elapsed() >= Duration::from_secs(90);
 
                         if min_settle_done && (gameplay_settled || fallback_settled) {
-                            if marker_target.is_some() && !AUDIO_FADED_BY_US.load(Ordering::Acquire)
-                            {
-                                clear_audio_restore_marker();
-                            }
                             return;
                         }
                     }
@@ -2078,11 +2136,10 @@ struct WindowSearch {
 }
 
 fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> Option<i64> {
-    // Reject child, tool, and transparent/layered/no-activate overlay windows so full-screen
-    // trainer or HUD overlays in the same process never shadow the real game window.
-    const OVERLAY_EX_MASK: u32 =
-        WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED;
-    if (style & WS_CHILD) != 0 || (ex_style & OVERLAY_EX_MASK) != 0 {
+    // Reject child, tool, transparent, and no-activate overlay windows so HUD overlays never
+    // shadow the real game window. Plain `WS_EX_LAYERED` windows without those overlay flags
+    // are penalized (`area / 4`) rather than hard-rejected in case a host uses layered swapchains.
+    if (style & WS_CHILD) != 0 || is_overlay_ex_style(ex_style) {
         return None;
     }
     // Minimized top-level windows report an iconic ~160x28 rect at (-32000, -32000);
@@ -2094,20 +2151,57 @@ fn candidate_window_area(style: u32, ex_style: u32, width: i64, height: i64) -> 
     if width < 320 || height < 200 {
         return None;
     }
-    Some(width * height)
+    let area = width.saturating_mul(height);
+    if (ex_style & WS_EX_LAYERED) != 0 {
+        Some((area / 4).max(2))
+    } else {
+        Some(area)
+    }
 }
 
-unsafe extern "system" fn close_own_windows(hwnd: HWND, pid_param: LPARAM) -> BOOL {
-    let mut win_pid: u32 = 0;
-    // SAFETY: `EnumWindows` passes valid top-level `hwnd` handles; `SC_CLOSE` is only posted to
-    // visible windows belonging to our own PID so all 5 ports drain saves cleanly.
+struct CloseOwnWindowsCtx {
+    pid: u32,
+    send_msg: Option<(u32, WPARAM)>,
+    found_visible: bool,
+}
+
+unsafe extern "system" fn close_own_windows(hwnd: HWND, ctx_param: LPARAM) -> BOOL {
+    // SAFETY: `EnumWindows` passes valid top-level `hwnd` handles and `ctx_param` points to a
+    // stack-allocated `CloseOwnWindowsCtx` alive for the synchronous enumeration.
     unsafe {
+        let ctx = &mut *(ctx_param as *mut CloseOwnWindowsCtx);
+        let mut win_pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &raw mut win_pid);
-        if win_pid == pid_param as u32 && IsWindowVisible(hwnd) != 0 {
-            PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
+        if win_pid != ctx.pid
+            || IsWindowVisible(hwnd) == 0
+            || GetAncestor(hwnd, GA_ROOTOWNER) != hwnd
+        {
+            return 1;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (style & WS_CHILD) != 0 || is_overlay_ex_style(ex_style) {
+            return 1;
+        }
+        ctx.found_visible = true;
+        if let Some((msg, wparam)) = ctx.send_msg {
+            PostMessageW(hwnd, msg, wparam, 0);
         }
     }
     1
+}
+
+fn post_to_own_top_windows(pid: u32, send_msg: Option<(u32, WPARAM)>) -> bool {
+    let mut ctx = CloseOwnWindowsCtx {
+        pid,
+        send_msg,
+        found_visible: false,
+    };
+    // SAFETY: `ctx` outlives the synchronous `EnumWindows` call.
+    unsafe {
+        EnumWindows(Some(close_own_windows), (&raw mut ctx) as LPARAM);
+    }
+    ctx.found_visible
 }
 
 /// Remembers the largest visible root-owner top-level window of this process: the game's
@@ -2223,9 +2317,24 @@ fn find_game_window() -> Option<HWND> {
         LAST_GAME_WINDOW_AREA.store(search.best_area, Ordering::Relaxed);
         return Some(search.best_hwnd);
     }
-    // SAFETY: `IsWindow` safely validates whether a cached `HWND` is still valid.
-    if cached != 0 && unsafe { IsWindow(cached as HWND) != 0 } {
-        return Some(cached as HWND);
+    if cached != 0 {
+        let hwnd = cached as HWND;
+        // SAFETY: read-only Win32 queries verifying `cached` still belongs to our PID and is
+        // neither a child window nor an overlay window.
+        let still_own_top = unsafe {
+            if IsWindow(hwnd) != 0 {
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &raw mut win_pid);
+                let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                win_pid == pid && (style & WS_CHILD) == 0 && !is_overlay_ex_style(ex_style)
+            } else {
+                false
+            }
+        };
+        if still_own_top {
+            return Some(hwnd);
+        }
     }
     None
 }
@@ -2241,6 +2350,8 @@ pub fn request_clean_exit() {
     if EXIT_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // SAFETY: `GetCurrentProcessId` takes no pointers and is always safe to call.
+    let pid = unsafe { GetCurrentProcessId() };
     let game_window = find_game_window();
     if let Some(hwnd) = game_window {
         // SAFETY: `hwnd` was resolved as our process's main window; posting `SC_CLOSE` requests
@@ -2249,11 +2360,7 @@ pub fn request_clean_exit() {
             PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0);
         }
     } else {
-        // SAFETY: enumerates windows synchronously and posts `WM_CLOSE` only to our own PID.
-        unsafe {
-            let pid = GetCurrentProcessId();
-            EnumWindows(Some(close_own_windows), pid as LPARAM);
-        }
+        let _ = post_to_own_top_windows(pid, Some((WM_SYSCOMMAND, SC_CLOSE as WPARAM)));
     }
     log::line("NativeQuit: user confirmed quit; closing the game window");
     // A window handle is not `Send`, so the watcher thread carries it as an integer.
@@ -2267,7 +2374,7 @@ pub fn request_clean_exit() {
             while Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
                 let gone = if watched == 0 {
-                    true
+                    !post_to_own_top_windows(pid, None)
                 } else {
                     let hwnd = watched as HWND;
                     // SAFETY: `IsWindow` and `IsWindowVisible` safely query window validity.
@@ -2276,13 +2383,14 @@ pub fn request_clean_exit() {
                 if gone {
                     break;
                 }
-                if watched != 0
-                    && !fell_back
-                    && asked.elapsed() >= Duration::from_millis(EXIT_CLOSE_FALLBACK_MS)
-                {
+                if !fell_back && asked.elapsed() >= Duration::from_millis(EXIT_CLOSE_FALLBACK_MS) {
                     fell_back = true;
-                    // SAFETY: fallback `WM_CLOSE` to our own window after `SC_CLOSE` grace period.
-                    unsafe { PostMessageW(watched as HWND, WM_CLOSE, 0, 0) };
+                    if watched != 0 {
+                        // SAFETY: fallback `WM_CLOSE` to our own window after `SC_CLOSE` grace period.
+                        unsafe { PostMessageW(watched as HWND, WM_CLOSE, 0, 0) };
+                    } else {
+                        let _ = post_to_own_top_windows(pid, Some((WM_CLOSE, 0)));
+                    }
                 }
             }
             // Keep audio muted through the teardown grace period so the host's audio threads
@@ -2547,13 +2655,92 @@ mod tests {
         assert_eq!(candidate_window_area(0, 0, 160, 28), None);
         assert_eq!(candidate_window_area(WS_CHILD, 0, 1920, 1080), None);
         assert_eq!(candidate_window_area(0, WS_EX_TOOLWINDOW, 1920, 1080), None);
-        // Full-viewport transparent, layered, or no-activate overlays must never shadow the game window.
+        // Full-viewport transparent or no-activate overlays must never shadow the game window;
+        // plain WS_EX_LAYERED without overlay flags is penalized (area / 4) instead of rejected.
         assert_eq!(
             candidate_window_area(0, WS_EX_TRANSPARENT, 2560, 1440),
             None
         );
         assert_eq!(candidate_window_area(0, WS_EX_NOACTIVATE, 2560, 1440), None);
-        assert_eq!(candidate_window_area(0, WS_EX_LAYERED, 2560, 1440), None);
+        assert_eq!(
+            candidate_window_area(0, WS_EX_LAYERED | WS_EX_TRANSPARENT, 2560, 1440),
+            None
+        );
+        assert_eq!(
+            candidate_window_area(0, WS_EX_LAYERED, 2560, 1440),
+            Some((2560 * 1440) / 4)
+        );
+    }
+
+    #[test]
+    fn marker_consumption_and_post_key_release_gameinput_holdoff() {
+        use super::{
+            consume_marker_after_outcome, filter_gameinput_fallback, is_kb_or_mod_recently_active,
+            plan_startup_audio_restore, StartupAudioOutcome, KB_GAMEINPUT_HOLDOFF_MS, XINPUT_A,
+        };
+
+        // Marker is consumed immediately on Restored or Healthy so a late-created 2nd WASAPI
+        // session cannot overwrite manual user Volume Mixer changes.
+        let mut marker = Some(0.8);
+        assert!(!consume_marker_after_outcome(
+            &mut marker,
+            StartupAudioOutcome::NoSessions
+        ));
+        assert_eq!(marker, Some(0.8));
+        assert!(!consume_marker_after_outcome(
+            &mut marker,
+            StartupAudioOutcome::RestoreFailed
+        ));
+        assert_eq!(marker, Some(0.8));
+        assert!(consume_marker_after_outcome(
+            &mut marker,
+            StartupAudioOutcome::Restored(1)
+        ));
+        assert_eq!(marker, None);
+        // With marker cleared, user lowering session 1 to 0.45 and opening session 2 at 0.45 is untouched.
+        assert_eq!(
+            plan_startup_audio_restore(marker, &[(0.45, false), (0.45, false)], 1),
+            vec![None, None]
+        );
+        // Healthy outcome also consumes an active marker.
+        let mut marker2 = Some(0.75);
+        assert!(consume_marker_after_outcome(
+            &mut marker2,
+            StartupAudioOutcome::Healthy(1)
+        ));
+        assert_eq!(marker2, None);
+
+        // 250ms post-key-release holdoff keeps GameInput suppressed right after key release.
+        assert!(is_kb_or_mod_recently_active(true, 0, 1_000));
+        assert!(is_kb_or_mod_recently_active(false, 1_000, 1_100));
+        assert!(is_kb_or_mod_recently_active(
+            false,
+            1_000,
+            1_000 + KB_GAMEINPUT_HOLDOFF_MS - 1
+        ));
+        assert!(!is_kb_or_mod_recently_active(
+            false,
+            1_000,
+            1_000 + KB_GAMEINPUT_HOLDOFF_MS
+        ));
+        assert_eq!(
+            filter_gameinput_fallback(
+                false,
+                is_kb_or_mod_recently_active(false, 1_000, 1_150),
+                XINPUT_A,
+                true
+            ),
+            (0, false)
+        );
+        assert_eq!(
+            filter_gameinput_fallback(
+                false,
+                is_kb_or_mod_recently_active(false, 1_000, 1_250),
+                XINPUT_A,
+                true
+            ),
+            (XINPUT_A, true)
+        );
     }
 
     #[test]

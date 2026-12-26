@@ -73,6 +73,17 @@ pub fn buttons() -> u16 {
     LATEST.load(Ordering::Acquire)
 }
 
+/// Performs a single non-spawning HID enumeration during startup prewarm so SetupAPI/HID
+/// metadata is warmed and `is_connected()` knows about any attached `PlayStation` pad without
+/// leaving a background polling thread running during game boot.
+pub fn prewarm_scan_once() {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let found = reader::scan_once();
+    REMEMBERED_CONNECTED.store(found, Ordering::Release);
+}
+
 /// Whether a `PlayStation` HID pad is currently open (or was seen before going idle).
 pub fn is_connected() -> bool {
     CONNECTED.load(Ordering::Acquire) || REMEMBERED_CONNECTED.load(Ordering::Acquire)
@@ -374,10 +385,24 @@ mod reader {
                 pads.iter().fold(0, |all, p| all | p.state),
                 Ordering::Release,
             );
-            let rest = if pads.is_empty() { 50 } else { 4 };
-            std::thread::park_timeout(Duration::from_millis(rest));
+            let rest = if pads.is_empty() {
+                let now = Instant::now();
+                let until_scan = next_scan.map_or(Duration::from_millis(super::IDLE_MS), |at| {
+                    at.saturating_duration_since(now)
+                });
+                until_scan.min(Duration::from_millis(super::IDLE_MS))
+            } else {
+                Duration::from_millis(4)
+            };
+            if !rest.is_zero() {
+                std::thread::park_timeout(rest);
+            }
         }
         WORKER_IDLE.store(true, Ordering::Release);
+    }
+
+    pub fn scan_once() -> bool {
+        !scan(&[]).is_empty()
     }
 
     fn scan(already_open: &[String]) -> Vec<Pad> {

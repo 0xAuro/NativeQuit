@@ -38,6 +38,8 @@ const GI_STICK_DEADZONE: f32 = 0.45;
 const GI_KIND_GAMEPAD: u32 = 0x0004_0000;
 
 const IDLE_TIMEOUT_MS: u64 = 1_000;
+const WINMM_WANTED_WINDOW_MS: u64 = 500;
+const CREATE_RETRY_COOLDOWN: Duration = Duration::from_millis(2_000);
 const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const WINMM_EMPTY_RETRY_MS: i64 = 2_000;
 const JOY_RETURNALL: u32 = 0x00FF;
@@ -96,7 +98,7 @@ static GI_CONNECTED: AtomicBool = AtomicBool::new(false);
 static GI_REMEMBERED: AtomicBool = AtomicBool::new(false);
 static WINMM_MASK: AtomicU16 = AtomicU16::new(0);
 static WINMM_CONNECTED: AtomicBool = AtomicBool::new(false);
-static WINMM_WANTED: AtomicBool = AtomicBool::new(false);
+static WINMM_WANTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WORKER_IDLE: AtomicBool = AtomicBool::new(true);
@@ -272,7 +274,7 @@ pub fn winmm_buttons() -> (u16, bool) {
     if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
         return (0, false);
     }
-    WINMM_WANTED.store(true, Ordering::Release);
+    WINMM_WANTED_AT_MS.store(mono_ms(), Ordering::Release);
     touch_wanted();
     (
         WINMM_MASK.load(Ordering::Acquire),
@@ -284,7 +286,7 @@ pub fn winmm_buttons() -> (u16, bool) {
 pub fn stop(join: bool) {
     ACTIVE_SHUTDOWN.store(true, Ordering::Release);
     STOP.store(true, Ordering::Release);
-    WINMM_WANTED.store(false, Ordering::Release);
+    WINMM_WANTED_AT_MS.store(0, Ordering::Release);
     let handle = WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(h) = handle {
         h.thread().unpark();
@@ -312,6 +314,14 @@ pub fn stop(join: bool) {
 fn is_wanted() -> bool {
     let at = WANTED_AT_MS.load(Ordering::Acquire);
     at != 0 && mono_ms().saturating_sub(at) <= IDLE_TIMEOUT_MS
+}
+
+fn is_winmm_wanted_at(wanted_at_ms: u64, now_ms: u64) -> bool {
+    wanted_at_ms != 0 && now_ms.saturating_sub(wanted_at_ms) <= WINMM_WANTED_WINDOW_MS
+}
+
+fn is_winmm_wanted() -> bool {
+    is_winmm_wanted_at(WINMM_WANTED_AT_MS.load(Ordering::Acquire), mono_ms())
 }
 
 fn readable_memory(address: *const u8, bytes: usize) -> bool {
@@ -664,6 +674,8 @@ struct GameInputSession {
     get_reading_slot: Option<*const c_void>,
     cached_reading_vtbl: usize,
     cached_get_pad_slot: Option<*const c_void>,
+    cached_release_slot: Option<*const c_void>,
+    last_create_fail: Option<Instant>,
     native_input_checked_at: Option<Instant>,
     native_input_present: bool,
     iat_probed_base: u64,
@@ -677,6 +689,8 @@ impl GameInputSession {
             get_reading_slot: None,
             cached_reading_vtbl: 0,
             cached_get_pad_slot: None,
+            cached_release_slot: None,
+            last_create_fail: None,
             native_input_checked_at: None,
             native_input_present: false,
             iat_probed_base: 0,
@@ -687,6 +701,8 @@ impl GameInputSession {
         self.get_reading_slot = None;
         self.cached_reading_vtbl = 0;
         self.cached_get_pad_slot = None;
+        self.cached_release_slot = None;
+        self.last_create_fail = None;
         if let Some(obj) = self.input_obj.take() {
             release_com(obj);
         }
@@ -695,6 +711,12 @@ impl GameInputSession {
     fn ensure_input_obj(&mut self) -> Option<(NonNull<c_void>, *const c_void)> {
         if let (Some(obj), Some(slot)) = (self.input_obj, self.get_reading_slot) {
             return Some((obj, slot));
+        }
+        if self
+            .last_create_fail
+            .is_some_and(|t| t.elapsed() < CREATE_RETRY_COOLDOWN)
+        {
+            return None;
         }
         let create_ptr = self.create_fn?;
         let mut made: *mut c_void = std::ptr::null_mut();
@@ -705,6 +727,7 @@ impl GameInputSession {
             create(&raw mut made)
         };
         if made.is_null() {
+            self.last_create_fail = Some(Instant::now());
             if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
                 crate::log::line(&format!(
                     "NativeQuit: GameInputCreate returned null (hr=0x{:08X})",
@@ -713,8 +736,12 @@ impl GameInputSession {
             }
             return None;
         }
-        let made_nn = NonNull::new(made)?;
+        let Some(made_nn) = NonNull::new(made) else {
+            self.last_create_fail = Some(Instant::now());
+            return None;
+        };
         if hr < 0 {
+            self.last_create_fail = Some(Instant::now());
             if !LOGGED_CREATE_FAIL.swap(true, Ordering::AcqRel) {
                 crate::log::line(&format!(
                     "NativeQuit: GameInputCreate failed (hr=0x{:08X})",
@@ -725,16 +752,64 @@ impl GameInputSession {
             return None;
         }
         let Some(vtbl) = read_copy::<*const *const c_void>(made_nn.as_ptr().cast::<u8>()) else {
+            self.last_create_fail = Some(Instant::now());
             release_com(made_nn);
             return None;
         };
         let Some(slot) = read_vtable_slot(vtbl, 4) else {
+            self.last_create_fail = Some(Instant::now());
             release_com(made_nn);
             return None;
         };
+        self.last_create_fail = None;
         self.input_obj = Some(made_nn);
         self.get_reading_slot = Some(slot);
         Some((made_nn, slot))
+    }
+
+    fn read_gamepad_and_release(&mut self, reading_nn: NonNull<c_void>) -> (u16, bool) {
+        let reading_raw = reading_nn.as_ptr();
+        let slots = read_copy::<*const *const c_void>(reading_raw.cast::<u8>()).and_then(|rv| {
+            let rv_addr = rv as usize;
+            if rv_addr == self.cached_reading_vtbl {
+                if let (Some(pad_slot), Some(rel_slot)) =
+                    (self.cached_get_pad_slot, self.cached_release_slot)
+                {
+                    return Some((pad_slot, rel_slot));
+                }
+            }
+            let pad_slot = read_vtable_slot(rv, 22)?;
+            let rel_slot = read_vtable_slot(rv, 2)?;
+            self.cached_reading_vtbl = rv_addr;
+            self.cached_get_pad_slot = Some(pad_slot);
+            self.cached_release_slot = Some(rel_slot);
+            Some((pad_slot, rel_slot))
+        });
+
+        let mut out = (0u16, false);
+        if let Some((pad_slot, rel_slot)) = slots {
+            let mut raw = GameInputGamepadState::default();
+            // SAFETY: slot 22 of `IGameInputReading` is `GetGamepadState(out_state)` (28-byte ABI).
+            let ok = unsafe {
+                let get_pad: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut GameInputGamepadState,
+                ) -> bool = std::mem::transmute(pad_slot);
+                get_pad(reading_raw, &raw mut raw)
+            };
+            if ok {
+                out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
+            }
+            // SAFETY: `rel_slot` was validated as slot 2 (`IUnknown::Release`) for `reading_raw`'s vtable.
+            unsafe {
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(rel_slot);
+                let _ = release(reading_raw);
+            }
+        } else {
+            release_com(reading_nn);
+        }
+        out
     }
 
     fn poll(&mut self) -> (u16, bool) {
@@ -812,37 +887,7 @@ impl GameInputSession {
             release_com(reading_nn);
             return (0, false);
         }
-
-        let reading_raw = reading_nn.as_ptr();
-        let get_pad_slot =
-            read_copy::<*const *const c_void>(reading_raw.cast::<u8>()).and_then(|rv| {
-                let rv_addr = rv as usize;
-                if rv_addr == self.cached_reading_vtbl && self.cached_get_pad_slot.is_some() {
-                    return self.cached_get_pad_slot;
-                }
-                let slot = read_vtable_slot(rv, 22)?;
-                self.cached_reading_vtbl = rv_addr;
-                self.cached_get_pad_slot = Some(slot);
-                Some(slot)
-            });
-
-        let mut out = (0u16, false);
-        if let Some(slot) = get_pad_slot {
-            let mut raw = GameInputGamepadState::default();
-            // SAFETY: slot 22 of `IGameInputReading` is `GetGamepadState(out_state)` (28-byte ABI).
-            let ok = unsafe {
-                let get_pad: unsafe extern "system" fn(
-                    *mut c_void,
-                    *mut GameInputGamepadState,
-                ) -> bool = std::mem::transmute(slot);
-                get_pad(reading_raw, &raw mut raw)
-            };
-            if ok {
-                out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
-            }
-        }
-        release_com(reading_nn);
-        out
+        self.read_gamepad_and_release(reading_nn)
     }
 }
 
@@ -949,8 +994,10 @@ fn worker_main() {
     while !STOP.load(Ordering::Acquire) {
         if !is_wanted() {
             GI_MASK.store(0, Ordering::Release);
+            GI_CONNECTED.store(false, Ordering::Release);
             WINMM_MASK.store(0, Ordering::Release);
-            WINMM_WANTED.store(false, Ordering::Release);
+            WINMM_CONNECTED.store(false, Ordering::Release);
+            WINMM_WANTED_AT_MS.store(0, Ordering::Release);
             WORKER_IDLE.store(true, Ordering::Release);
             if !is_wanted() && !STOP.load(Ordering::Acquire) {
                 std::thread::park();
@@ -966,7 +1013,7 @@ fn worker_main() {
             GI_REMEMBERED.store(true, Ordering::Release);
         }
 
-        if WINMM_WANTED.swap(false, Ordering::AcqRel) {
+        if is_winmm_wanted() {
             let (wm_mask, wm_conn) = poll_winmm_bg();
             WINMM_MASK.store(wm_mask, Ordering::Release);
             WINMM_CONNECTED.store(wm_conn, Ordering::Release);

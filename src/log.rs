@@ -1,35 +1,74 @@
-use std::fs::OpenOptions;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-static PATH: OnceLock<PathBuf> = OnceLock::new();
+const MAX_BUFFERED_LINES: usize = 128;
+
+static LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
+static LOG_RING: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+static HAS_BUFFERED: AtomicBool = AtomicBool::new(false);
 
 pub fn init_beside_module(module: usize) {
-    let _ = PATH.get_or_init(|| {
-        let mut buf = [0u16; 1024];
-        // SAFETY: `buf` is a valid writable UTF-16 buffer of length `buf.len()`, and `module` is
-        // the HMODULE recorded at DLL attach (or 0 for the current executable).
-        let len = unsafe {
-            windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
-                module as *mut std::ffi::c_void,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-            )
-        };
-        if len == 0 {
-            return PathBuf::from("NativeQuit.log");
-        }
-        PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
-            .with_file_name("NativeQuit.log")
-    });
+    let path = crate::plugin_dir_for_module(module).map_or_else(
+        || PathBuf::from("NativeQuit.log"),
+        |dir| dir.join("NativeQuit.log"),
+    );
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .ok();
+    *LOG_FILE.lock().unwrap_or_else(PoisonError::into_inner) = file;
 }
 
 pub fn line(msg: &str) {
-    let Some(path) = PATH.get() else {
-        return;
-    };
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    flush_buffered();
+    let mut guard = LOG_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(f) = guard.as_mut() {
         let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Queues a log line into an in-memory ring without touching disk or blocking on mutex
+/// contention. Drained off-frame by [`flush_buffered`] on `on_tick` and plugin shutdown.
+pub fn line_nonblocking(msg: &str) {
+    if let Ok(mut ring) = LOG_RING.try_lock() {
+        if ring.len() >= MAX_BUFFERED_LINES {
+            let _ = ring.pop_front();
+        }
+        ring.push_back(msg.to_owned());
+        HAS_BUFFERED.store(true, Ordering::Release);
+    }
+}
+
+/// Drains any lines queued via [`line_nonblocking`] to the persistent log file handle.
+pub fn flush_buffered() {
+    if !HAS_BUFFERED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let drained = {
+        let mut ring = LOG_RING.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *ring)
+    };
+    if drained.is_empty() {
+        return;
+    }
+    let mut guard = LOG_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(f) = guard.as_mut() {
+        for msg in drained {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+/// Flushes buffered log lines and optionally releases the open file handle on hot-reload unload.
+pub fn shutdown(close_handle: bool) {
+    flush_buffered();
+    if close_handle {
+        *LOG_FILE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

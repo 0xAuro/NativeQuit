@@ -55,8 +55,8 @@ use crate::quit_modal::{
     self, GamepadPoller, KeyboardPoller, ModalButton, ModalOutcome, MouseTracker, QuitModalState,
 };
 use crate::save_flow::{
-    FrameAction, SaveAttempt, SaveFlow, IS_SAVE_IN_PROGRESS_HASH, REQUEST_SAVE_HASH,
-    SAVEGAME_IS_AUTOSAVE_ENABLED_HASH, SAVE_WRITE_COUNT_HASH,
+    FrameAction, SaveAttempt, SaveFlow, IS_MISSION_ACTIVE_HASH, IS_SAVE_IN_PROGRESS_HASH,
+    REQUEST_SAVE_HASH, SAVEGAME_IS_AUTOSAVE_ENABLED_HASH, SAVE_WRITE_COUNT_HASH,
 };
 use crate::update_check;
 
@@ -442,6 +442,13 @@ impl DrawView {
                 .read_unaligned();
             (ctx, vw, vh)
         };
+        if !viewport_width.is_finite()
+            || !viewport_height.is_finite()
+            || viewport_width <= 0.0
+            || viewport_height <= 0.0
+        {
+            return None;
+        }
         // SAFETY: each optional slot is bounds-checked against `size` by `read_opt`.
         unsafe {
             let draw_rect =
@@ -529,7 +536,7 @@ fn has_abi_110_canvas(draw: &DrawView) -> bool {
         && draw.update_canvas.is_some()
         && draw.draw_canvas.is_some();
     if !ok && !CANVAS_ABI_WARN_LOGGED.swap(true, Ordering::AcqRel) {
-        log::line(&format!(
+        log::line_nonblocking(&format!(
             "NativeQuit: VISE canvas API unavailable (draw.size={}, min={}, create={}, update={}, draw={})",
             draw.size,
             min_size,
@@ -646,6 +653,7 @@ unsafe fn draw_crisp_text_impl(
                 if let (Some(create), Some(update), Some(draw_c)) =
                     (draw.create_canvas, draw.update_canvas, draw.draw_canvas)
                 {
+                    let now_ms = monotonic_ms();
                     // SAFETY: `draw` is the active VISE draw context with verified ABI 1.10 canvas
                     // callbacks.
                     let ok = unsafe {
@@ -666,6 +674,7 @@ unsafe fn draw_crisp_text_impl(
                                 b,
                                 a,
                                 align,
+                                now_ms,
                             )
                         } else {
                             crate::cjk_text::draw_text(
@@ -684,6 +693,7 @@ unsafe fn draw_crisp_text_impl(
                                 b,
                                 a,
                                 align,
+                                now_ms,
                             )
                         }
                     };
@@ -1502,29 +1512,35 @@ fn start_save_then_quit(release_page: bool) {
     if hud_drawing {
         quit_modal::set_process_audio_faded(true);
     }
-    log::line("NativeQuit: saving before quitting");
+    log::line_nonblocking("NativeQuit: saving before quitting");
     SAVE_FLOW
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .start(now);
     SAVE_FLOW_ACTIVE.store(true, Ordering::Release);
-    if !hud_drawing {
-        drive_save_without_hud();
-    }
+    ensure_save_driver_running(hud_drawing);
 }
 
-/// Stands in for `on_hud` until the save sequence ends, for a host that does not draw it.
-/// A thread is needed because the script tick stops while the Pause Menu is open.
-fn drive_save_without_hud() {
-    log::line("NativeQuit: the host draws no overlay, saving without the panel");
-    let prev = SAVE_DRIVER_THREAD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(h) = prev {
-        let _ = h.join();
+/// Stands in for `on_hud` whenever the overlay stops drawing (hosts without an overlay or a
+/// player who `Alt+Tab`/minimizes right after choosing Save & Quit while paused). Yields while
+/// `is_hud_drawing()` stays fresh and automatically takes over if Present pauses.
+fn ensure_save_driver_running(hud_drawing: bool) {
+    if !hud_drawing {
+        log::line_nonblocking("NativeQuit: the host draws no overlay, saving without the panel");
     }
-    let spawned = std::thread::Builder::new()
+    let mut slot = SAVE_DRIVER_THREAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = slot.as_ref() {
+        if !existing.is_finished() {
+            existing.thread().unpark();
+            return;
+        }
+    }
+    if let Some(finished) = slot.take() {
+        let _ = finished.join();
+    }
+    *slot = std::thread::Builder::new()
         .name("nq-save-driver".into())
         .spawn(|| {
             while !QUITTING.load(Ordering::Acquire) && !SHUTTING_DOWN.load(Ordering::Acquire) {
@@ -1532,16 +1548,13 @@ fn drive_save_without_hud() {
                     draw_and_update_save();
                 }
                 // Checked after the update, so that an abort is always handled above.
-                if !is_saving_panel() {
+                if !is_saving_panel() && !SAVE_FLOW_ACTIVE.load(Ordering::Acquire) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
+                std::thread::park_timeout(Duration::from_millis(SAVE_DRIVER_INTERVAL_MS));
             }
         })
         .ok();
-    *SAVE_DRIVER_THREAD
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = spawned;
 }
 
 fn join_save_driver_thread(join: bool) {
@@ -1549,8 +1562,9 @@ fn join_save_driver_thread(join: bool) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
-    if join {
-        if let Some(h) = handle {
+    if let Some(h) = handle {
+        h.thread().unpark();
+        if join {
             let _ = h.join();
         }
     }
@@ -1603,13 +1617,17 @@ fn tick_save_flow() {
         monotonic_ms(),
         || call_native(SAVE_WRITE_COUNT_HASH),
         || {
-            if call_native(SAVEGAME_IS_AUTOSAVE_ENABLED_HASH).is_some_and(|v| v as u32 == 0) {
+            if call_native(IS_MISSION_ACTIVE_HASH).is_some_and(|v| v as u8 != 0) {
+                log::line("NativeQuit: active mission blocks autosave");
+                return SaveAttempt::Blocked;
+            }
+            if call_native(SAVEGAME_IS_AUTOSAVE_ENABLED_HASH).is_some_and(|v| v as u8 == 0) {
                 log::line("NativeQuit: autosave is disabled by the game");
                 return SaveAttempt::Blocked;
             }
-            if call_native(IS_SAVE_IN_PROGRESS_HASH).is_some_and(|v| v as u32 != 0) {
+            if call_native(IS_SAVE_IN_PROGRESS_HASH).is_some_and(|v| v as u8 != 0) {
                 log::line("NativeQuit: save already in progress, waiting");
-                return SaveAttempt::Retry;
+                return SaveAttempt::BusyInProgress;
             }
             let accepted = call_native(REQUEST_SAVE_HASH).is_some_and(|r| r as u32 != 0);
             if accepted {
@@ -1617,9 +1635,10 @@ fn tick_save_flow() {
                 SaveAttempt::Accepted
             } else {
                 log::line("NativeQuit: the game refused the save request");
-                SaveAttempt::Retry
+                SaveAttempt::Refused
             }
         },
+        || call_native(IS_SAVE_IN_PROGRESS_HASH).is_some_and(|v| v as u8 != 0),
     );
 }
 
@@ -1675,7 +1694,7 @@ fn draw_and_update_save() {
             quit_modal::press_leave_pause(prefer_gamepad, attempt);
         }
         FrameAction::Quit => {
-            log::line("NativeQuit: save written");
+            log::line_nonblocking("NativeQuit: save written");
             QUITTING.store(true, Ordering::Release);
             set_closing_event(true);
             *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Exiting {
@@ -1686,7 +1705,9 @@ fn draw_and_update_save() {
             quit_modal::request_clean_exit();
         }
         FrameAction::Abort => {
-            log::line("NativeQuit: the save could not be confirmed, the game stays open");
+            log::line_nonblocking(
+                "NativeQuit: the save could not be confirmed, the game stays open",
+            );
             native_alert::request_close(now);
             CLOSING_WITHOUT_PANEL.store(false, Ordering::Release);
             quit_modal::set_process_audio_faded(false);
@@ -1793,7 +1814,7 @@ fn open_panel(saves: bool, over_native_alert: bool, confirming_unsaved: bool) {
         // SAFETY: `host_ptr_raw` and `entry` belong to the active VISE host session.
         let _ = unsafe { set_active((*host_ptr_raw).ctx, entry, 1) };
     }
-    log::line(&open_log);
+    log::line_nonblocking(&open_log);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2028,7 +2049,7 @@ unsafe extern "C" fn on_key(_user: *mut c_void, vk_code: u32, down: i32, modifie
         return;
     }
     if INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
-        log::line(&format!(
+        log::line_nonblocking(&format!(
             "NativeQuit: modal input switched to keyboard via on_key (vk=0x{vk_code:02X})"
         ));
     }
@@ -2183,7 +2204,9 @@ unsafe fn fit_text_px(
     if text.is_empty() || max_w <= 1.0 {
         return target_px;
     }
-    let is_cjk_canvas = crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(draw);
+    let is_cjk_canvas = crate::cjk_text::needs_canvas_text(text)
+        && has_abi_110_canvas(draw)
+        && crate::cjk_text::canvas_available(draw.ctx, monotonic_ms());
     let effective_max_w = if is_cjk_canvas {
         max_w.min((crate::cjk_text::MAX_CANVAS_DIM - 4) as f32)
     } else {
@@ -2223,7 +2246,10 @@ unsafe fn fit_text_px(
 }
 
 unsafe fn prompt_label_width(draw: &DrawView, label: &'static str, size_px: f32) -> f32 {
-    if crate::cjk_text::needs_canvas_text(label) && has_abi_110_canvas(draw) {
+    if crate::cjk_text::needs_canvas_text(label)
+        && has_abi_110_canvas(draw)
+        && crate::cjk_text::canvas_available(draw.ctx, monotonic_ms())
+    {
         return crate::cjk_text::measure_text(label, size_px, VISE_FONT_BOLD).0;
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
@@ -2496,13 +2522,13 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
         .poll(geom.vw, geom.vh);
 
     if !pad_actions.is_empty() && !INPUT_IS_GAMEPAD.swap(true, Ordering::AcqRel) {
-        log::line(&format!(
+        log::line_nonblocking(&format!(
             "NativeQuit: modal input switched to gamepad via pad_poll (kind={:?})",
             quit_modal::last_gamepad_kind()
         ));
     }
     if !key_actions.is_empty() && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel) {
-        log::line("NativeQuit: modal input switched to keyboard via key_poll");
+        log::line_nonblocking("NativeQuit: modal input switched to keyboard via key_poll");
     }
 
     let mut trigger_quit = false;
@@ -2521,7 +2547,7 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
             if (clicked || (m.moved && past_open_debounce))
                 && INPUT_IS_GAMEPAD.swap(false, Ordering::AcqRel)
             {
-                log::line(&format!(
+                log::line_nonblocking(&format!(
                     "NativeQuit: modal input switched to keyboard via mouse (clicked={} moved={})",
                     clicked, m.moved
                 ));
@@ -2559,7 +2585,7 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
             ModalOutcome::Close => trigger_close = true,
             ModalOutcome::Quit => trigger_quit = true,
             ModalOutcome::QuitWithoutSaving => {
-                log::line("NativeQuit: quit without saving chosen");
+                log::line_nonblocking("NativeQuit: quit without saving chosen");
                 MODAL_SAVES.store(false, Ordering::Release);
                 trigger_quit = true;
             }
@@ -3090,7 +3116,7 @@ unsafe fn draw_save_failed_notice(draw: &DrawView) {
     if !SAVE_FAILED_VISIBLE.load(Ordering::Acquire) {
         return;
     }
-    let elapsed = {
+    let (elapsed, expired) = {
         let mut guard = SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(started) = *guard else {
             SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
@@ -3100,10 +3126,18 @@ unsafe fn draw_save_failed_notice(draw: &DrawView) {
         if elapsed >= SAVE_FAILED_NOTICE_S {
             *guard = None;
             SAVE_FAILED_VISIBLE.store(false, Ordering::Release);
-            return;
+            (elapsed, true)
+        } else {
+            (elapsed, false)
         }
-        elapsed
     };
+    if expired {
+        if !MODAL_VISIBLE.load(Ordering::Acquire) {
+            // SAFETY: notice expired while modal is closed; release its CJK canvases back to VISE.
+            unsafe { crate::cjk_text::release_all(draw.ctx, draw.destroy_canvas) };
+        }
+        return;
+    }
     let vw = draw.viewport_width;
     let vh = draw.viewport_height;
     if vw < 320.0 || vh < 240.0 {
@@ -3205,7 +3239,10 @@ unsafe fn measure_toast_text(
     font: i32,
     fallback_scale: f32,
 ) -> (f32, f32) {
-    if crate::cjk_text::needs_canvas_text(text) && has_abi_110_canvas(d) {
+    if crate::cjk_text::needs_canvas_text(text)
+        && has_abi_110_canvas(d)
+        && crate::cjk_text::canvas_available(d.ctx, monotonic_ms())
+    {
         return crate::cjk_text::measure_text(text, px, font);
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
@@ -3949,8 +3986,39 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 /// Language of the entry label the game is drawing right now; `u8::MAX` while no
 /// entry is registered.
 static REGISTERED_LABEL_LANG: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Language whose CJK GDI font metrics have already been prewarmed on the script thread.
+static CJK_FONT_PREWARMED_LANG: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The refusal to replace a registered entry is only worth reporting once.
 static PAUSE_SWAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Runs a one-shot GDI font measurement pass for static modal labels on the script thread
+/// once the active language is CJK so Windows maps the `.ttc` font before the first modal open.
+fn maybe_prewarm_cjk_fonts() {
+    let lang = crate::lang::current();
+    if !matches!(
+        lang,
+        crate::lang::Lang::Zh | crate::lang::Lang::Ja | crate::lang::Lang::Ko
+    ) {
+        return;
+    }
+    let idx = lang.index();
+    if CJK_FONT_PREWARMED_LANG.swap(idx, Ordering::AcqRel) == idx {
+        return;
+    }
+    let s = crate::lang::strings();
+    for &(text, px, weight) in &[
+        (s.modal_title, 48.0, VISE_FONT_BOLD),
+        (s.save_body, 24.0, VISE_FONT_REGULAR),
+        (s.modal_body, 24.0, VISE_FONT_REGULAR),
+        (s.save_and_quit, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+        (s.quit_without_saving, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+        (s.cancel, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+        (s.yes, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+        (s.no, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+    ] {
+        let _ = crate::cjk_text::measure_text(text, px, weight);
+    }
+}
 
 /// Reports a language detection problem once per session; the plugin keeps working
 /// in English (or in the pinned language) either way.
@@ -4051,6 +4119,7 @@ unsafe extern "C" fn on_script(_user: *mut c_void) {
     while !SHUTTING_DOWN.load(Ordering::Relaxed) {
         let known = read_game_language(attempts >= LANGUAGE_LOG_AFTER_ATTEMPTS);
         config::reload_if_changed();
+        maybe_prewarm_cjk_fonts();
         if known && TICK_COUNT.load(Ordering::Relaxed) >= REGISTER_DELAY_TICKS {
             // The entry label is drawn by the game and cannot be re-labelled later,
             // so register once the language is known and other plugins have registered.
@@ -4173,6 +4242,7 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         // Keep Save & Quit progressing even if the game window was minimized (pausing DX12 Present).
         draw_and_update_save();
     }
+    log::flush_buffered();
     feature_alert::flush_pending_seen();
     if should_tick_close_modal(
         MODAL_VISIBLE.load(Ordering::Acquire),
@@ -4398,47 +4468,7 @@ fn unregister_session(s: &HostSession) {
     }
 }
 
-/// VISE plugin shutdown entrypoint.
-///
-/// # Safety
-/// `_host` may be null or a valid `ViseHostHeader` pointer provided by the VISE host on unload.
-#[no_mangle]
-pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
-    SHUTTING_DOWN.store(true, Ordering::Release);
-    let quitting = QUITTING.load(Ordering::Acquire);
-    let join_bg = !quitting;
-
-    // Unregister host callbacks first so no new `on_hud`/`on_tick`/`on_key` runs race teardown.
-    let session = SESSION
-        .get()
-        .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take());
-    if let Some(s) = session {
-        unregister_session(&s);
-    }
-
-    if join_bg {
-        feature_alert::flush_pending_seen();
-        if let Some((ctx_addr, destroy_fn)) = LAST_CANVAS_DESTROY
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let ctx = ctx_addr as *mut c_void;
-            // SAFETY: VISE's `destroy_canvas` is mutex-serialized; releasing on hot-reload frees
-            // global slots from VISE's 16-canvas cap.
-            unsafe {
-                button_icons::release_all(ctx, Some(destroy_fn));
-                busy_ring::release(ctx, Some(destroy_fn));
-                crate::cjk_text::release_all(ctx, Some(destroy_fn));
-            }
-        }
-    }
-
-    let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
-    quit_modal::shutdown_audio(join_bg, restore_audio);
-    quit_modal::join_helper_threads(join_bg);
-    crate::game_input::stop(join_bg);
-    crate::sony_hid::stop(join_bg);
+fn reset_session_state(join_bg: bool) {
     TARGET_IMAGE_RESOLVED.store(false, Ordering::Release);
     SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
@@ -4473,6 +4503,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
     LAST_KB_INPUT_MS.store(0, Ordering::Release);
     close_toast_board();
     REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
+    CJK_FONT_PREWARMED_LANG.store(u8::MAX, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
     LAST_TICK_MS.store(0, Ordering::Release);
     LAST_HUD_MS.store(0, Ordering::Release);
@@ -4482,10 +4513,57 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
     SAVE_FAILED_ONCE.store(false, Ordering::Release);
     PAUSE_SWAP_LOGGED.store(false, Ordering::Release);
     LANG_FAILURE_LOGGED.store(false, Ordering::Release);
+    log::shutdown(join_bg);
     if join_bg {
         QUITTING.store(false, Ordering::Release);
+        crate::reset_runtime_init();
     }
     busy_ring::reset();
+}
+
+/// VISE plugin shutdown entrypoint.
+///
+/// # Safety
+/// `_host` may be null or a valid `ViseHostHeader` pointer provided by the VISE host on unload.
+#[no_mangle]
+pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    let quitting = QUITTING.load(Ordering::Acquire);
+    let join_bg = !quitting;
+
+    // Unregister host callbacks first so no new `on_hud`/`on_tick`/`on_key` runs race teardown.
+    let session = SESSION
+        .get()
+        .and_then(|m| m.lock().unwrap_or_else(PoisonError::into_inner).take());
+    if let Some(s) = session {
+        unregister_session(&s);
+    }
+
+    if join_bg {
+        log::flush_buffered();
+        feature_alert::flush_pending_seen();
+        if let Some((ctx_addr, destroy_fn)) = LAST_CANVAS_DESTROY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let ctx = ctx_addr as *mut c_void;
+            // SAFETY: VISE's `destroy_canvas` is mutex-serialized; releasing on hot-reload frees
+            // global slots from VISE's 16-canvas cap.
+            unsafe {
+                button_icons::release_all(ctx, Some(destroy_fn));
+                busy_ring::release(ctx, Some(destroy_fn));
+                crate::cjk_text::release_all(ctx, Some(destroy_fn));
+            }
+        }
+    }
+
+    let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
+    quit_modal::shutdown_audio(join_bg, restore_audio);
+    quit_modal::join_helper_threads(join_bg);
+    crate::game_input::stop(join_bg);
+    crate::sony_hid::stop(join_bg);
+    reset_session_state(join_bg);
 }
 
 #[cfg(test)]
