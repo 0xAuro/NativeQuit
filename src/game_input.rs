@@ -1,0 +1,886 @@
+//! Non-blocking background reader for the title's host-bound `GameInput` bridge and fallback
+//! `winmm` (`joyGetPosEx`) polling.
+//!
+//! Host runtimes bind the game image's `GameInput.dll` ordinal #1 (`GameInputCreate`) import
+//! slot to their unified pad bridge (covering `XInput`, SDL, `PlayStation` HID, Nintendo, and
+//! generic `DirectInput` controllers). Reading it on a lazy background thread avoids stalling
+//! the pause UI or DX12 overlay thread and automatically respects VISE's `game_input_fallback`
+//! setting as well as `native_input.dll` (virtual keyboard/mouse pad) coexistence.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+    LoadLibraryA, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows_sys::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+};
+
+const PAD_LEFT: u16 = 0x0004;
+const PAD_RIGHT: u16 = 0x0008;
+const PAD_A: u16 = 0x1000;
+const PAD_B: u16 = 0x2000;
+
+// Official GameInputGamepadButtons bit layout.
+const GI_BUTTON_A: u32 = 0x0000_0004;
+const GI_BUTTON_B: u32 = 0x0000_0008;
+const GI_BUTTON_DPAD_LEFT: u32 = 0x0000_0100;
+const GI_BUTTON_DPAD_RIGHT: u32 = 0x0000_0200;
+const GI_STICK_DEADZONE: f32 = 0.45;
+const GI_KIND_GAMEPAD: u32 = 0x0004_0000;
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_millis(8);
+const IDLE_SLEEP: Duration = Duration::from_millis(120);
+const WINMM_EMPTY_RETRY_MS: i64 = 2_000;
+const JOY_RETURNALL: u32 = 0x00FF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum FallbackMode {
+    Automatic = 0,
+    On = 1,
+    Off = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GameInputGamepadState {
+    buttons: u32,
+    left_trigger: f32,
+    right_trigger: f32,
+    left_x: f32,
+    left_y: f32,
+    right_x: f32,
+    right_y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "matches Win32 JOYINFOEX C ABI field names"
+)]
+struct JoyInfoEx {
+    dw_size: u32,
+    dw_flags: u32,
+    dw_xpos: u32,
+    dw_ypos: u32,
+    dw_zpos: u32,
+    dw_rpos: u32,
+    dw_upos: u32,
+    dw_vpos: u32,
+    dw_buttons: u32,
+    dw_button_number: u32,
+    dw_pov: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+
+static TARGET_IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
+static GI_MASK: AtomicU16 = AtomicU16::new(0);
+static GI_CONNECTED: AtomicBool = AtomicBool::new(false);
+static GI_REMEMBERED: AtomicBool = AtomicBool::new(false);
+static WINMM_MASK: AtomicU16 = AtomicU16::new(0);
+static WINMM_CONNECTED: AtomicBool = AtomicBool::new(false);
+static WINMM_WANTED: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static WANTED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static WINMM_EPOCH: OnceLock<Instant> = OnceLock::new();
+static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+    AtomicI64::new(0),
+];
+
+/// Records the matched game image base from VISE's `target_image` API so the worker can locate
+/// the title's host-bound `GameInput.dll` IAT entry without scanning unrelated modules.
+pub fn set_target_image_base(base: u64) {
+    if base != 0 {
+        TARGET_IMAGE_BASE.store(base, Ordering::Release);
+    }
+}
+
+/// Converts a `GameInputGamepadState` into the 16-bit XInput-compatible navigation mask.
+pub(crate) fn gameinput_state_to_mask(buttons: u32, left_x: f32) -> u16 {
+    let mut mask = 0u16;
+    if (buttons & GI_BUTTON_DPAD_LEFT) != 0 || (left_x.is_finite() && left_x < -GI_STICK_DEADZONE) {
+        mask |= PAD_LEFT;
+    }
+    if (buttons & GI_BUTTON_DPAD_RIGHT) != 0 || (left_x.is_finite() && left_x > GI_STICK_DEADZONE) {
+        mask |= PAD_RIGHT;
+    }
+    if (buttons & GI_BUTTON_A) != 0 {
+        mask |= PAD_A;
+    }
+    if (buttons & GI_BUTTON_B) != 0 {
+        mask |= PAD_B;
+    }
+    mask
+}
+
+const fn should_query_gameinput(mode: FallbackMode, native_input_present: bool) -> bool {
+    match mode {
+        FallbackMode::Off => false,
+        FallbackMode::On => true,
+        FallbackMode::Automatic => !native_input_present,
+    }
+}
+
+fn is_native_input_basename(path: &[u16]) -> bool {
+    const TARGET: &[u8] = b"native_input.dll";
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    let slice = &path[..end];
+    let start = slice
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+        .map_or(0, |idx| idx + 1);
+    let base = &slice[start..];
+    base.len() == TARGET.len()
+        && base
+            .iter()
+            .zip(TARGET.iter())
+            .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+const fn rva_in_image(rva: u32, image_size: u64) -> bool {
+    rva != 0 && (rva as u64) < image_size
+}
+
+fn ensure_worker_running() {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = WORKER.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(handle) = guard.as_ref() {
+        handle.thread().unpark();
+        return;
+    }
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    STOP.store(false, Ordering::Release);
+    *guard = std::thread::Builder::new()
+        .name("nq-gameinput".into())
+        .spawn(worker_main)
+        .ok();
+}
+
+fn touch_wanted() {
+    *WANTED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    ensure_worker_running();
+}
+
+/// Wakes the background worker once during startup prewarm so the host's `GameInput` IAT entry
+/// is resolved off the UI and render threads before the user opens the modal.
+pub fn prewarm() {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+    touch_wanted();
+}
+
+/// Returns the latest non-blocking `(mask, connected)` snapshot from the title's `GameInput`
+/// bridge and wakes the lazy background reader while the modal is active.
+pub fn buttons() -> (u16, bool) {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return (0, false);
+    }
+    touch_wanted();
+    (
+        GI_MASK.load(Ordering::Acquire),
+        GI_CONNECTED.load(Ordering::Acquire),
+    )
+}
+
+/// Returns whether a `GameInput` gamepad was observed without spawning the worker thread.
+pub fn is_connected() -> bool {
+    GI_CONNECTED.load(Ordering::Acquire) || GI_REMEMBERED.load(Ordering::Acquire)
+}
+
+/// Requests fallback `winmm` polling on the background worker and returns the latest atomic
+/// `(mask, connected)` snapshot without ever blocking the calling thread.
+pub fn winmm_buttons() -> (u16, bool) {
+    if ACTIVE_SHUTDOWN.load(Ordering::Acquire) {
+        return (0, false);
+    }
+    WINMM_WANTED.store(true, Ordering::Release);
+    touch_wanted();
+    (
+        WINMM_MASK.load(Ordering::Acquire),
+        WINMM_CONNECTED.load(Ordering::Acquire),
+    )
+}
+
+/// Signals the background worker to exit and optionally joins it on non-quitting unloads.
+pub fn stop(join: bool) {
+    ACTIVE_SHUTDOWN.store(true, Ordering::Release);
+    STOP.store(true, Ordering::Release);
+    WINMM_WANTED.store(false, Ordering::Release);
+    let handle = WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(h) = handle {
+        h.thread().unpark();
+        if join {
+            let _ = h.join();
+        }
+    }
+    GI_MASK.store(0, Ordering::Release);
+    GI_CONNECTED.store(false, Ordering::Release);
+    GI_REMEMBERED.store(false, Ordering::Release);
+    WINMM_MASK.store(0, Ordering::Release);
+    WINMM_CONNECTED.store(false, Ordering::Release);
+    *WANTED_AT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    ACTIVE_SHUTDOWN.store(false, Ordering::Release);
+}
+
+fn is_wanted() -> bool {
+    WANTED_AT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() <= IDLE_TIMEOUT)
+}
+
+fn readable_memory(address: *const u8, bytes: usize) -> bool {
+    if address.is_null() || bytes == 0 {
+        return false;
+    }
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `VirtualQuery` reads virtual memory metadata for `address` into `info`.
+    let queried = unsafe {
+        VirtualQuery(
+            address.cast::<c_void>(),
+            &raw mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0
+        || info.State != MEM_COMMIT
+        || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+    {
+        return false;
+    }
+    let start = info.BaseAddress as usize;
+    let end = start.saturating_add(info.RegionSize);
+    let at = address as usize;
+    at >= start && at < end && (end - at) >= bytes
+}
+
+fn executable_memory(address: *const c_void) -> bool {
+    const EXEC_MASK: u32 =
+        PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if address.is_null() {
+        return false;
+    }
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is a plain C struct where all-zero is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `VirtualQuery` reads virtual memory metadata for `address` into `info`.
+    let queried = unsafe {
+        VirtualQuery(
+            address,
+            &raw mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if queried == 0
+        || info.State != MEM_COMMIT
+        || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+    {
+        return false;
+    }
+    (info.Protect & EXEC_MASK) != 0
+}
+
+fn read_copy<T: Copy>(address: *const u8) -> Option<T> {
+    if !readable_memory(address, size_of::<T>()) {
+        return None;
+    }
+    // SAFETY: `readable_memory` verified `size_of::<T>()` committed readable bytes at `address`.
+    Some(unsafe { std::ptr::read_unaligned(address.cast::<T>()) })
+}
+
+fn read_vtable_slot(vtable: *const *const c_void, slot: usize) -> Option<*const c_void> {
+    if vtable.is_null() || slot > 0x1000 {
+        return None;
+    }
+    let addr = (vtable as usize).checked_add(slot.checked_mul(size_of::<*const c_void>())?)?;
+    let ptr = read_copy::<*const c_void>(addr as *const u8)?;
+    executable_memory(ptr).then_some(ptr)
+}
+
+fn ascii_name_equals(base: *const u8, image_size: u64, rva: u32, expected: &[u8]) -> bool {
+    if !rva_in_image(rva, image_size) {
+        return false;
+    }
+    let avail = (image_size - u64::from(rva)).min(128) as usize;
+    if avail <= expected.len() {
+        return false;
+    }
+    let ptr = base.wrapping_add(rva as usize);
+    if !readable_memory(ptr, expected.len() + 1) {
+        return false;
+    }
+    for (idx, &want) in expected.iter().enumerate() {
+        // SAFETY: `readable_memory` verified `expected.len() + 1` readable bytes at `ptr`.
+        let got = unsafe { *ptr.add(idx) };
+        if !got.eq_ignore_ascii_case(&want) {
+            return false;
+        }
+    }
+    // SAFETY: `readable_memory` verified the NUL terminator byte at `ptr.add(expected.len())`.
+    unsafe { *ptr.add(expected.len()) == 0 }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PeImportDescriptor {
+    original_first_thunk: u32,
+    time_date_stamp: u32,
+    forwarder_chain: u32,
+    name: u32,
+    first_thunk: u32,
+}
+
+fn region_readable(base: *const u8, image_size: u64, offset: u64, bytes: usize) -> bool {
+    let bytes_u64 = bytes as u64;
+    !base.is_null()
+        && offset <= image_size
+        && bytes_u64 <= image_size - offset
+        && readable_memory(base.wrapping_add(offset as usize), bytes)
+}
+
+fn plausible_descriptor(base: *const u8, image_size: u64, desc: PeImportDescriptor) -> bool {
+    rva_in_image(desc.name, image_size)
+        && rva_in_image(desc.original_first_thunk, image_size)
+        && rva_in_image(desc.first_thunk, image_size)
+        && region_readable(
+            base,
+            image_size,
+            u64::from(desc.original_first_thunk),
+            size_of::<u64>(),
+        )
+        && region_readable(
+            base,
+            image_size,
+            u64::from(desc.first_thunk),
+            size_of::<u64>(),
+        )
+}
+
+fn bound_gameinput_create(
+    base: *const u8,
+    image_size: u64,
+    desc: PeImportDescriptor,
+) -> Option<*const c_void> {
+    const MAX_THUNKS: u64 = 4096;
+    const ORDINAL_FLAG: u64 = 1u64 << 63;
+    let names_rva = u64::from(desc.original_first_thunk);
+    let iat_rva = u64::from(desc.first_thunk);
+    for i in 0..MAX_THUNKS {
+        let step = i * (size_of::<u64>() as u64);
+        let names_off = names_rva + step;
+        let iat_off = iat_rva + step;
+        if !region_readable(base, image_size, names_off, size_of::<u64>())
+            || !region_readable(base, image_size, iat_off, size_of::<u64>())
+        {
+            return None;
+        }
+        let thunk = read_copy::<u64>(base.wrapping_add(names_off as usize))?;
+        let slot = read_copy::<u64>(base.wrapping_add(iat_off as usize))?;
+        if thunk == 0 {
+            return None;
+        }
+        let matches = if (thunk & ORDINAL_FLAG) != 0 {
+            (thunk & 0xFFFF) == 1
+        } else {
+            let import_name_rva = thunk & 0x7FFF_FFFF_FFFF_FFFF;
+            import_name_rva >= 2
+                && import_name_rva + 2 < image_size
+                && ascii_name_equals(
+                    base,
+                    image_size,
+                    (import_name_rva + 2) as u32,
+                    b"GameInputCreate",
+                )
+        };
+        if !matches {
+            continue;
+        }
+        let bound = slot as usize as *const c_void;
+        return executable_memory(bound).then_some(bound);
+    }
+    None
+}
+
+fn find_gameinput_create(image_base: u64) -> Option<*const c_void> {
+    const MAX_DESCS: u64 = 1024;
+    if image_base == 0 {
+        return None;
+    }
+    let base = image_base as usize as *const u8;
+    let dos_magic = read_copy::<u16>(base)?;
+    if dos_magic != 0x5A4D {
+        return None;
+    }
+    let lfanew = read_copy::<i32>(base.wrapping_add(0x3C))?;
+    if !(0x40..=0x0100_0000).contains(&lfanew) {
+        return None;
+    }
+    let pe_off = lfanew as u64;
+    // PE signature (4) + COFF header (20) + OptionalHeader64 through DataDirectory[IMPORT] (128).
+    if !region_readable(base, pe_off + 0x108, pe_off, 0x108) {
+        return None;
+    }
+    let sig = read_copy::<u32>(base.wrapping_add(pe_off as usize))?;
+    let opt_magic = read_copy::<u16>(base.wrapping_add((pe_off + 0x18) as usize))?;
+    if sig != 0x0000_4550 || opt_magic != 0x020B {
+        return None;
+    }
+    let image_size = u64::from(read_copy::<u32>(
+        base.wrapping_add((pe_off + 0x50) as usize),
+    )?);
+    if image_size < pe_off + 0x108 {
+        return None;
+    }
+    let import_rva = read_copy::<u32>(base.wrapping_add((pe_off + 0x90) as usize))?;
+    if !rva_in_image(import_rva, image_size) {
+        return None;
+    }
+    let dir_off = u64::from(import_rva);
+    if !region_readable(base, image_size, dir_off, size_of::<PeImportDescriptor>()) {
+        return None;
+    }
+    let head = read_copy::<PeImportDescriptor>(base.wrapping_add(dir_off as usize))?;
+    let desc_sz = size_of::<PeImportDescriptor>() as u64;
+    if head.name != 0 {
+        for i in 0..MAX_DESCS {
+            let off = dir_off + i * desc_sz;
+            if !region_readable(base, image_size, off, size_of::<PeImportDescriptor>()) {
+                break;
+            }
+            let desc = read_copy::<PeImportDescriptor>(base.wrapping_add(off as usize))?;
+            if !plausible_descriptor(base, image_size, desc) {
+                break;
+            }
+            if ascii_name_equals(base, image_size, desc.name, b"GameInput.dll") {
+                return bound_gameinput_create(base, image_size, desc);
+            }
+        }
+        return None;
+    }
+    // Loaders that manually map the game image repoint DataDirectory[IMPORT] to the empty
+    // terminator; walk backwards through the intact descriptors preceding it.
+    for i in 1..=MAX_DESCS {
+        let step = i * desc_sz;
+        if step > dir_off {
+            break;
+        }
+        let off = dir_off - step;
+        if !region_readable(base, image_size, off, size_of::<PeImportDescriptor>()) {
+            break;
+        }
+        let desc = read_copy::<PeImportDescriptor>(base.wrapping_add(off as usize))?;
+        if !plausible_descriptor(base, image_size, desc) {
+            break;
+        }
+        if ascii_name_equals(base, image_size, desc.name, b"GameInput.dll") {
+            return bound_gameinput_create(base, image_size, desc);
+        }
+    }
+    None
+}
+
+fn core_fallback_mode() -> FallbackMode {
+    type ModeFn = unsafe extern "C" fn() -> i32;
+    static FN: OnceLock<Option<ModeFn>> = OnceLock::new();
+    // SAFETY: queries the optional `vise_core_game_input_fallback_mode` export from `vise_core.dll`.
+    let mode_fn = *FN.get_or_init(|| unsafe {
+        let core = GetModuleHandleA(c"vise_core.dll".as_ptr().cast());
+        if core.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(core, c"vise_core_game_input_fallback_mode".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ModeFn,
+        >(p))
+    });
+    let Some(f) = mode_fn else {
+        return FallbackMode::Automatic;
+    };
+    // SAFETY: `f` is VISE core's `int __cdecl vise_core_game_input_fallback_mode()`.
+    match unsafe { f() } {
+        1 => FallbackMode::On,
+        2 => FallbackMode::Off,
+        _ => FallbackMode::Automatic,
+    }
+}
+
+fn create_fn_owned_by_native_input(create_fn: *const c_void) -> bool {
+    let mut owner: *mut c_void = std::ptr::null_mut();
+    // SAFETY: queries module ownership of `create_fn` without incrementing refcount.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            create_fn.cast::<u16>(),
+            &raw mut owner,
+        )
+    };
+    if ok == 0 || owner.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 1024];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetModuleFileNameW(owner, buf.as_mut_ptr(), buf.len() as u32) };
+    len > 0 && is_native_input_basename(&buf[..len as usize])
+}
+
+fn native_input_blocks(create_fn: Option<*const c_void>) -> bool {
+    const NATIVE_INPUT_W: &[u16] = &[
+        b'n' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'i' as u16,
+        b'v' as u16,
+        b'e' as u16,
+        b'_' as u16,
+        b'i' as u16,
+        b'n' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b't' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    // SAFETY: `NATIVE_INPUT_W` is a static NUL-terminated UTF-16 string.
+    if unsafe { !GetModuleHandleW(NATIVE_INPUT_W.as_ptr()).is_null() } {
+        return true;
+    }
+    create_fn.is_some_and(create_fn_owned_by_native_input)
+}
+
+fn release_com(obj: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    let Some(vtbl) = read_copy::<*const *const c_void>(obj.cast::<u8>()) else {
+        return;
+    };
+    let Some(slot) = read_vtable_slot(vtbl, 2) else {
+        return;
+    };
+    // SAFETY: `obj` is a valid COM object and slot 2 is `IUnknown::Release`.
+    unsafe {
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot);
+        let _ = release(obj);
+    }
+}
+
+struct GameInputSession {
+    create_fn: Option<*const c_void>,
+    input_obj: *mut c_void,
+    device: *mut c_void,
+    native_input_checked_at: Option<Instant>,
+    native_input_present: bool,
+}
+
+impl GameInputSession {
+    const fn new() -> Self {
+        Self {
+            create_fn: None,
+            input_obj: std::ptr::null_mut(),
+            device: std::ptr::null_mut(),
+            native_input_checked_at: None,
+            native_input_present: false,
+        }
+    }
+
+    fn drop_device(&mut self) {
+        if !self.device.is_null() {
+            release_com(self.device);
+            self.device = std::ptr::null_mut();
+        }
+    }
+
+    fn cleanup(&mut self) {
+        self.drop_device();
+        if !self.input_obj.is_null() {
+            release_com(self.input_obj);
+            self.input_obj = std::ptr::null_mut();
+        }
+    }
+
+    fn ensure_input_obj(&mut self) -> Option<*mut c_void> {
+        if !self.input_obj.is_null() {
+            if readable_memory(self.input_obj.cast::<u8>(), size_of::<*const c_void>()) {
+                return Some(self.input_obj);
+            }
+            self.input_obj = std::ptr::null_mut();
+            self.device = std::ptr::null_mut();
+        }
+        let create_ptr = self.create_fn?;
+        let mut made: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `create_ptr` was validated executable from the title's `GameInputCreate` IAT slot.
+        let hr = unsafe {
+            let create: unsafe extern "system" fn(*mut *mut c_void) -> i32 =
+                std::mem::transmute(create_ptr);
+            create(&raw mut made)
+        };
+        if hr < 0 || made.is_null() {
+            if !made.is_null() {
+                release_com(made);
+            }
+            return None;
+        }
+        self.input_obj = made;
+        Some(made)
+    }
+
+    fn poll(&mut self) -> (u16, bool) {
+        let mode = core_fallback_mode();
+        if mode == FallbackMode::Off {
+            self.drop_device();
+            return (0, false);
+        }
+        if self.create_fn.is_none() {
+            let base = TARGET_IMAGE_BASE.load(Ordering::Acquire);
+            self.create_fn = find_gameinput_create(base);
+        }
+        let recheck_due = self
+            .native_input_checked_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if recheck_due && !self.native_input_present {
+            self.native_input_present = native_input_blocks(self.create_fn);
+            self.native_input_checked_at = Some(Instant::now());
+        }
+        if !should_query_gameinput(mode, self.native_input_present) {
+            self.drop_device();
+            return (0, false);
+        }
+        let Some(input_obj) = self.ensure_input_obj() else {
+            return (0, false);
+        };
+        let Some(vtbl) = read_copy::<*const *const c_void>(input_obj.cast::<u8>()) else {
+            return (0, false);
+        };
+        let Some(get_reading_slot) = read_vtable_slot(vtbl, 4) else {
+            return (0, false);
+        };
+        let mut reading: *mut c_void = std::ptr::null_mut();
+        // SAFETY: slot 4 of `IGameInput` is `GetCurrentReading(kind, device, out_reading)`.
+        let hr = unsafe {
+            let get_reading: unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(get_reading_slot);
+            get_reading(input_obj, GI_KIND_GAMEPAD, self.device, &raw mut reading)
+        };
+        if hr < 0 || reading.is_null() {
+            if !reading.is_null() {
+                release_com(reading);
+            }
+            self.drop_device();
+            return (0, false);
+        }
+
+        let reading_vtbl = read_copy::<*const *const c_void>(reading.cast::<u8>());
+        if self.device.is_null() {
+            if let Some(rv) = reading_vtbl {
+                if let Some(get_dev_slot) = read_vtable_slot(rv, 6) {
+                    let mut found: *mut c_void = std::ptr::null_mut();
+                    // SAFETY: slot 6 of `IGameInputReading` is `GetDevice(out_device)`.
+                    unsafe {
+                        let get_dev: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+                            std::mem::transmute(get_dev_slot);
+                        get_dev(reading, &raw mut found);
+                    }
+                    if !found.is_null() {
+                        self.device = found;
+                    }
+                }
+            }
+        }
+
+        let mut out = (0u16, false);
+        if let Some(rv) = reading_vtbl {
+            if let Some(get_pad_slot) = read_vtable_slot(rv, 22) {
+                let mut raw = GameInputGamepadState::default();
+                // SAFETY: slot 22 of `IGameInputReading` is `GetGamepadState(out_state)` (28-byte ABI).
+                let ok = unsafe {
+                    let get_pad: unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut GameInputGamepadState,
+                    ) -> bool = std::mem::transmute(get_pad_slot);
+                    get_pad(reading, &raw mut raw)
+                };
+                if ok {
+                    out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
+                }
+            }
+        }
+        release_com(reading);
+        out
+    }
+}
+
+fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
+    static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
+    // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
+    *FN.get_or_init(|| unsafe {
+        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
+        if h.is_null() {
+            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            JoyGetPosExFn,
+        >(p))
+    })
+}
+
+fn poll_winmm_bg() -> (u16, bool) {
+    let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
+        return (0, false);
+    };
+    let now_ms = WINMM_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64;
+    let mut mask = 0u16;
+    let mut any_connected = false;
+    for idx in 0..4u32 {
+        let next = WINMM_NEXT_PROBE_MS[idx as usize].load(Ordering::Relaxed);
+        if next != 0 && now_ms < next {
+            continue;
+        }
+        let mut info = JoyInfoEx {
+            dw_size: size_of::<JoyInfoEx>() as u32,
+            dw_flags: JOY_RETURNALL,
+            ..Default::default()
+        };
+        // SAFETY: `info` has `dw_size` set to `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
+        if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
+            WINMM_NEXT_PROBE_MS[idx as usize].store(
+                now_ms.saturating_add(WINMM_EMPTY_RETRY_MS),
+                Ordering::Relaxed,
+            );
+            continue;
+        }
+        WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
+        any_connected = true;
+        if info.dw_xpos < 18_000 {
+            mask |= PAD_LEFT;
+        } else if info.dw_xpos > 47_500 {
+            mask |= PAD_RIGHT;
+        }
+        if info.dw_pov < 36_000 {
+            if (22_500..=31_500).contains(&info.dw_pov) {
+                mask |= PAD_LEFT;
+            } else if (4_500..=13_500).contains(&info.dw_pov) {
+                mask |= PAD_RIGHT;
+            }
+        }
+        if (info.dw_buttons & 0x0002) != 0 {
+            mask |= PAD_A;
+        }
+        if (info.dw_buttons & 0x0004) != 0 {
+            mask |= PAD_B;
+        }
+    }
+    (mask, any_connected)
+}
+
+fn worker_main() {
+    let mut session = GameInputSession::new();
+    while !STOP.load(Ordering::Acquire) {
+        if !is_wanted() {
+            GI_MASK.store(0, Ordering::Release);
+            WINMM_MASK.store(0, Ordering::Release);
+            WINMM_WANTED.store(false, Ordering::Release);
+            std::thread::park_timeout(IDLE_SLEEP);
+            continue;
+        }
+
+        let (gi_mask, gi_conn) = session.poll();
+        GI_MASK.store(gi_mask, Ordering::Release);
+        GI_CONNECTED.store(gi_conn, Ordering::Release);
+        if gi_conn {
+            GI_REMEMBERED.store(true, Ordering::Release);
+        }
+
+        if !gi_conn && WINMM_WANTED.swap(false, Ordering::AcqRel) {
+            let (wm_mask, wm_conn) = poll_winmm_bg();
+            WINMM_MASK.store(wm_mask, Ordering::Release);
+            WINMM_CONNECTED.store(wm_conn, Ordering::Release);
+        } else if gi_conn {
+            WINMM_MASK.store(0, Ordering::Release);
+            WINMM_CONNECTED.store(false, Ordering::Release);
+        }
+
+        std::thread::park_timeout(POLL_INTERVAL);
+    }
+    session.cleanup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        gameinput_state_to_mask, is_native_input_basename, rva_in_image, should_query_gameinput,
+        FallbackMode, GI_BUTTON_A, GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A,
+        PAD_B, PAD_LEFT, PAD_RIGHT,
+    };
+
+    #[test]
+    fn gameinput_buttons_and_stick_map_to_navigation_mask() {
+        assert_eq!(gameinput_state_to_mask(0, 0.0), 0);
+        assert_eq!(gameinput_state_to_mask(GI_BUTTON_A, 0.0), PAD_A);
+        assert_eq!(gameinput_state_to_mask(GI_BUTTON_B, 0.0), PAD_B);
+        assert_eq!(gameinput_state_to_mask(GI_BUTTON_DPAD_LEFT, 0.0), PAD_LEFT);
+        assert_eq!(
+            gameinput_state_to_mask(GI_BUTTON_DPAD_RIGHT, 0.0),
+            PAD_RIGHT
+        );
+        assert_eq!(gameinput_state_to_mask(0, -0.7), PAD_LEFT);
+        assert_eq!(gameinput_state_to_mask(0, 0.7), PAD_RIGHT);
+        assert_eq!(gameinput_state_to_mask(0, 0.2), 0);
+        assert_eq!(gameinput_state_to_mask(0, f32::NAN), 0);
+    }
+
+    #[test]
+    fn fallback_mode_and_native_input_basename_matching() {
+        assert!(should_query_gameinput(FallbackMode::Automatic, false));
+        assert!(!should_query_gameinput(FallbackMode::Automatic, true));
+        assert!(should_query_gameinput(FallbackMode::On, true));
+        assert!(!should_query_gameinput(FallbackMode::Off, false));
+
+        let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert!(is_native_input_basename(&to_u16(
+            r"D:\Games\plugins\native_input.dll"
+        )));
+        assert!(is_native_input_basename(&to_u16("NATIVE_INPUT.DLL\0")));
+        assert!(!is_native_input_basename(&to_u16(
+            r"C:\Windows\xinput1_4.dll"
+        )));
+        assert!(rva_in_image(0x1000, 0x2000));
+        assert!(!rva_in_image(0, 0x2000));
+        assert!(!rva_in_image(0x2000, 0x2000));
+    }
+}

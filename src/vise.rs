@@ -282,6 +282,8 @@ impl HudPrewarmState {
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 30;
+/// Host API slot of the ABI 1.2 `target_image` entry inside `vise_host_api_v1`.
+const TARGET_IMAGE_OFF: usize = 96;
 /// Host API slots of the ABI 1.4 script fiber entries inside `vise_host_api_v1`.
 const REGISTER_SCRIPT_OFF: usize = 128;
 const UNREGISTER_SCRIPT_OFF: usize = 136;
@@ -572,6 +574,16 @@ type ViseTickFn = unsafe extern "C" fn(*mut c_void, f64);
 type ViseHudFn = unsafe extern "C" fn(*mut c_void, *const ViseDrawApi);
 type ViseKeyFn = unsafe extern "C" fn(*mut c_void, u32, i32, u32);
 type ViseLogFn = unsafe extern "C" fn(*mut c_void, i32, ViseStrView);
+#[repr(C)]
+struct ViseTargetImageInfo {
+    size: u32,
+    coff_timestamp: u32,
+    base_address: u64,
+    image_size: u64,
+    build: ViseStrView,
+}
+
+type ViseTargetImageFn = unsafe extern "C" fn(*mut c_void, *mut ViseTargetImageInfo) -> i32;
 type ViseRegisterTickFn =
     unsafe extern "C" fn(*mut c_void, ViseTickFn, *mut c_void, *mut ViseHandle) -> i32;
 type ViseUnregisterTickFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
@@ -614,6 +626,7 @@ pub struct VisePluginInfo {
 struct HostSession {
     host: usize,
     invoke_native: Option<ViseInvokeNativeFn>,
+    target_image: Option<ViseTargetImageFn>,
     set_pause_page_active: Option<ViseSetPausePageActiveFn>,
     return_to_pause_entry: Option<ViseReturnToPauseEntryFn>,
     tick: ViseHandle,
@@ -650,6 +663,7 @@ static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static TARGET_IMAGE_RESOLVED: AtomicBool = AtomicBool::new(false);
 static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
 static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -1415,11 +1429,14 @@ fn initialize_modal_open_input(saves: bool) -> String {
     MODAL_VISIBLE.store(true, Ordering::Release);
     MODAL_OPEN.store(true, Ordering::Release);
     format!(
-        "NativeQuit: modal open input: is_pad={open_is_pad} (sdl={} xi={} sony={} winmm={} pad_active={} kb_active={} mouse_active={} recent_kb={} kind={:?})",
+        "NativeQuit: modal open input: is_pad={open_is_pad} (sdl={} xi={} sony={} gi={} winmm={} fg_own={} fg_allowed={} pad_active={} kb_active={} mouse_active={} recent_kb={} kind={:?})",
         pad_info.sdl_connected,
         pad_info.xi_connected,
         pad_info.sony_connected,
+        pad_info.gi_connected,
         pad_info.winmm_connected,
+        pad_info.fg_own,
+        pad_info.fg_allowed,
         pad_info.active,
         kb_active,
         mouse_active,
@@ -3528,9 +3545,52 @@ fn should_tick_close_modal(
         && (opened_ms == 0 || now_ms.saturating_sub(opened_ms) >= MODAL_TICK_CLOSE_GRACE_MS)
 }
 
+fn try_sync_target_image_from_host(
+    host: *const ViseHostHeader,
+    target_image: ViseTargetImageFn,
+) -> bool {
+    let mut info = ViseTargetImageInfo {
+        size: size_of::<ViseTargetImageInfo>() as u32,
+        coff_timestamp: 0,
+        base_address: 0,
+        image_size: 0,
+        build: ViseStrView {
+            data: std::ptr::null(),
+            len: 0,
+        },
+    };
+    // SAFETY: `host` is the active VISE host table and `info` matches `vise_target_image_info_v1`.
+    let status = unsafe { target_image((*host).ctx, &raw mut info) };
+    if status == VISE_OK && info.base_address != 0 {
+        crate::game_input::set_target_image_base(info.base_address);
+        TARGET_IMAGE_RESOLVED.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+fn maybe_sync_target_image() {
+    if TARGET_IMAGE_RESOLVED.load(Ordering::Acquire) {
+        return;
+    }
+    let query = {
+        let guard = SESSION
+            .get()
+            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
+        guard
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .and_then(|s| s.target_image.map(|f| (s.host, f)))
+    };
+    if let Some((host, target_image)) = query {
+        let _ = try_sync_target_image_from_host(host as *const ViseHostHeader, target_image);
+    }
+}
+
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now = monotonic_ms();
     LAST_TICK_MS.store(now, Ordering::Relaxed);
+    maybe_sync_target_image();
     tick_save_flow();
     if should_tick_close_modal(
         MODAL_VISIBLE.load(Ordering::Acquire),
@@ -3615,10 +3675,16 @@ pub unsafe extern "C" fn vise_plugin_init(
         return VISE_ERR_INVALID_ARG;
     };
     let invoke_native = host_ptr::<ViseInvokeNativeFn>(host, 64);
+    let target_image = host_ptr::<ViseTargetImageFn>(host, TARGET_IMAGE_OFF);
     let register_hud = host_ptr::<ViseRegisterHudFn>(host, 152);
     let register_key = host_ptr::<ViseRegisterKeyFn>(host, 168);
     let set_pause_page_active = host_ptr::<ViseSetPausePageActiveFn>(host, 200);
     let return_to_pause_entry = host_ptr::<ViseReturnToPauseEntryFn>(host, 208);
+
+    TARGET_IMAGE_RESOLVED.store(false, Ordering::Release);
+    if let Some(ti_fn) = target_image {
+        let _ = try_sync_target_image_from_host(host, ti_fn);
+    }
 
     crate::ensure_runtime_init();
 
@@ -3680,6 +3746,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         .unwrap_or_else(PoisonError::into_inner) = Some(HostSession {
         host: host as usize,
         invoke_native,
+        target_image,
         set_pause_page_active,
         return_to_pause_entry,
         tick: tick_handle,
@@ -3702,8 +3769,11 @@ pub unsafe extern "C" fn vise_plugin_init(
 pub extern "C" fn vise_plugin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
     let quitting = QUITTING.load(Ordering::Acquire);
-    quit_modal::shutdown_audio_and_restore_sync(!quitting);
+    let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
+    quit_modal::shutdown_audio(!quitting, restore_audio);
+    crate::game_input::stop(!quitting);
     crate::sony_hid::stop();
+    TARGET_IMAGE_RESOLVED.store(false, Ordering::Release);
     SCRIPT_FIBER_ACTIVE.store(false, Ordering::Release);
     HUD_ACTIVE.store(false, Ordering::Release);
     MODAL_OPEN.store(false, Ordering::Release);

@@ -6,6 +6,7 @@ mod button_icons;
 mod cjk_text;
 mod config;
 mod feature_alert;
+mod game_input;
 mod lang;
 mod log;
 mod quit_modal;

@@ -19,9 +19,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, GA_ROOTOWNER,
-    GWL_EXSTYLE, GWL_STYLE, SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZE,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZE,
 };
 
 use crate::log;
@@ -181,11 +181,74 @@ fn foreground_own_window() -> Option<HWND> {
     }
 }
 
+const fn is_overlay_ex_style(ex_style: u32) -> bool {
+    const OVERLAY_MASK: u32 = WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    (ex_style & OVERLAY_MASK) != 0
+}
+
+/// Decides whether modal input should be accepted when another window sits in front of the
+/// game (for example a fullscreen upscaler, frame-gen wrapper, or click-through HUD overlay).
+/// Alt-Tabbing away to an unrelated desktop window stays blocked, as does any minimized state.
+const fn is_modal_input_focused(
+    own_foreground: bool,
+    fg_hwnd: isize,
+    opened_fg: isize,
+    fg_is_overlay: bool,
+    game_visible_unminimized: bool,
+) -> bool {
+    if own_foreground {
+        return true;
+    }
+    if !game_visible_unminimized {
+        return false;
+    }
+    fg_hwnd == 0 || fg_is_overlay || (opened_fg != 0 && fg_hwnd == opened_fg)
+}
+
+fn game_window_visible_unminimized() -> bool {
+    let Some(hwnd) = find_game_window() else {
+        return false;
+    };
+    // SAFETY: `IsWindowVisible` and `IsIconic` are read-only Win32 window state queries.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+/// Returns `(own_foreground, input_allowed, current_fg_hwnd)` for modal keyboard/gamepad polling.
+fn modal_input_focus_state(opened_fg: isize) -> (bool, bool, isize) {
+    if let Some(own) = foreground_own_window() {
+        return (true, true, own as isize);
+    }
+    // SAFETY: read-only Win32 foreground window and extended style queries.
+    let (fg_raw, fg_is_overlay) = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            (0isize, false)
+        } else {
+            let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+            (fg as isize, is_overlay_ex_style(ex))
+        }
+    };
+    let visible = game_window_visible_unminimized();
+    let allowed = is_modal_input_focused(false, fg_raw, opened_fg, fg_is_overlay, visible);
+    (false, allowed, fg_raw)
+}
+
+/// Captures an external foreground window handle if the modal was opened while the game window
+/// was visible behind a fullscreen scaling or overlay wrapper.
+fn capture_open_external_fg() -> isize {
+    if foreground_own_window().is_some() || !game_window_visible_unminimized() {
+        return 0;
+    }
+    // SAFETY: `GetForegroundWindow` returns the current top-level foreground HWND or null.
+    unsafe { GetForegroundWindow() as isize }
+}
+
 /// Fallback Win32 keyboard poller so keyboard navigation still works on hosts where VISE
 /// `register_key` events are suppressed or intercepted.
 pub struct KeyboardPoller {
     prev_mask: u16,
     was_ready: bool,
+    opened_fg: isize,
     ignore_until: Option<Instant>,
 }
 
@@ -194,16 +257,17 @@ impl KeyboardPoller {
         Self {
             prev_mask: 0,
             was_ready: false,
+            opened_fg: 0,
             ignore_until: None,
         }
     }
 
     /// Samples tracked virtual keys and reports `(mask, ready)`.
-    /// `ready` is `false` when the game window is not foreground (including transient null
-    /// foreground during Alt-Tab/taskbar focus shifts) or while `Ctrl`/`Alt` is held so
-    /// shortcuts like `Alt+Enter` (fullscreen toggle) never confirm or navigate the modal.
-    fn sample_state() -> (u16, bool) {
-        if foreground_own_window().is_none() {
+    /// `ready` is `false` when the game window is not effectively focused or while `Ctrl`/`Alt`
+    /// is held so shortcuts like `Alt+Enter` (fullscreen toggle) never confirm or navigate the modal.
+    fn sample_state(&self) -> (u16, bool) {
+        let (_, allowed, _) = modal_input_focus_state(self.opened_fg);
+        if !allowed {
             return (0, false);
         }
         // SAFETY: `GetAsyncKeyState` only reads instantaneous virtual-key state.
@@ -223,7 +287,8 @@ impl KeyboardPoller {
     /// Snapshots keyboard state on modal open and returns whether a confirm key
     /// (`Enter` or `Space`) is currently held.
     pub fn reset_on_open(&mut self) -> bool {
-        let (mask, ready) = Self::sample_state();
+        self.opened_fg = capture_open_external_fg();
+        let (mask, ready) = self.sample_state();
         self.prev_mask = mask;
         self.was_ready = ready;
         self.ignore_until = Some(Instant::now() + Duration::from_millis(160));
@@ -266,7 +331,7 @@ impl KeyboardPoller {
     }
 
     pub fn poll(&mut self) -> Vec<ModalAction> {
-        let (mask, ready) = Self::sample_state();
+        let (mask, ready) = self.sample_state();
         self.step_mask(mask, ready, Instant::now())
     }
 }
@@ -318,114 +383,6 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
         }
         None
     })
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-#[allow(
-    clippy::struct_field_names,
-    reason = "matches Win32 JOYINFOEX C ABI field names"
-)]
-struct JoyInfoEx {
-    dw_size: u32,
-    dw_flags: u32,
-    dw_xpos: u32,
-    dw_ypos: u32,
-    dw_zpos: u32,
-    dw_rpos: u32,
-    dw_upos: u32,
-    dw_vpos: u32,
-    dw_buttons: u32,
-    dw_button_number: u32,
-    dw_pov: u32,
-    dw_reserved1: u32,
-    dw_reserved2: u32,
-}
-
-type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
-
-const JOY_RETURNALL: u32 = 0x00FF;
-
-fn resolve_joy_get_pos_ex() -> Option<JoyGetPosExFn> {
-    static FN: OnceLock<Option<JoyGetPosExFn>> = OnceLock::new();
-    // SAFETY: resolves `joyGetPosEx` from `winmm.dll`; its ABI matches `JoyGetPosExFn`.
-    *FN.get_or_init(|| unsafe {
-        let mut h = GetModuleHandleA(c"winmm.dll".as_ptr().cast());
-        if h.is_null() {
-            h = LoadLibraryA(c"winmm.dll".as_ptr().cast());
-        }
-        if h.is_null() {
-            return None;
-        }
-        let p = GetProcAddress(h, c"joyGetPosEx".as_ptr().cast())?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            JoyGetPosExFn,
-        >(p))
-    })
-}
-
-static WINMM_NEXT_PROBE_MS: [AtomicI64; 4] = [
-    AtomicI64::new(0),
-    AtomicI64::new(0),
-    AtomicI64::new(0),
-    AtomicI64::new(0),
-];
-
-/// Fallback `DirectInput`/HID gamepad reader via `winmm.dll` (`joyGetPosEx`) for `DualSense`,
-/// `DualShock 4`, and generic controllers on non-SDL3 ports.
-fn sample_winmm_mask() -> (u16, bool) {
-    let Some(joy_get_pos_ex) = resolve_joy_get_pos_ex() else {
-        return (0, false);
-    };
-    let now_ms = xinput_now_ms();
-    let mut mask = 0u16;
-    let mut any_connected = false;
-    for idx in 0..4u32 {
-        let next = WINMM_NEXT_PROBE_MS[idx as usize].load(Ordering::Relaxed);
-        if !should_probe_xinput_slot(now_ms, next) {
-            continue;
-        }
-        let mut info = JoyInfoEx {
-            dw_size: size_of::<JoyInfoEx>() as u32,
-            dw_flags: JOY_RETURNALL,
-            ..Default::default()
-        };
-        // SAFETY: `info` has `dw_size` set to `size_of::<JoyInfoEx>()` as required by `joyGetPosEx`.
-        if unsafe { joy_get_pos_ex(idx, &raw mut info) } != 0 {
-            WINMM_NEXT_PROBE_MS[idx as usize].store(
-                now_ms.saturating_add(XINPUT_EMPTY_RETRY_MS),
-                Ordering::Relaxed,
-            );
-            continue;
-        }
-        WINMM_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
-        any_connected = true;
-        // Standard HID/DirectInput left stick X (0..=65535, center ~32767)
-        if info.dw_xpos < 18_000 {
-            mask |= XINPUT_DPAD_LEFT;
-        } else if info.dw_xpos > 47_500 {
-            mask |= XINPUT_DPAD_RIGHT;
-        }
-        // D-Pad POV hat in hundredths of a degree (65535 = centered)
-        if info.dw_pov < 36_000 {
-            if (22_500..=31_500).contains(&info.dw_pov) {
-                mask |= XINPUT_DPAD_LEFT;
-            } else if (4_500..=13_500).contains(&info.dw_pov) {
-                mask |= XINPUT_DPAD_RIGHT;
-            }
-        }
-        // DualShock 4 / DualSense: bit 1 (0x02) = Cross (confirm), bit 2 (0x04) = Circle (cancel).
-        // Generic HID pads: bit 0 (0x01) = South/A, bit 1 (0x02) = East/B.
-        // Only used when neither SDL3 nor XInput sees a controller.
-        if (info.dw_buttons & 0x0002) != 0 {
-            mask |= XINPUT_A;
-        }
-        if (info.dw_buttons & 0x0004) != 0 {
-            mask |= XINPUT_B;
-        }
-    }
-    (mask, any_connected)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,10 +603,26 @@ pub struct GamepadOpenInfo {
     pub sdl_connected: bool,
     pub xi_connected: bool,
     pub sony_connected: bool,
+    pub gi_connected: bool,
     pub winmm_connected: bool,
+    pub fg_own: bool,
+    pub fg_allowed: bool,
 }
 
-fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "per-backend connection snapshot returned by sample_combined_mask"
+)]
+struct CombinedPadSample {
+    mask: u16,
+    sdl_connected: bool,
+    xi_connected: bool,
+    sony_connected: bool,
+    gi_connected: bool,
+    winmm_connected: bool,
+}
+
+fn sample_combined_mask() -> CombinedPadSample {
     let (sdl_mask, sdl_connected) = sample_sdl3_mask();
     // Always merge live XInput alongside SDL3: empty XInput slots are gated by the 2-second
     // cooldown, while connected Xbox pads read live hardware state with zero SDL pump lag.
@@ -662,36 +635,40 @@ fn sample_combined_mask() -> (u16, bool, bool, bool, bool) {
     } else {
         (0, false)
     };
+    // Non-blocking atomic snapshot from the background GameInput reader (handles Switch Pro,
+    // 8BitDo, Steam Input, and host-bridged pads without stalling the UI/render thread).
+    let (gi_mask, gi_connected) = crate::game_input::buttons();
     if sony_mask != 0 || (sony_connected && !sdl_connected && !xi_connected) {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
     } else if (xi_mask != 0 && sdl_mask == 0) || (xi_connected && !sdl_connected && !sony_connected)
     {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
-    let mut mask = sdl_mask | xi_mask | sony_mask;
-    let primary_connected = sdl_connected || xi_connected || sony_connected;
-    // Only fall back to winmm (DirectInput/HID) when neither SDL3, XInput, nor Sony HID sees a controller,
-    // avoiding double-mapping Xbox buttons (where bit 1 is B instead of Cross).
+    let mut mask = sdl_mask | xi_mask | sony_mask | gi_mask;
+    let primary_connected = sdl_connected || xi_connected || sony_connected || gi_connected;
+    // Only fall back to winmm (polled off-thread by the GameInput worker) when no primary
+    // backend sees a controller, avoiding double-mapping Xbox buttons or blocking the UI thread.
     let winmm_connected = if primary_connected {
         false
     } else {
-        let (wm_mask, wm_connected) = sample_winmm_mask();
+        let (wm_mask, wm_connected) = crate::game_input::winmm_buttons();
         mask |= wm_mask;
         wm_connected
     };
-    (
+    CombinedPadSample {
         mask,
         sdl_connected,
         xi_connected,
         sony_connected,
+        gi_connected,
         winmm_connected,
-    )
+    }
 }
 
 static PREWARM_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
-/// Pre-warms `XInput`, SDL3, and Sony HID handles off the render/UI thread at startup so the
-/// first time the user opens the Quit Game modal there is zero DLL-load or HID-enumeration hitch.
+/// Pre-warms `XInput`, SDL3, `GameInput`, and Sony HID handles off the render/UI thread at startup
+/// so the first time the user opens the Quit Game modal there is zero DLL-load or enumeration hitch.
 pub fn prewarm_input_backends() {
     let mut guard = PREWARM_THREAD
         .lock()
@@ -706,6 +683,7 @@ pub fn prewarm_input_backends() {
             let _ = resolve_xinput_get_state();
             let _ = sample_xinput_mask();
             let _ = crate::sony_hid::buttons();
+            crate::game_input::prewarm();
         })
         .ok();
 }
@@ -717,13 +695,14 @@ pub fn prewarm_live_gamepad() -> (bool, GamepadKind) {
     let (_, sdl_connected) = sample_sdl3_mask();
     let (_, xi_connected) = sample_xinput_mask();
     let sony_connected = crate::sony_hid::is_connected();
+    let gi_connected = crate::game_input::is_connected();
     if sony_connected && !sdl_connected && !xi_connected {
         LAST_GAMEPAD_KIND.store(GamepadKind::PlayStation as u8, Ordering::Relaxed);
     } else if xi_connected && !sdl_connected && !sony_connected {
         LAST_GAMEPAD_KIND.store(GamepadKind::Xbox as u8, Ordering::Relaxed);
     }
     (
-        sdl_connected || xi_connected || sony_connected,
+        sdl_connected || xi_connected || sony_connected || gi_connected,
         last_gamepad_kind(),
     )
 }
@@ -744,6 +723,7 @@ pub fn join_prewarm_thread(join: bool) {
 pub struct GamepadPoller {
     prev_mask: u16,
     was_focused: bool,
+    opened_fg: isize,
     suppress_confirm_until: Option<Instant>,
 }
 
@@ -752,26 +732,34 @@ impl GamepadPoller {
         Self {
             prev_mask: 0,
             was_focused: false,
+            opened_fg: 0,
             suppress_confirm_until: None,
         }
     }
 
     /// Snapshots current gamepad state on modal open and returns connection/activity details.
     pub fn reset_on_open(&mut self) -> GamepadOpenInfo {
-        let focused = foreground_own_window().is_some();
-        let (mask, sdl_connected, xi_connected, sony_connected, winmm_connected) =
-            sample_combined_mask();
-        let connected = sdl_connected || xi_connected || sony_connected || winmm_connected;
-        self.prev_mask = mask | XINPUT_A;
-        self.was_focused = focused;
+        self.opened_fg = capture_open_external_fg();
+        let (fg_own, fg_allowed, _) = modal_input_focus_state(self.opened_fg);
+        let sample = sample_combined_mask();
+        let connected = sample.sdl_connected
+            || sample.xi_connected
+            || sample.sony_connected
+            || sample.gi_connected
+            || sample.winmm_connected;
+        self.prev_mask = sample.mask | XINPUT_A;
+        self.was_focused = fg_allowed;
         self.suppress_confirm_until = Some(Instant::now() + Duration::from_millis(160));
         GamepadOpenInfo {
-            active: focused && mask != 0,
+            active: fg_allowed && sample.mask != 0,
             connected,
-            sdl_connected,
-            xi_connected,
-            sony_connected,
-            winmm_connected,
+            sdl_connected: sample.sdl_connected,
+            xi_connected: sample.xi_connected,
+            sony_connected: sample.sony_connected,
+            gi_connected: sample.gi_connected,
+            winmm_connected: sample.winmm_connected,
+            fg_own,
+            fg_allowed,
         }
     }
 
@@ -815,9 +803,9 @@ impl GamepadPoller {
     }
 
     pub fn poll(&mut self) -> Vec<ModalAction> {
-        let focused = foreground_own_window().is_some();
-        let (mask, _, _, _, _) = sample_combined_mask();
-        self.step_mask(mask, focused, Instant::now())
+        let (_, focused, _) = modal_input_focus_state(self.opened_fg);
+        let sample = sample_combined_mask();
+        self.step_mask(sample.mask, focused, Instant::now())
     }
 }
 
@@ -1503,12 +1491,19 @@ pub fn set_process_audio_faded(fade_out: bool) {
         });
 }
 
+/// During an active Save & Quit shutdown we leave the process muted at 0% until termination
+/// (relying on `audio_restore.txt` on the next launch) so late host audio teardown cannot blip
+/// music back in; on non-quit unloads/hot-reloads we restore the pre-fade level immediately.
+pub const fn should_restore_audio_on_shutdown(quitting: bool) -> bool {
+    !quitting
+}
+
 /// Stops the startup watcher (joining it cleanly on non-quitting plugin unloads / hot-reloads
-/// so an unmapped DLL never leaves a parked thread behind) and synchronously restores the
-/// pre-fade Volume Mixer level. Serialized against any in-flight fade-out thread so the fade
-/// loop can never overwrite the restored volume. Intentionally leaves `audio_restore.txt`
-/// intact across process exit so the next launch verifies and clears it once live.
-pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
+/// so an unmapped DLL never leaves a parked thread behind) and optionally restores the
+/// pre-fade Volume Mixer level synchronously. Serialized against any in-flight fade-out thread
+/// so the fade loop can never overwrite the restored volume. Intentionally leaves
+/// `audio_restore.txt` intact across process exit so the next launch verifies and clears it.
+pub fn shutdown_audio(join_watcher: bool, restore_volume: bool) {
     AUDIO_SHUTDOWN.store(true, Ordering::Release);
     let watcher = RESTORE_THREAD
         .lock()
@@ -1520,6 +1515,9 @@ pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
             let _ = handle.join();
         }
     }
+    if !restore_volume {
+        return;
+    }
     AUDIO_GEN.fetch_add(1, Ordering::AcqRel);
     if !AUDIO_FADED_BY_US.swap(false, Ordering::AcqRel) {
         return;
@@ -1528,10 +1526,6 @@ pub fn shutdown_audio_and_restore_sync(join_watcher: bool) {
     let target = f32::from_bits(SAVED_AUDIO_VOL_BITS.load(Ordering::Acquire)).clamp(0.05, 1.0);
     // SAFETY: serialized under `AUDIO_OP_LOCK` and initializes/uninitializes COM locally.
     let _ = unsafe { apply_process_audio_restore(target) };
-}
-
-pub fn restore_process_audio_sync() {
-    shutdown_audio_and_restore_sync(false);
 }
 
 unsafe fn collect_session_volume(
@@ -2179,9 +2173,9 @@ pub fn request_clean_exit() {
                     unsafe { PostMessageW(watched as HWND, WM_CLOSE, 0, 0) };
                 }
             }
-            // Restore the pre-fade Volume Mixer level once the window is gone so Windows
-            // persists the user's real volume instead of 0% for future launches.
-            restore_process_audio_sync();
+            // Keep audio muted through the teardown grace period so the host's audio threads
+            // cannot emit a late music blip while closing. `audio_restore.txt` was written
+            // before fading out, so `init_audio_restore` restores Volume Mixer on next launch.
             std::thread::sleep(Duration::from_millis(EXIT_TEARDOWN_GRACE_MS));
             log::line("NativeQuit: the game did not finish unloading; ending the process");
             // `ExitProcess` runs every loaded DLL's process-detach handler, and the
@@ -2448,5 +2442,35 @@ mod tests {
         );
         assert_eq!(candidate_window_area(0, WS_EX_NOACTIVATE, 2560, 1440), None);
         assert_eq!(candidate_window_area(0, WS_EX_LAYERED, 2560, 1440), None);
+    }
+
+    #[test]
+    fn external_overlay_focus_and_shutdown_audio_policy() {
+        use super::{
+            is_modal_input_focused, is_overlay_ex_style, should_restore_audio_on_shutdown,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        };
+
+        // Own foreground window always receives modal input.
+        assert!(is_modal_input_focused(true, 100, 0, false, false));
+        // Minimized/hidden game window always blocks external foreground input.
+        assert!(!is_modal_input_focused(false, 200, 200, true, false));
+        assert!(!is_modal_input_focused(false, 0, 0, false, false));
+        // Transient null foreground or click-through/tool/no-activate overlay stays allowed.
+        assert!(is_modal_input_focused(false, 0, 0, false, true));
+        assert!(is_modal_input_focused(false, 200, 0, true, true));
+        assert!(is_overlay_ex_style(WS_EX_TRANSPARENT));
+        assert!(is_overlay_ex_style(WS_EX_NOACTIVATE));
+        assert!(is_overlay_ex_style(WS_EX_TOOLWINDOW));
+        assert!(!is_overlay_ex_style(0));
+        // External fullscreen scaling wrapper that was already foreground when the modal opened
+        // stays allowed, while Alt-Tabbing to any other app (300 != 200) is blocked.
+        assert!(is_modal_input_focused(false, 200, 200, false, true));
+        assert!(!is_modal_input_focused(false, 300, 200, false, true));
+        assert!(!is_modal_input_focused(false, 300, 0, false, true));
+
+        // Audio restores on hot-unload/non-quit shutdown, but stays silent during confirmed quit.
+        assert!(should_restore_audio_on_shutdown(false));
+        assert!(!should_restore_audio_on_shutdown(true));
     }
 }
