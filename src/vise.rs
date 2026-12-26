@@ -120,7 +120,7 @@ const REOPEN_COOLDOWN_MS: u64 = 350;
 /// is treated as keyboard-initiated even if a controller is connected.
 const RECENT_KB_OPEN_WINDOW_MS: u64 = 600;
 
-#[allow(
+#[expect(
     clippy::fn_params_excessive_bools,
     reason = "pure truth-table helper over independent input detection flags"
 )]
@@ -552,46 +552,36 @@ fn has_abi_110_clip(draw: &DrawView) -> bool {
     draw.push_clip_rect.is_some() && draw.pop_clip_rect.is_some()
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "thin forwarding wrapper over VISE icon draw parameters"
-)]
+fn canvas_api(d: &DrawView) -> Option<button_icons::CanvasApi> {
+    if !has_abi_110_canvas(d) {
+        return None;
+    }
+    Some(button_icons::CanvasApi {
+        ctx: d.ctx,
+        create_canvas: d.create_canvas?,
+        update_canvas: d.update_canvas?,
+        draw_canvas: d.draw_canvas?,
+        destroy_canvas: d.destroy_canvas,
+    })
+}
+
 unsafe fn try_draw_icon(
     d: &DrawView,
     id: IconId,
     x: f32,
     y: f32,
     size: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
+    rgba: [f32; 4],
 ) -> bool {
-    if !has_abi_110_canvas(d) {
+    let Some(api) = canvas_api(d) else {
         return false;
-    }
-    // SAFETY: `d` is the active VISE draw API verified to expose ABI 1.10 canvas callbacks.
-    unsafe {
-        button_icons::draw_icon(
-            d.ctx,
-            d.create_canvas,
-            d.update_canvas,
-            d.draw_canvas,
-            d.destroy_canvas,
-            id,
-            x,
-            y,
-            size,
-            r,
-            g,
-            b,
-            a,
-        )
-    }
+    };
+    // SAFETY: `api` holds validated ABI 1.10 canvas callbacks for the active draw frame.
+    unsafe { button_icons::draw_icon(api, id, x, y, size, rgba) }
 }
 
 /// Draws a hardware linear gradient when the VISE host exposes ABI 1.10 `draw_rect_gradient`.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "mirrors VISE ABI 1.10 draw_rect_gradient signature"
 )]
@@ -625,76 +615,33 @@ unsafe fn try_draw_gradient(
 
 /// Draws pixel-snapped crisp text using `draw_text_px` when the VISE host provides it,
 /// falling back to scaled `draw_text` on older hosts.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE draw_text_px FFI callback parameters"
-)]
 unsafe fn draw_crisp_text_impl(
     draw: &DrawView,
-    x: f32,
-    y: f32,
     text: ViseStrView,
-    size_px: f32,
-    weight: i32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    align: i32,
+    paint: crate::cjk_text::TextPaint,
     dynamic_cjk: bool,
 ) {
-    let sx = x.round();
-    let sy = y.round();
+    let sx = paint.x.round();
+    let sy = paint.y.round();
+    let snapped = crate::cjk_text::TextPaint {
+        x: sx,
+        y: sy,
+        ..paint
+    };
+    let [r, g, b, a] = snapped.rgba;
     if !text.data.is_null() && text.len > 0 {
         // SAFETY: `text` is a valid `ViseStrView` borrowed from a live Rust `&str`.
         let slice = unsafe { std::slice::from_raw_parts(text.data, text.len) };
         if let Ok(s) = std::str::from_utf8(slice) {
-            if crate::cjk_text::needs_canvas_text(s) && has_abi_110_canvas(draw) {
-                if let (Some(create), Some(update), Some(draw_c)) =
-                    (draw.create_canvas, draw.update_canvas, draw.draw_canvas)
-                {
+            if crate::cjk_text::needs_canvas_text(s) {
+                if let Some(api) = canvas_api(draw) {
                     let now_ms = monotonic_ms();
-                    // SAFETY: `draw` is the active VISE draw context with verified ABI 1.10 canvas
-                    // callbacks.
+                    // SAFETY: `api` holds validated ABI 1.10 canvas callbacks for the active frame.
                     let ok = unsafe {
                         if dynamic_cjk {
-                            crate::cjk_text::draw_dynamic_text(
-                                draw.ctx,
-                                create,
-                                update,
-                                draw_c,
-                                draw.destroy_canvas,
-                                s,
-                                sx,
-                                sy,
-                                size_px,
-                                weight,
-                                r,
-                                g,
-                                b,
-                                a,
-                                align,
-                                now_ms,
-                            )
+                            crate::cjk_text::draw_dynamic_text(api, s, snapped, now_ms)
                         } else {
-                            crate::cjk_text::draw_text(
-                                draw.ctx,
-                                create,
-                                update,
-                                draw_c,
-                                draw.destroy_canvas,
-                                s,
-                                sx,
-                                sy,
-                                size_px,
-                                weight,
-                                r,
-                                g,
-                                b,
-                                a,
-                                align,
-                                now_ms,
-                            )
+                            crate::cjk_text::draw_text(api, s, snapped, now_ms)
                         }
                     };
                     if ok {
@@ -712,40 +659,37 @@ unsafe fn draw_crisp_text_impl(
                 sx,
                 sy,
                 text,
-                size_px.round(),
-                weight,
+                snapped.size_px.round(),
+                snapped.weight,
                 r,
                 g,
                 b,
                 a,
-                align,
+                snapped.align,
             );
         }
         return;
     }
     // SAFETY: `draw.draw_text` is part of the base VISE draw ABI and `text` is valid UTF-8.
-    unsafe { (draw.draw_text)(draw.ctx, sx, sy, text, size_px / 16.0, r, g, b, a, align) };
+    unsafe {
+        (draw.draw_text)(
+            draw.ctx,
+            sx,
+            sy,
+            text,
+            snapped.size_px / 16.0,
+            r,
+            g,
+            b,
+            a,
+            snapped.align,
+        );
+    };
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE draw_text_px FFI callback parameters"
-)]
-unsafe fn draw_crisp_text(
-    draw: &DrawView,
-    x: f32,
-    y: f32,
-    text: ViseStrView,
-    size_px: f32,
-    weight: i32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    align: i32,
-) {
+unsafe fn draw_crisp_text(draw: &DrawView, text: ViseStrView, paint: crate::cjk_text::TextPaint) {
     // SAFETY: forwards to `draw_crisp_text_impl` with the active draw context.
-    unsafe { draw_crisp_text_impl(draw, x, y, text, size_px, weight, r, g, b, a, align, false) };
+    unsafe { draw_crisp_text_impl(draw, text, paint, false) };
 }
 
 #[repr(C)]
@@ -1392,7 +1336,7 @@ enum PauseSelectAction {
     QuitWithoutSaving,
 }
 
-#[allow(
+#[expect(
     clippy::fn_params_excessive_bools,
     reason = "pure decision matrix over four independent pause-selection flags"
 )]
@@ -2106,22 +2050,10 @@ fn hit(mx: f32, my: f32, x: f32, y: f32, w: f32, h: f32) -> bool {
 
 /// Draws a horizontal rule that fades smoothly from left to right using ABI 1.10
 /// `draw_rect_gradient` when available, with a multi-slice fallback on older hosts.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "matches VISE draw rectangle geometry and RGBA color parameters"
-)]
-unsafe fn draw_fading_rule(
-    draw: &DrawView,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    max_alpha: f32,
-) {
+unsafe fn draw_fading_rule(draw: &DrawView, rect: [f32; 4], color: [f32; 4]) {
     const SEGMENTS: usize = 24;
+    let [x, y, w, h] = rect;
+    let [r, g, b, max_alpha] = color;
     let sy = y.round();
     let sh = h.max(1.0).round();
     // SAFETY: `draw` is the active VISE draw context for this frame.
@@ -2299,7 +2231,7 @@ unsafe fn prompt_label_width(draw: &DrawView, label: &'static str, size_px: f32)
 
 const PROMPT_LABEL_PX: f32 = 23.0;
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "draws a fallback keycap/button badge using modal prompt geometry"
 )]
@@ -2361,23 +2293,22 @@ unsafe fn draw_modal_prompt_fallback_badge(
         let ksz = (if is_circle { 15.0 } else { 13.0 }) * scale;
         draw_crisp_text(
             draw,
-            cap_x + cap_w * 0.5,
-            cap_y + (cap_h - ksz) * 0.5 - 0.5 * scale,
             static_view(fallback_key),
-            ksz,
-            VISE_FONT_BOLD,
-            kr,
-            kg,
-            kb,
-            alpha,
-            VISE_TEXT_ALIGN_CENTER,
+            crate::cjk_text::TextPaint {
+                x: cap_x + cap_w * 0.5,
+                y: cap_y + (cap_h - ksz) * 0.5 - 0.5 * scale,
+                size_px: ksz,
+                weight: VISE_FONT_BOLD,
+                rgba: [kr, kg, kb, alpha],
+                align: VISE_TEXT_ALIGN_CENTER,
+            },
         );
     }
 }
 
 /// Draws a native bottom-sheet confirmation prompt (`LABEL [ICON]`) using real embedded
 /// Kenney/@thyaguster button icons (falling back to a crisp badge on VISE < ABI 1.10).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "draws a modal action prompt with explicit box geometry, icon, and highlight state"
 )]
@@ -2424,16 +2355,15 @@ unsafe fn draw_modal_prompt(
         }
         draw_crisp_text(
             draw,
-            label_x,
-            label_y,
             static_view(label),
-            label_size,
-            VISE_FONT_BOLD,
-            0.98,
-            0.97,
-            1.0,
-            (if hovered { 1.0 } else { 0.92 }) * alpha,
-            VISE_TEXT_ALIGN_RIGHT,
+            crate::cjk_text::TextPaint {
+                x: label_x,
+                y: label_y,
+                size_px: label_size,
+                weight: VISE_FONT_BOLD,
+                rgba: [0.98, 0.97, 1.0, (if hovered { 1.0 } else { 0.92 }) * alpha],
+                align: VISE_TEXT_ALIGN_RIGHT,
+            },
         );
         let Some(icon) = icon else {
             return;
@@ -2444,10 +2374,7 @@ unsafe fn draw_modal_prompt(
             icon_x,
             icon_y,
             icon_sz,
-            0.98,
-            0.97,
-            1.0,
-            (if hovered { 1.0 } else { 0.96 }) * alpha,
+            [0.98, 0.97, 1.0, (if hovered { 1.0 } else { 0.96 }) * alpha],
         ) {
             draw_modal_prompt_fallback_badge(
                 draw,
@@ -2713,7 +2640,7 @@ fn advance_modal_anim(scale: f32, selected: ModalButton) -> Option<ModalAnimFram
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "draws modal bottom-right choice prompts and yes/no fallback buttons"
 )]
@@ -2823,26 +2750,13 @@ unsafe fn render_modal_closing_overlay(
             let ring_x = geom.vw - geom.margin_x - size;
             let ring_y = geom.opt_y + (geom.opt_h - size) * 0.5;
             let now_ms = monotonic_ms();
-            let drew_canvas = has_abi_110_canvas(draw)
-                && busy_ring::draw(
-                    draw.ctx,
-                    draw.create_canvas,
-                    draw.update_canvas,
-                    draw.draw_canvas,
-                    draw.destroy_canvas,
-                    ring_x,
-                    ring_y,
-                    size,
-                    now_ms,
-                    busy_t,
-                );
+            let drew_canvas = canvas_api(draw)
+                .is_some_and(|api| busy_ring::draw(api, ring_x, ring_y, size, now_ms, busy_t));
             if !drew_canvas {
                 busy_ring::draw_fallback(
                     draw.ctx,
                     draw.draw_rect,
-                    ring_x,
-                    ring_y,
-                    size,
+                    (ring_x, ring_y, size),
                     now_ms,
                     busy_t,
                 );
@@ -2855,7 +2769,7 @@ unsafe fn render_modal_closing_overlay(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "draws modal backdrop scrim, slate sheet, rule, and title/body typography"
 )]
@@ -2912,28 +2826,26 @@ unsafe fn render_modal_backdrop_and_copy(
         let title_y = panel_y + 36.0 * geom.scale + (target_title_px - title_px) * 0.5;
         draw_crisp_text(
             draw,
-            geom.margin_x,
-            title_y,
             static_view(title),
-            title_px,
-            VISE_FONT_BOLD,
-            0.97,
-            0.97,
-            0.99,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: geom.margin_x,
+                y: title_y,
+                size_px: title_px,
+                weight: VISE_FONT_BOLD,
+                rgba: [0.97, 0.97, 0.99, alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
         let rule_w = (680.0 * geom.scale).min(geom.vw - geom.margin_x * 2.0);
         draw_fading_rule(
             draw,
-            geom.margin_x,
-            panel_y + 104.0 * geom.scale,
-            rule_w,
-            2.0 * geom.scale,
-            0.94,
-            0.43,
-            0.63,
-            0.85 * alpha,
+            [
+                geom.margin_x,
+                panel_y + 104.0 * geom.scale,
+                rule_w,
+                2.0 * geom.scale,
+            ],
+            [0.94, 0.43, 0.63, 0.85 * alpha],
         );
         let body_px = fit_text_px(
             draw,
@@ -2945,21 +2857,20 @@ unsafe fn render_modal_backdrop_and_copy(
         );
         draw_crisp_text(
             draw,
-            geom.margin_x,
-            panel_y + 132.0 * geom.scale,
             static_view(body),
-            body_px,
-            VISE_FONT_REGULAR,
-            0.86,
-            0.86,
-            0.91,
-            0.96 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: geom.margin_x,
+                y: panel_y + 132.0 * geom.scale,
+                size_px: body_px,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.86, 0.86, 0.91, 0.96 * alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "renders modal sheet backdrop, typography, prompts, and busy ring from precomputed frame state"
 )]
@@ -3189,27 +3100,25 @@ unsafe fn draw_save_failed_notice(draw: &DrawView) {
         (draw.draw_rect)(draw.ctx, 0.0, y, vw, 1.0, 0.306, 0.275, 0.376, alpha, 0.0);
         draw_crisp_text(
             draw,
-            margin_x,
-            y + 22.0 * scale,
             static_view(strings.save_failed_title),
-            30.0 * scale,
-            VISE_FONT_BOLD,
-            0.97,
-            0.97,
-            0.99,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: margin_x,
+                y: y + 22.0 * scale,
+                size_px: 30.0 * scale,
+                weight: VISE_FONT_BOLD,
+                rgba: [0.97, 0.97, 0.99, alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
         draw_fading_rule(
             draw,
-            margin_x,
-            y + 66.0 * scale,
-            (680.0 * scale).min(vw - margin_x * 2.0),
-            2.0 * scale,
-            0.94,
-            0.43,
-            0.63,
-            0.85 * alpha,
+            [
+                margin_x,
+                y + 66.0 * scale,
+                (680.0 * scale).min(vw - margin_x * 2.0),
+                2.0 * scale,
+            ],
+            [0.94, 0.43, 0.63, 0.85 * alpha],
         );
         let body_px = fit_text_px(
             draw,
@@ -3221,16 +3130,15 @@ unsafe fn draw_save_failed_notice(draw: &DrawView) {
         );
         draw_crisp_text(
             draw,
-            margin_x,
-            y + 84.0 * scale,
             static_view(strings.save_failed_body),
-            body_px,
-            VISE_FONT_REGULAR,
-            0.86,
-            0.86,
-            0.91,
-            0.96 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: margin_x,
+                y: y + 84.0 * scale,
+                size_px: body_px,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.86, 0.86, 0.91, 0.96 * alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
     }
 }
@@ -3349,73 +3257,68 @@ unsafe fn draw_toast_text_lines(d: &DrawView, l: &ToastLayout, x: f32, y: f32, a
     unsafe {
         draw_crisp_text(
             d,
-            tx,
-            ty,
             view_of(&l.title),
-            19.5 * l.s,
-            VISE_FONT_BOLD,
-            0.98,
-            0.98,
-            1.0,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: tx,
+                y: ty,
+                size_px: 19.5 * l.s,
+                weight: VISE_FONT_BOLD,
+                rgba: [0.98, 0.98, 1.0, alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
         draw_crisp_text_impl(
             d,
-            x + l.card_w - l.pad_x,
-            ty + 2.0 * l.s,
             view_of(&l.timer_text),
-            14.5 * l.s,
-            VISE_FONT_REGULAR,
-            0.66,
-            0.73,
-            0.84,
-            0.90 * alpha,
-            VISE_TEXT_ALIGN_RIGHT,
+            crate::cjk_text::TextPaint {
+                x: x + l.card_w - l.pad_x,
+                y: ty + 2.0 * l.s,
+                size_px: 14.5 * l.s,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.66, 0.73, 0.84, 0.90 * alpha],
+                align: VISE_TEXT_ALIGN_RIGHT,
+            },
             true,
         );
         ty += l.th + l.gap;
         draw_crisp_text(
             d,
-            tx,
-            ty,
             view_of(&l.line1),
-            17.0 * l.s,
-            VISE_FONT_REGULAR,
-            0.86,
-            0.89,
-            0.94,
-            alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: tx,
+                y: ty,
+                size_px: 17.0 * l.s,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.86, 0.89, 0.94, alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
         ty += l.l1h + l.gap * 0.7;
         draw_crisp_text(
             d,
-            tx,
-            ty,
             view_of(&l.line2),
-            15.0 * l.s,
-            VISE_FONT_REGULAR,
-            0.66,
-            0.73,
-            0.84,
-            0.92 * alpha,
-            VISE_TEXT_ALIGN_LEFT,
+            crate::cjk_text::TextPaint {
+                x: tx,
+                y: ty,
+                size_px: 15.0 * l.s,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.66, 0.73, 0.84, 0.92 * alpha],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
         );
         if let Some(ref text) = l.line3 {
             ty += l.l2h + l.gap * 0.7;
             draw_crisp_text(
                 d,
-                tx,
-                ty,
                 view_of(text),
-                13.5 * l.s,
-                VISE_FONT_REGULAR,
-                0.88,
-                0.76,
-                0.52,
-                0.88 * alpha,
-                VISE_TEXT_ALIGN_LEFT,
+                crate::cjk_text::TextPaint {
+                    x: tx,
+                    y: ty,
+                    size_px: 13.5 * l.s,
+                    weight: VISE_FONT_REGULAR,
+                    rgba: [0.88, 0.76, 0.52, 0.88 * alpha],
+                    align: VISE_TEXT_ALIGN_LEFT,
+                },
             );
         }
     }
@@ -3529,7 +3432,7 @@ unsafe fn draw_toast_card(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "coordinates toast slot acquisition, lifetime callbacks, and rendering per toast channel"
 )]
@@ -3627,7 +3530,7 @@ unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
                 // Emit a fully transparent 1x1 quad so VISE allocates the D3D12 texture,
                 // upload buffers, and SRV and flushes them to PIXEL_SHADER_RESOURCE off-modal.
                 // SAFETY: `draw` is the active VISE draw context for this frame.
-                let _ = unsafe { try_draw_icon(draw, icon, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0) };
+                let _ = unsafe { try_draw_icon(draw, icon, 0.0, 0.0, 1.0, [0.0, 0.0, 0.0, 0.0]) };
             }
         }
     }

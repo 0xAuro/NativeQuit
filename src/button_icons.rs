@@ -694,6 +694,16 @@ pub type DrawCanvasFn =
     unsafe extern "C" fn(*mut c_void, u32, f32, f32, f32, f32, f32, f32, f32, f32) -> i32;
 pub type DestroyCanvasFn = unsafe extern "C" fn(*mut c_void, u32);
 
+/// Borrowed bundle of VISE ABI 1.10 canvas callbacks for the active draw frame.
+#[derive(Clone, Copy)]
+pub struct CanvasApi {
+    pub ctx: *mut c_void,
+    pub create_canvas: CreateCanvasFn,
+    pub update_canvas: UpdateCanvasFn,
+    pub draw_canvas: DrawCanvasFn,
+    pub destroy_canvas: Option<DestroyCanvasFn>,
+}
+
 fn decode_rle_rgba(src: &[u8]) -> Vec<u8> {
     let total_px = (ICON_SIZE as usize) * (ICON_SIZE as usize);
     let mut rgba = vec![0u8; total_px * 4];
@@ -794,41 +804,34 @@ unsafe fn acquire_icon_canvas(
     (guard.ids[idx], created_now, guard.failed_attempts[idx] != 0)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE canvas FFI callback parameters alongside icon geometry and RGBA tint"
-)]
 pub unsafe fn draw_icon(
-    ctx: *mut c_void,
-    create_canvas: Option<CreateCanvasFn>,
-    update_canvas: Option<UpdateCanvasFn>,
-    draw_canvas: Option<DrawCanvasFn>,
-    destroy_canvas: Option<DestroyCanvasFn>,
+    api: CanvasApi,
     id: IconId,
     x: f32,
     y: f32,
     size: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
+    rgba: [f32; 4],
 ) -> bool {
+    let ctx = api.ctx;
     let ctx_key = ctx as usize;
-    let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
-        (create_canvas, update_canvas, draw_canvas)
-    else {
-        return false;
-    };
     let idx = id as usize;
-    // SAFETY: `ctx`, `create_fn`, `update_fn`, and `destroy_canvas` belong to the active callback.
-    let (cid, freshly_created, had_failures) =
-        unsafe { acquire_icon_canvas(ctx, create_fn, update_fn, destroy_canvas, id) };
+    // SAFETY: `api` holds validated callbacks belonging to the active VISE draw frame.
+    let (cid, freshly_created, had_failures) = unsafe {
+        acquire_icon_canvas(
+            ctx,
+            api.create_canvas,
+            api.update_canvas,
+            api.destroy_canvas,
+            id,
+        )
+    };
     if cid == 0 {
         return false;
     }
     let s = size.round();
-    // SAFETY: `ctx`, `draw_fn`, and `cid` are valid for the active VISE draw callback.
-    if unsafe { draw_fn(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
+    let [r, g, b, a] = rgba;
+    // SAFETY: `ctx`, `api.draw_canvas`, and `cid` are valid for the active VISE draw callback.
+    if unsafe { (api.draw_canvas)(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
         if had_failures {
             let mut guard = CACHE
                 .lock()
@@ -839,7 +842,7 @@ pub unsafe fn draw_icon(
         }
         true
     } else {
-        if let Some(destroy_fn) = destroy_canvas {
+        if let Some(destroy_fn) = api.destroy_canvas {
             // SAFETY: `cid` was created on `ctx` and failed to draw; destroy it to avoid leaking slots.
             unsafe { destroy_fn(ctx, cid) };
         }
@@ -953,24 +956,15 @@ mod tests {
         }
 
         let draw_mock = |ctx: *mut c_void| {
+            let api = CanvasApi {
+                ctx,
+                create_canvas: mock_create,
+                update_canvas: mock_update,
+                draw_canvas: mock_draw,
+                destroy_canvas: Some(mock_destroy),
+            };
             // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
-            unsafe {
-                draw_icon(
-                    ctx,
-                    Some(mock_create),
-                    Some(mock_update),
-                    Some(mock_draw),
-                    Some(mock_destroy),
-                    IconId::XboxA,
-                    0.0,
-                    0.0,
-                    36.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                )
-            }
+            unsafe { draw_icon(api, IconId::XboxA, 0.0, 0.0, 36.0, [1.0, 1.0, 1.0, 1.0]) }
         };
 
         let _guard = ICON_TEST_LOCK
@@ -1051,57 +1045,43 @@ mod tests {
         DESTROYED.store(0, Ordering::Relaxed);
         let ctx = 0x3000usize as *mut c_void;
 
+        let fail_api = CanvasApi {
+            ctx,
+            create_canvas: mock_create,
+            update_canvas: mock_update,
+            draw_canvas: mock_draw_fail,
+            destroy_canvas: Some(mock_destroy),
+        };
         // SAFETY: mock callbacks never dereference `ctx`.
         unsafe {
             assert!(!draw_icon(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
+                fail_api,
                 IconId::XboxB,
                 0.0,
                 0.0,
                 36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
+                [1.0, 1.0, 1.0, 1.0],
             ));
             // Second attempt must not recreate because fresh draw failure tripped the retry cap.
             assert!(!draw_icon(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
+                fail_api,
                 IconId::XboxB,
                 0.0,
                 0.0,
                 36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
+                [1.0, 1.0, 1.0, 1.0],
             ));
             assert_eq!(CREATED.load(Ordering::Relaxed), 1);
             assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
             // `release_all` resets `failed_attempts` so a future modal open retries cleanly.
             release_all(ctx, Some(mock_destroy));
             assert!(!draw_icon(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
+                fail_api,
                 IconId::XboxB,
                 0.0,
                 0.0,
                 36.0,
-                1.0,
-                1.0,
-                1.0,
-                1.0,
+                [1.0, 1.0, 1.0, 1.0],
             ));
         }
         assert_eq!(CREATED.load(Ordering::Relaxed), 2);

@@ -270,7 +270,7 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "mirrors five independent boolean INI settings"
 )]

@@ -37,7 +37,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 ## Compatibility & Requirements
 
 - Windows 10 or 11 x64
-- [VISE loader](https://github.com/letilav0/VISE) (`v0.9.10+` recommended, ABI 1.5+) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v1.0.1+` recommended, `v0.9.10+` minimum, ABI 1.5+) installed with a working `plugins/` folder
 - Any VISE-compatible host runtime (automatic fallback to the zero-hook drawn panel whenever the game's full-screen alert is unavailable)
 
 ## Quick start
@@ -66,7 +66,7 @@ Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini
 - Open the in-game **Pause Menu** and select **Quit Game** (falls back to the **VISE Plugins** list on older VISE versions without top-level entry support).
 - Confirm **YES** or **NO** using gamepad (`A`/`Cross`/`B` to quit, `B`/`Circle`/`A` to cancel — icons auto-adapt to Xbox, PlayStation, Nintendo Switch, and keyboard/mouse), mouse (hover, click, or click outside to cancel), or keyboard (`Enter`/`Space` to confirm, `Esc`/`Backspace` to cancel, and Arrow keys/`WASD` to switch choices).
 - Confirming sends the game window the same close command as `Alt+F4`; if the title has not finished unloading a few seconds later, the process is ended with `TerminateProcess` so it does not linger without a window.
-- When the host does not draw overlays (VISE with `frame_gen_compat = safe`), there is no confirmation panel: **Quit Game** follows `save_before_quit` right away (if a save is refused, selecting **Quit Game** a second time quits without saving).
+- When the host does not draw overlays (for example older VISE builds with `frame_gen_compat = safe` before v1.0.1's external Frame Generation overlay), there is no confirmation panel: **Quit Game** follows `save_before_quit` right away (if a save is refused, selecting **Quit Game** a second time quits without saving).
 - Edit `check_updates = true` / `false` in `NativeQuit.ini` to toggle the one-shot startup release check.
 - Edit `warn_outdated_vise = true` / `false` in `NativeQuit.ini` to toggle the startup warning when the installed VISE version is below this release's minimum.
 - Set `skip_confirmation = true` in `NativeQuit.ini` to quit immediately when selecting **Quit Game** without showing the confirmation modal (hot-reloads live).

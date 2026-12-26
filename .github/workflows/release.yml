@@ -17,12 +17,18 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-windows:
     name: Build Windows x64 .asi & publish Release
     runs-on: windows-latest
+    permissions:
+      contents: write
     outputs:
       released: ${{ steps.gate.outputs.skip != 'true' && 'true' || 'false' }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -38,21 +44,33 @@ jobs:
         id: ver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="${{ github.event.inputs.tag }}"
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid release tag format: ${TAG} (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          CARGO_VER="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
+          if [[ "$CARGO_VER" != "$VER" ]]; then
+            echo "::error::Tag version (${VER}) does not match Cargo.toml version (${CARGO_VER})" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
               git tag "${TAG}" HEAD
               git push origin "${TAG}"
             fi
-          else
-            TAG="${GITHUB_REF_NAME}"
           fi
-          VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -70,13 +88,16 @@ jobs:
 
       - name: Decide whether to build
         id: gate
+        env:
+          HAS_ZIP: ${{ steps.ver.outputs.has_zip }}
+          FORCE: ${{ github.event.inputs.force_reupload || 'false' }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VER: ${{ steps.ver.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          HAS_ZIP="${{ steps.ver.outputs.has_zip }}"
-          FORCE="${{ github.event.inputs.force_reupload || 'false' }}"
           if [[ "$HAS_ZIP" == "true" && "$FORCE" != "true" ]]; then
-            echo "Release ${{ steps.ver.outputs.tag }} already has NativeQuit-v${{ steps.ver.outputs.version }}.zip; skipping build."
+            echo "Release ${TAG} already has NativeQuit-v${VER}.zip; skipping build."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -106,9 +127,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\NativeQuit.dll dist\NativeQuit.asi
           Copy-Item NativeQuit.ini.example dist\NativeQuit.ini
+          Copy-Item LICENSE dist\LICENSE
           $zip = "dist/NativeQuit-v${env:VER}.zip"
           if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-          Compress-Archive -LiteralPath dist\NativeQuit.asi, dist\NativeQuit.ini -DestinationPath $zip
+          Compress-Archive -LiteralPath dist\NativeQuit.asi, dist\NativeQuit.ini, dist\LICENSE -DestinationPath $zip
           $bytes = (Get-Item -LiteralPath $zip).Length
           if ($bytes -ge 1MB) {
             $label = "{0:N1} MiB" -f ($bytes / 1MB)
@@ -123,6 +145,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
           VER: ${{ steps.ver.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.ver.outputs.release_exists }}
           PYTHONUTF8: "1"
         shell: bash
         run: |
@@ -197,7 +220,7 @@ jobs:
             echo "_Full history: [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CHANGELOG.md)_"
           } > /tmp/release-notes.md
 
-          if [[ "${{ steps.ver.outputs.release_exists }}" == "true" ]]; then
+          if [[ "${RELEASE_EXISTS}" == "true" ]]; then
             gh release upload "$TAG" "$ZIP" --clobber
             gh release edit "$TAG" --notes-file /tmp/release-notes.md
             exit 0
@@ -217,10 +240,12 @@ jobs:
       contents: write
     steps:
       - name: Require GitHub App repository variable
+        env:
+          APP_ID: ${{ vars.RELEASE_BOT_APP_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -z "${{ vars.RELEASE_BOT_APP_ID }}" ]]; then
+          if [[ -z "${APP_ID}" ]]; then
             echo "::error::Repository variable RELEASE_BOT_APP_ID is not set. Configure RELEASE_BOT_APP_ID and secret RELEASE_BOT_PRIVATE_KEY." >&2
             exit 1
           fi
@@ -236,9 +261,10 @@ jobs:
         id: app-committer
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
-          slug="${{ steps.app-token.outputs.app-slug }}"
+          slug="${APP_SLUG}"
           user_id="$(gh api "/users/${slug}[bot]" --jq .id)"
           echo "name=${slug}[bot]" >> "$GITHUB_OUTPUT"
           echo "email=${user_id}+${slug}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"

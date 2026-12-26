@@ -2,7 +2,7 @@
 //! a dark outline, cut square at its head and fading out towards its tail. It is computed here,
 //! no game picture is used: the game would draw its own one below the VISE overlay.
 
-use crate::button_icons::{CreateCanvasFn, DestroyCanvasFn, DrawCanvasFn, UpdateCanvasFn};
+use crate::button_icons::{CanvasApi, CreateCanvasFn, DestroyCanvasFn};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -156,28 +156,13 @@ unsafe fn ensure_ring_canvas(
 }
 
 /// Draws the ring in the square at `x`, `y`. Returns `true` when drawn via canvas.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE canvas FFI callback parameters alongside geometry and alpha"
-)]
-pub unsafe fn draw(
-    ctx: *mut c_void,
-    create_canvas: Option<CreateCanvasFn>,
-    update_canvas: Option<UpdateCanvasFn>,
-    draw_canvas: Option<DrawCanvasFn>,
-    destroy_canvas: Option<DestroyCanvasFn>,
-    x: f32,
-    y: f32,
-    size: f32,
-    now_ms: u64,
-    alpha: f32,
-) -> bool {
+pub unsafe fn draw(api: CanvasApi, x: f32, y: f32, size: f32, now_ms: u64, alpha: f32) -> bool {
+    let ctx = api.ctx;
     let ctx_key = ctx as usize;
-    let (Some(create_fn), Some(update_fn), Some(draw_fn)) =
-        (create_canvas, update_canvas, draw_canvas)
-    else {
-        return false;
-    };
+    let create_fn = api.create_canvas;
+    let update_fn = api.update_canvas;
+    let draw_fn = api.draw_canvas;
+    let destroy_canvas = api.destroy_canvas;
     let pixel_size = size.round().max(1.0);
     let dim_px = pixel_size as u32;
     let mut guard = CANVAS
@@ -265,20 +250,15 @@ pub unsafe fn draw(
 
 /// Draws the matching continuous outlined tapering arc using `draw_rect` stamps
 /// when the host cannot allocate an ABI 1.10 canvas (same geometry and fade as the canvas ring).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "matches VISE fallback draw callback parameters alongside ring geometry"
-)]
 pub unsafe fn draw_fallback(
     ctx: *mut c_void,
     draw_rect: unsafe extern "C" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, f32),
-    x: f32,
-    y: f32,
-    size: f32,
+    bounds: (f32, f32, f32),
     now_ms: u64,
     alpha: f32,
 ) {
     const STEPS: usize = 72;
+    let (x, y, size) = bounds;
     let size = size.round().max(1.0);
     let unit = size / BASE_SIZE;
     let cx = x + size * 0.5;
@@ -427,21 +407,15 @@ mod tests {
         }
 
         let draw_mock = |ctx: *mut c_void, size: f32, now_ms: u64| {
+            let api = CanvasApi {
+                ctx,
+                create_canvas: mock_create,
+                update_canvas: mock_update,
+                draw_canvas: mock_draw,
+                destroy_canvas: None,
+            };
             // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
-            unsafe {
-                draw(
-                    ctx,
-                    Some(mock_create),
-                    Some(mock_update),
-                    Some(mock_draw),
-                    None,
-                    10.0,
-                    20.0,
-                    size,
-                    now_ms,
-                    1.0,
-                )
-            }
+            unsafe { draw(api, 10.0, 20.0, size, now_ms, 1.0) }
         };
 
         let _guard = RING_TEST_LOCK
@@ -528,49 +502,23 @@ mod tests {
         DESTROYED.store(0, Ordering::Relaxed);
         let ctx = 0x400usize as *mut c_void;
 
+        let fail_api = CanvasApi {
+            ctx,
+            create_canvas: mock_create,
+            update_canvas: mock_update,
+            draw_canvas: mock_draw_fail,
+            destroy_canvas: Some(mock_destroy),
+        };
         // SAFETY: mock callbacks never dereference `ctx`.
         unsafe {
-            assert!(!draw(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
-                0.0,
-                0.0,
-                44.0,
-                0,
-                1.0,
-            ));
+            assert!(!draw(fail_api, 0.0, 0.0, 44.0, 0, 1.0));
             // Breaker stays tripped so subsequent frames don't churn canvases.
-            assert!(!draw(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
-                0.0,
-                0.0,
-                44.0,
-                16,
-                1.0,
-            ));
+            assert!(!draw(fail_api, 0.0, 0.0, 44.0, 16, 1.0));
             assert_eq!(CREATED.load(Ordering::Relaxed), 1);
             assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
             // `release` resets `failed_attempts` so the next modal open retries once cleanly.
             release(ctx, Some(mock_destroy));
-            assert!(!draw(
-                ctx,
-                Some(mock_create),
-                Some(mock_update),
-                Some(mock_draw_fail),
-                Some(mock_destroy),
-                0.0,
-                0.0,
-                44.0,
-                32,
-                1.0,
-            ));
+            assert!(!draw(fail_api, 0.0, 0.0, 44.0, 32, 1.0));
         }
         assert_eq!(CREATED.load(Ordering::Relaxed), 2);
         assert_eq!(DESTROYED.load(Ordering::Relaxed), 2);
