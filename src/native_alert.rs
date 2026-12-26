@@ -846,8 +846,8 @@ pub fn show_backdrop_with_text() -> bool {
     shown
 }
 
-/// Shows a buttonless native alert (background picture, heading, and body text only) so a
-/// keyboard/mouse overlay panel can draw matching keyboard icons without console button glyphs.
+/// Shows a buttonless native alert (background picture, heading, and body text only) so
+/// `NativeQuit` can draw its own bottom-right buttons with live dynamic controller/keyboard glyphs.
 /// Title thread only. Returns `false` when the panel should open directly over the Pause Menu.
 pub fn show_backdrop_only(saves: bool, background: u8) -> bool {
     if !READY.load(Ordering::Acquire) {
@@ -869,7 +869,7 @@ pub fn show_backdrop_only(saves: bool, background: u8) -> bool {
     ALERT_PHASE.store(AlertPhase::Answered as u8, Ordering::Release);
     ALERT.store(alert, Ordering::Release);
     log::line(&format!(
-        "NativeQuit: alert: shown buttonless backdrop for keyboard input, saves={saves} background={background}"
+        "NativeQuit: alert: shown buttonless backdrop with dynamic buttons, saves={saves} background={background}"
     ));
     true
 }

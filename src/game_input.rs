@@ -27,10 +27,12 @@ const PAD_LEFT: u16 = 0x0004;
 const PAD_RIGHT: u16 = 0x0008;
 const PAD_A: u16 = 0x1000;
 const PAD_B: u16 = 0x2000;
+const PAD_X: u16 = 0x4000;
 
 // Official GameInputGamepadButtons bit layout.
 const GI_BUTTON_A: u32 = 0x0000_0004;
 const GI_BUTTON_B: u32 = 0x0000_0008;
+const GI_BUTTON_X: u32 = 0x0000_0010;
 const GI_BUTTON_DPAD_LEFT: u32 = 0x0000_0100;
 const GI_BUTTON_DPAD_RIGHT: u32 = 0x0000_0200;
 const GI_STICK_DEADZONE: f32 = 0.45;
@@ -132,6 +134,9 @@ fn mono_ms() -> u64 {
 pub(crate) const fn winmm_buttons_to_mask(dw_buttons: u32, is_sony: bool) -> u16 {
     let mut mask = 0u16;
     if is_sony {
+        if (dw_buttons & 0x0001) != 0 {
+            mask |= PAD_X;
+        }
         if (dw_buttons & 0x0002) != 0 {
             mask |= PAD_A;
         }
@@ -144,6 +149,9 @@ pub(crate) const fn winmm_buttons_to_mask(dw_buttons: u32, is_sony: bool) -> u16
         }
         if (dw_buttons & 0x0002) != 0 {
             mask |= PAD_B;
+        }
+        if (dw_buttons & 0x0004) != 0 {
+            mask |= PAD_X;
         }
     }
     mask
@@ -171,6 +179,9 @@ pub(crate) fn gameinput_state_to_mask(buttons: u32, left_x: f32) -> u16 {
     }
     if (buttons & GI_BUTTON_B) != 0 {
         mask |= PAD_B;
+    }
+    if (buttons & GI_BUTTON_X) != 0 {
+        mask |= PAD_X;
     }
     mask
 }
@@ -1033,6 +1044,7 @@ mod tests {
         rva_in_image, set_target_image_base, should_query_gameinput, stop, winmm_buttons_to_mask,
         FallbackMode, GameInputGamepadState, GameInputSession, PeImportDescriptor, GI_BUTTON_A,
         GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A, PAD_B, PAD_LEFT, PAD_RIGHT,
+        PAD_X,
     };
 
     unsafe extern "system" fn dummy_gameinput_create(_out: *mut *mut c_void) -> i32 {
@@ -1307,12 +1319,12 @@ mod tests {
 
     #[test]
     fn winmm_buttons_map_differently_for_sony_vs_standard_controllers() {
-        // Xbox / Switch / standard DirectInput: button 1 = A (Confirm), button 2 = B (Cancel).
+        // Xbox / Switch / standard DirectInput: button 1 = A (Confirm), button 2 = B (Cancel), button 3 = X.
         assert_eq!(winmm_buttons_to_mask(0x0001, false), PAD_A);
         assert_eq!(winmm_buttons_to_mask(0x0002, false), PAD_B);
-        assert_eq!(winmm_buttons_to_mask(0x0004, false), 0);
-        // Sony PlayStation HID: button 2 = Cross (Confirm), button 3 = Circle (Cancel).
-        assert_eq!(winmm_buttons_to_mask(0x0001, true), 0);
+        assert_eq!(winmm_buttons_to_mask(0x0004, false), PAD_X);
+        // Sony PlayStation HID: button 1 = Square (X), button 2 = Cross (Confirm), button 3 = Circle (Cancel).
+        assert_eq!(winmm_buttons_to_mask(0x0001, true), PAD_X);
         assert_eq!(winmm_buttons_to_mask(0x0002, true), PAD_A);
         assert_eq!(winmm_buttons_to_mask(0x0004, true), PAD_B);
     }

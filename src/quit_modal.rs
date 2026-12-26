@@ -44,10 +44,12 @@ const XINPUT_DPAD_LEFT: u16 = 0x0004;
 const XINPUT_DPAD_RIGHT: u16 = 0x0008;
 const XINPUT_A: u16 = 0x1000;
 const XINPUT_B: u16 = 0x2000;
+const XINPUT_X: u16 = 0x4000;
 const STICK_DEADZONE: i16 = 14_000;
 
 const SDL_BUTTON_SOUTH: i32 = 0;
 const SDL_BUTTON_EAST: i32 = 1;
+const SDL_BUTTON_WEST: i32 = 2;
 const SDL_BUTTON_DPAD_LEFT: i32 = 13;
 const SDL_BUTTON_DPAD_RIGHT: i32 = 14;
 const SDL_AXIS_LEFTX: i32 = 0;
@@ -66,6 +68,7 @@ pub enum ModalAction {
     Right,
     Confirm,
     Cancel,
+    QuitWithoutSaving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,10 @@ impl QuitModalState {
             ModalAction::Confirm if self.choices => self.choose(self.selected),
             ModalAction::Confirm => self.choose(ModalButton::Quit),
             ModalAction::Cancel => self.choose(ModalButton::Cancel),
+            ModalAction::QuitWithoutSaving if self.choices => {
+                self.choose(ModalButton::QuitWithoutSaving);
+            }
+            ModalAction::QuitWithoutSaving => {}
         }
     }
 
@@ -516,6 +523,9 @@ fn sample_sdl3_mask() -> (u16, bool) {
             if (sdl.get_button)(pad, SDL_BUTTON_EAST) {
                 pad_mask |= XINPUT_B;
             }
+            if (sdl.get_button)(pad, SDL_BUTTON_WEST) {
+                pad_mask |= XINPUT_X;
+            }
             if let Some(get_type) = sdl.get_type {
                 let kind = GamepadKind::from_sdl_type(get_type(pad));
                 if pad_mask != 0 {
@@ -576,7 +586,7 @@ fn sample_xinput_mask() -> (u16, bool) {
         XINPUT_NEXT_PROBE_MS[idx as usize].store(0, Ordering::Relaxed);
         any_connected = true;
         let g = st.gamepad;
-        mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B);
+        mask |= g.buttons & (XINPUT_DPAD_LEFT | XINPUT_DPAD_RIGHT | XINPUT_A | XINPUT_B | XINPUT_X);
         if g.thumb_lx < -STICK_DEADZONE {
             mask |= XINPUT_DPAD_LEFT;
         } else if g.thumb_lx > STICK_DEADZONE {
@@ -887,6 +897,9 @@ impl GamepadPoller {
         }
         if !suppress_confirm && (pressed & XINPUT_A) != 0 {
             actions.push(ModalAction::Confirm);
+        }
+        if !suppress_confirm && (pressed & XINPUT_X) != 0 {
+            actions.push(ModalAction::QuitWithoutSaving);
         }
         if (pressed & XINPUT_B) != 0 {
             actions.push(ModalAction::Cancel);
