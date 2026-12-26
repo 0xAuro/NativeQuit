@@ -8,6 +8,7 @@
 //! setting as well as `native_input.dll` (virtual keyboard/mouse pad) coexistence.
 
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -304,10 +305,14 @@ fn executable_memory(address: *const c_void) -> bool {
 }
 
 fn read_copy<T: Copy>(address: *const u8) -> Option<T> {
+    if address.is_null() {
+        return None;
+    }
     if !readable_memory(address, size_of::<T>()) {
         return None;
     }
-    // SAFETY: `readable_memory` verified `size_of::<T>()` committed readable bytes at `address`.
+    // SAFETY: `address` is non-null and `readable_memory` verified `size_of::<T>()`
+    // committed readable bytes at `address`.
     Some(unsafe { std::ptr::read_unaligned(address.cast::<T>()) })
 }
 
@@ -574,27 +579,25 @@ fn native_input_blocks(create_fn: Option<*const c_void>) -> bool {
     create_fn.is_some_and(create_fn_owned_by_native_input)
 }
 
-fn release_com(obj: *mut c_void) {
-    if obj.is_null() {
-        return;
-    }
-    let Some(vtbl) = read_copy::<*const *const c_void>(obj.cast::<u8>()) else {
+fn release_com(obj: NonNull<c_void>) {
+    let raw = obj.as_ptr();
+    let Some(vtbl) = read_copy::<*const *const c_void>(raw.cast::<u8>()) else {
         return;
     };
     let Some(slot) = read_vtable_slot(vtbl, 2) else {
         return;
     };
-    // SAFETY: `obj` is a valid COM object and slot 2 is `IUnknown::Release`.
+    // SAFETY: `raw` is a valid non-null COM object and slot 2 is `IUnknown::Release`.
     unsafe {
         let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot);
-        let _ = release(obj);
+        let _ = release(raw);
     }
 }
 
 struct GameInputSession {
     create_fn: Option<*const c_void>,
-    input_obj: *mut c_void,
-    device: *mut c_void,
+    input_obj: Option<NonNull<c_void>>,
+    device: Option<NonNull<c_void>>,
     native_input_checked_at: Option<Instant>,
     native_input_present: bool,
 }
@@ -603,35 +606,33 @@ impl GameInputSession {
     const fn new() -> Self {
         Self {
             create_fn: None,
-            input_obj: std::ptr::null_mut(),
-            device: std::ptr::null_mut(),
+            input_obj: None,
+            device: None,
             native_input_checked_at: None,
             native_input_present: false,
         }
     }
 
     fn drop_device(&mut self) {
-        if !self.device.is_null() {
-            release_com(self.device);
-            self.device = std::ptr::null_mut();
+        if let Some(dev) = self.device.take() {
+            release_com(dev);
         }
     }
 
     fn cleanup(&mut self) {
         self.drop_device();
-        if !self.input_obj.is_null() {
-            release_com(self.input_obj);
-            self.input_obj = std::ptr::null_mut();
+        if let Some(obj) = self.input_obj.take() {
+            release_com(obj);
         }
     }
 
-    fn ensure_input_obj(&mut self) -> Option<*mut c_void> {
-        if !self.input_obj.is_null() {
-            if readable_memory(self.input_obj.cast::<u8>(), size_of::<*const c_void>()) {
-                return Some(self.input_obj);
+    fn ensure_input_obj(&mut self) -> Option<NonNull<c_void>> {
+        if let Some(obj) = self.input_obj {
+            if readable_memory(obj.as_ptr().cast::<u8>(), size_of::<*const c_void>()) {
+                return Some(obj);
             }
-            self.input_obj = std::ptr::null_mut();
-            self.device = std::ptr::null_mut();
+            self.input_obj = None;
+            self.device = None;
         }
         let create_ptr = self.create_fn?;
         let mut made: *mut c_void = std::ptr::null_mut();
@@ -641,14 +642,16 @@ impl GameInputSession {
                 std::mem::transmute(create_ptr);
             create(&raw mut made)
         };
-        if hr < 0 || made.is_null() {
-            if !made.is_null() {
-                release_com(made);
-            }
+        if made.is_null() {
             return None;
         }
-        self.input_obj = made;
-        Some(made)
+        let made_nn = NonNull::new(made)?;
+        if hr < 0 {
+            release_com(made_nn);
+            return None;
+        }
+        self.input_obj = Some(made_nn);
+        Some(made_nn)
     }
 
     fn poll(&mut self) -> (u16, bool) {
@@ -675,13 +678,17 @@ impl GameInputSession {
         let Some(input_obj) = self.ensure_input_obj() else {
             return (0, false);
         };
-        let Some(vtbl) = read_copy::<*const *const c_void>(input_obj.cast::<u8>()) else {
+        let input_raw = input_obj.as_ptr();
+        let Some(vtbl) = read_copy::<*const *const c_void>(input_raw.cast::<u8>()) else {
             return (0, false);
         };
         let Some(get_reading_slot) = read_vtable_slot(vtbl, 4) else {
             return (0, false);
         };
         let mut reading: *mut c_void = std::ptr::null_mut();
+        let device_raw = self
+            .device
+            .map_or(std::ptr::null(), |d| d.as_ptr().cast_const());
         // SAFETY: slot 4 of `IGameInput` is `GetCurrentReading(kind, device, out_reading)`.
         let hr = unsafe {
             let get_reading: unsafe extern "system" fn(
@@ -690,18 +697,25 @@ impl GameInputSession {
                 *const c_void,
                 *mut *mut c_void,
             ) -> i32 = std::mem::transmute(get_reading_slot);
-            get_reading(input_obj, GI_KIND_GAMEPAD, self.device, &raw mut reading)
+            get_reading(input_raw, GI_KIND_GAMEPAD, device_raw, &raw mut reading)
         };
-        if hr < 0 || reading.is_null() {
-            if !reading.is_null() {
-                release_com(reading);
-            }
+        if reading.is_null() {
+            self.drop_device();
+            return (0, false);
+        }
+        let Some(reading_nn) = NonNull::new(reading) else {
+            self.drop_device();
+            return (0, false);
+        };
+        if hr < 0 {
+            release_com(reading_nn);
             self.drop_device();
             return (0, false);
         }
 
-        let reading_vtbl = read_copy::<*const *const c_void>(reading.cast::<u8>());
-        if self.device.is_null() {
+        let reading_raw = reading_nn.as_ptr();
+        let reading_vtbl = read_copy::<*const *const c_void>(reading_raw.cast::<u8>());
+        if self.device.is_none() {
             if let Some(rv) = reading_vtbl {
                 if let Some(get_dev_slot) = read_vtable_slot(rv, 6) {
                     let mut found: *mut c_void = std::ptr::null_mut();
@@ -709,11 +723,9 @@ impl GameInputSession {
                     unsafe {
                         let get_dev: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
                             std::mem::transmute(get_dev_slot);
-                        get_dev(reading, &raw mut found);
+                        get_dev(reading_raw, &raw mut found);
                     }
-                    if !found.is_null() {
-                        self.device = found;
-                    }
+                    self.device = NonNull::new(found);
                 }
             }
         }
@@ -728,14 +740,14 @@ impl GameInputSession {
                         *mut c_void,
                         *mut GameInputGamepadState,
                     ) -> bool = std::mem::transmute(get_pad_slot);
-                    get_pad(reading, &raw mut raw)
+                    get_pad(reading_raw, &raw mut raw)
                 };
                 if ok {
                     out = (gameinput_state_to_mask(raw.buttons, raw.left_x), true);
                 }
             }
         }
-        release_com(reading);
+        release_com(reading_nn);
         out
     }
 }
