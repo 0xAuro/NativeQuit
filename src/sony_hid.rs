@@ -505,10 +505,10 @@ mod reader {
             }
             let mut attrs: HIDD_ATTRIBUTES = std::mem::zeroed();
             attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
-            let ok = HidD_GetAttributes(probe, &raw mut attrs) != 0;
+            let ok = HidD_GetAttributes(probe, &raw mut attrs);
             let input_len = if ok {
                 let mut preparsed = 0isize;
-                if HidD_GetPreparsedData(probe, &raw mut preparsed) != 0 && preparsed != 0 {
+                if HidD_GetPreparsedData(probe, &raw mut preparsed) && preparsed != 0 {
                     let mut caps: HIDP_CAPS = std::mem::zeroed();
                     let got = HidP_GetCaps(preparsed, &raw mut caps) == HIDP_STATUS_SUCCESS;
                     HidD_FreePreparsedData(preparsed);

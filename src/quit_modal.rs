@@ -7,7 +7,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
@@ -586,7 +587,7 @@ fn sample_xinput_mask() -> (u16, bool) {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "diagnostic snapshot of per-backend gamepad connection flags"
 )]
@@ -602,7 +603,7 @@ pub struct GamepadOpenInfo {
     pub fg_allowed: bool,
 }
 
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "per-backend connection snapshot returned by sample_combined_mask"
 )]

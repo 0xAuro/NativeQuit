@@ -5,13 +5,15 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Standalone VISE plugin that adds a native Quit Game option and confirmation modal to the pause menu."
 rust-version = "1.100.1"
+repository = "https://github.com/0xAuro/NativeQuit"
+publish = false
 
 [lib]
 name = "NativeQuit"
 crate-type = ["cdylib"]
 
 [dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
@@ -30,6 +32,7 @@ windows-sys = { version = "0.59", features = [
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_qualifications = "warn"
+unfulfilled_lint_expectations = "deny"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
 [lints.clippy]
@@ -42,10 +45,16 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
 cognitive_complexity = "warn"
 too_many_lines = "warn"
+allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+exit = "deny"
+mem_forget = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
 # Selective allows for high-noise pedantic lints in HUD/FFI numeric math.
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
@@ -60,5 +69,5 @@ assert_is_empty = "allow"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = true
 strip = true

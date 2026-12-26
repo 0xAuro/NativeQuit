@@ -71,7 +71,7 @@ jobs:
           while IFS= read -r path; do
             [ -z "$path" ] && continue
             case "$path" in
-              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|.github/workflows/ci.yml)
+              src/*|tests/*|Cargo.toml|Cargo.lock|build.rs|rust-toolchain.toml|.cargo/*|NativeQuit.ini.example|vise-compat.json|scripts/*|.github/workflows/ci.yml)
                 CODE=true
                 ;;
             esac
@@ -86,7 +86,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              .github/scripts/*|.github/workflows/ci.yml)
+              .github/scripts/*|vise-compat.json|.github/ISSUE_TEMPLATE/*|.github/workflows/ci.yml)
                 SCRIPTS=true
                 ;;
             esac
@@ -120,13 +120,41 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          P1="g""ta[[:space:]_-]*(vi|6|v)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
-          P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/"
-          if git grep -inE "(${P1}|${P2})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml' ':!scripts/check.ps1'; then
-            echo "::error::Found disallowed game-title/trademark reference or local user path (PII) above."
+          P1="g""ta[[:space:]_-]*(vi|6|v|5)|grand[[:space:]]+theft|rock""star|take-two|vice[[:space:]_-]+city|leo""nida|cyber""leek"
+          P2="[A-Za-z]:\\\\Users\\\\|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/"
+          P3="\b(larp""city|larp""[-_](hle|game|loader|more|sandwich|slop|viking)|cnf[-_]""larp|vod""ka|cor""oq|kelva""roq|dar""ner|hust""ler2|bog""dy|americas""launcher|ana""chronic|game_scarlett""_master)\b"
+          if git grep -inE "(${P1}|${P2}|${P3})" -- ':!LICENSE' ':!assets/*' ':!.github/workflows/ci.yml' ':!scripts/check.ps1'; then
+            echo "::error::Found disallowed game-title/trademark/runner reference or local user path (PII) above."
             exit 1
           fi
-          echo "Hygiene check passed: no disallowed references or PII found."
+          if git grep -nE '\bprocess::abort\b' -- src/; then
+            echo "::error::Found disallowed process::abort call in src/."
+            exit 1
+          fi
+          python3 -B - <<'PY'
+          import os, subprocess, sys
+          skip_ext = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff2", ".ttf", ".otf", ".zip", ".asi", ".dll", ".exe", ".pdb"}
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+          bad = []
+          for path in files:
+              if not path or os.path.splitext(path)[1].lower() in skip_ext or not os.path.isfile(path):
+                  continue
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  bad.append(f"{path}: leading UTF-8 BOM")
+              if b"\xef\xbf\xbd" in data:
+                  bad.append(f"{path}: contains U+FFFD replacement character")
+              for idx, byte in enumerate(data):
+                  if (byte < 0x20 and byte not in (0x09, 0x0A, 0x0D)) or byte == 0x7F:
+                      bad.append(f"{path}: control byte 0x{byte:02x} at offset {idx}")
+                      break
+          if bad:
+              for line in bad:
+                  print(f"::error::{line}", file=sys.stderr)
+              sys.exit(1)
+          PY
+          echo "Hygiene check passed: no disallowed references, PII, process::abort, or bad bytes found."
 
   no-ai-coauthors:
     name: No AI Co-Authors
@@ -197,6 +225,9 @@ jobs:
 
       - name: Test Rust
         run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
 
   deny:
     name: Cargo Deny

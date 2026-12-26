@@ -9,8 +9,19 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::button_icons::{CreateCanvasFn, DestroyCanvasFn, DrawCanvasFn, UpdateCanvasFn};
+use crate::button_icons::{CanvasApi, DestroyCanvasFn};
 use crate::lang::Lang;
+
+/// Placement, font, color, and alignment settings for a text draw call.
+#[derive(Clone, Copy)]
+pub struct TextPaint {
+    pub x: f32,
+    pub y: f32,
+    pub size_px: f32,
+    pub weight: i32,
+    pub rgba: [f32; 4],
+    pub align: i32,
+}
 
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -81,7 +92,7 @@ struct Size {
 }
 
 #[repr(C)]
-#[allow(
+#[expect(
     clippy::struct_field_names,
     reason = "matches Win32 BITMAPINFOHEADER C ABI field names"
 )]
@@ -567,21 +578,18 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "acquires or updates the single dynamic CJK text canvas for draw_dynamic_text"
-)]
 unsafe fn acquire_dynamic_canvas(
-    draw_ctx: *mut c_void,
-    create_canvas: CreateCanvasFn,
-    update_canvas: UpdateCanvasFn,
-    destroy_canvas: Option<DestroyCanvasFn>,
+    api: CanvasApi,
     text: &str,
     px: u16,
     weight: i32,
     lang: Lang,
     now_ms: u64,
 ) -> Option<(u32, u32, u32, bool)> {
+    let draw_ctx = api.ctx;
+    let create_canvas = api.create_canvas;
+    let update_canvas = api.update_canvas;
+    let destroy_canvas = api.destroy_canvas;
     let ctx_key = draw_ctx as usize;
     let key = CacheKey {
         text: text.to_owned(),
@@ -660,63 +668,36 @@ unsafe fn acquire_dynamic_canvas(
 
 /// Draws frequently-changing CJK strings (such as per-second toast countdowns) using a single
 /// dedicated canvas slot so countdown ticks never churn or exhaust the shared LRU cache.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE text draw API parameters alongside canvas FFI function pointers"
-)]
-pub unsafe fn draw_dynamic_text(
-    draw_ctx: *mut c_void,
-    create_canvas: CreateCanvasFn,
-    update_canvas: UpdateCanvasFn,
-    draw_canvas: DrawCanvasFn,
-    destroy_canvas: Option<DestroyCanvasFn>,
-    text: &str,
-    x: f32,
-    y: f32,
-    size_px: f32,
-    weight: i32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    align: i32,
-    now_ms: u64,
-) -> bool {
+pub unsafe fn draw_dynamic_text(api: CanvasApi, text: &str, paint: TextPaint, now_ms: u64) -> bool {
     if text.is_empty() {
         return true;
     }
+    let draw_ctx = api.ctx;
+    let draw_canvas = api.draw_canvas;
+    let destroy_canvas = api.destroy_canvas;
+    let [r, g, b, a] = paint.rgba;
     let ctx_key = draw_ctx as usize;
     sync_breaker_ctx(ctx_key);
     if now_ms < COOLDOWN_UNTIL_MS.load(Ordering::Acquire) {
         return false;
     }
     let lang = crate::lang::current();
-    let px = size_px.round().clamp(8.0, 256.0) as u16;
-    // SAFETY: `draw_ctx` and canvas callbacks belong to the active VISE draw frame.
-    let Some((canvas_id, w, h, freshly_created)) = (unsafe {
-        acquire_dynamic_canvas(
-            draw_ctx,
-            create_canvas,
-            update_canvas,
-            destroy_canvas,
-            text,
-            px,
-            weight,
-            lang,
-            now_ms,
-        )
-    }) else {
+    let px = paint.size_px.round().clamp(8.0, 256.0) as u16;
+    // SAFETY: `api` holds validated callbacks belonging to the active VISE draw frame.
+    let Some((canvas_id, w, h, freshly_created)) =
+        (unsafe { acquire_dynamic_canvas(api, text, px, paint.weight, lang, now_ms) })
+    else {
         return false;
     };
 
     let wf = w as f32;
     let hf = h as f32;
-    let draw_x = match align {
-        1 => (x - wf * 0.5).round(),
-        2 => (x - wf).round(),
-        _ => x.round(),
+    let draw_x = match paint.align {
+        1 => (paint.x - wf * 0.5).round(),
+        2 => (paint.x - wf).round(),
+        _ => paint.x.round(),
     };
-    let draw_y = (y - PAD_PX as f32).round();
+    let draw_y = (paint.y - PAD_PX as f32).round();
     // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
     let drawn =
         unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
@@ -747,21 +728,18 @@ pub unsafe fn draw_dynamic_text(
     false
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "acquires or rasterizes an LRU-cached CJK text canvas for draw_text"
-)]
 unsafe fn acquire_cached_canvas(
-    draw_ctx: *mut c_void,
-    create_canvas: CreateCanvasFn,
-    update_canvas: UpdateCanvasFn,
-    destroy_canvas: Option<DestroyCanvasFn>,
+    api: CanvasApi,
     text: &str,
     px: u16,
     weight: i32,
     lang: Lang,
     now_ms: u64,
 ) -> Option<(u32, u32, u32, bool)> {
+    let draw_ctx = api.ctx;
+    let create_canvas = api.create_canvas;
+    let update_canvas = api.update_canvas;
+    let destroy_canvas = api.destroy_canvas;
     let ctx_key = draw_ctx as usize;
     let cached = {
         let mut cache = CACHE.lock().ok()?;
@@ -856,63 +834,36 @@ unsafe fn acquire_cached_canvas(
 }
 
 /// Draws `text` via a cached VISE ABI 1.10 RGBA8888 canvas. Returns `true` if drawn.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors VISE text draw API parameters alongside canvas FFI function pointers"
-)]
-pub unsafe fn draw_text(
-    draw_ctx: *mut c_void,
-    create_canvas: CreateCanvasFn,
-    update_canvas: UpdateCanvasFn,
-    draw_canvas: DrawCanvasFn,
-    destroy_canvas: Option<DestroyCanvasFn>,
-    text: &str,
-    x: f32,
-    y: f32,
-    size_px: f32,
-    weight: i32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    align: i32,
-    now_ms: u64,
-) -> bool {
+pub unsafe fn draw_text(api: CanvasApi, text: &str, paint: TextPaint, now_ms: u64) -> bool {
     if text.is_empty() {
         return true;
     }
+    let draw_ctx = api.ctx;
+    let draw_canvas = api.draw_canvas;
+    let destroy_canvas = api.destroy_canvas;
+    let [r, g, b, a] = paint.rgba;
     let ctx_key = draw_ctx as usize;
     sync_breaker_ctx(ctx_key);
     if now_ms < COOLDOWN_UNTIL_MS.load(Ordering::Acquire) {
         return false;
     }
     let lang = crate::lang::current();
-    let px = size_px.round().clamp(8.0, 256.0) as u16;
-    // SAFETY: `draw_ctx` and canvas callbacks belong to the active VISE draw frame.
-    let Some((canvas_id, w, h, freshly_created)) = (unsafe {
-        acquire_cached_canvas(
-            draw_ctx,
-            create_canvas,
-            update_canvas,
-            destroy_canvas,
-            text,
-            px,
-            weight,
-            lang,
-            now_ms,
-        )
-    }) else {
+    let px = paint.size_px.round().clamp(8.0, 256.0) as u16;
+    // SAFETY: `api` holds validated callbacks belonging to the active VISE draw frame.
+    let Some((canvas_id, w, h, freshly_created)) =
+        (unsafe { acquire_cached_canvas(api, text, px, paint.weight, lang, now_ms) })
+    else {
         return false;
     };
 
     let wf = w as f32;
     let hf = h as f32;
-    let draw_x = match align {
-        1 => (x - wf * 0.5).round(),
-        2 => (x - wf).round(),
-        _ => x.round(),
+    let draw_x = match paint.align {
+        1 => (paint.x - wf * 0.5).round(),
+        2 => (paint.x - wf).round(),
+        _ => paint.x.round(),
     };
-    let draw_y = (y - PAD_PX as f32).round();
+    let draw_y = (paint.y - PAD_PX as f32).round();
     // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
     let drawn =
         unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
@@ -1026,27 +977,23 @@ mod tests {
         let ctx = 0xCAFEusize as *mut c_void;
         for idx in 0..(MAX_CACHE_ENTRIES + 2) {
             let label = format!("退出{idx}");
+            let api = CanvasApi {
+                ctx,
+                create_canvas: mock_create,
+                update_canvas: mock_update,
+                draw_canvas: mock_draw,
+                destroy_canvas: Some(mock_destroy),
+            };
+            let paint = TextPaint {
+                x: 0.0,
+                y: 0.0,
+                size_px: 20.0,
+                weight: 0,
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                align: 0,
+            };
             // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
-            assert!(unsafe {
-                draw_text(
-                    ctx,
-                    mock_create,
-                    mock_update,
-                    mock_draw,
-                    Some(mock_destroy),
-                    &label,
-                    0.0,
-                    0.0,
-                    20.0,
-                    0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    0,
-                    1_000,
-                )
-            });
+            assert!(unsafe { draw_text(api, &label, paint, 1_000) });
         }
         assert_eq!(DESTROYED_COUNT.load(Ordering::Relaxed), 2);
         assert_eq!(LAST_DESTROYED.load(Ordering::Relaxed), 2);
@@ -1101,27 +1048,23 @@ mod tests {
         reset();
         let ctx = ptr::null_mut();
         let call = |now_ms: u64| {
+            let api = CanvasApi {
+                ctx,
+                create_canvas: mock_create,
+                update_canvas: mock_update,
+                draw_canvas: mock_draw,
+                destroy_canvas: None,
+            };
+            let paint = TextPaint {
+                x: 0.0,
+                y: 0.0,
+                size_px: 20.0,
+                weight: 0,
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                align: 0,
+            };
             // SAFETY: mock callbacks match VISE ABI signatures and do not dereference `ctx`.
-            unsafe {
-                draw_text(
-                    ctx,
-                    mock_create,
-                    mock_update,
-                    mock_draw,
-                    None,
-                    "退出",
-                    0.0,
-                    0.0,
-                    20.0,
-                    0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    1.0,
-                    0,
-                    now_ms,
-                )
-            }
+            unsafe { draw_text(api, "退出", paint, now_ms) }
         };
         assert!(call(1_000));
         FAIL_DRAW.store(true, Ordering::Relaxed);
@@ -1180,46 +1123,27 @@ mod tests {
         DESTROYED.store(0, Ordering::Relaxed);
         let ctx = 0xBEEFusize as *mut c_void;
         let call = |dynamic: bool, label: &str, now_ms: u64| {
+            let api = CanvasApi {
+                ctx,
+                create_canvas: mock_create,
+                update_canvas: mock_update,
+                draw_canvas: mock_draw_fail,
+                destroy_canvas: Some(mock_destroy),
+            };
+            let paint = TextPaint {
+                x: 0.0,
+                y: 0.0,
+                size_px: if dynamic { 16.0 } else { 24.0 },
+                weight: i32::from(!dynamic),
+                rgba: [1.0, 1.0, 1.0, 1.0],
+                align: 0,
+            };
             // SAFETY: mock callbacks match VISE ABI signatures and never dereference `ctx`.
             unsafe {
                 if dynamic {
-                    draw_dynamic_text(
-                        ctx,
-                        mock_create,
-                        mock_update,
-                        mock_draw_fail,
-                        Some(mock_destroy),
-                        label,
-                        0.0,
-                        0.0,
-                        16.0,
-                        0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        0,
-                        now_ms,
-                    )
+                    draw_dynamic_text(api, label, paint, now_ms)
                 } else {
-                    draw_text(
-                        ctx,
-                        mock_create,
-                        mock_update,
-                        mock_draw_fail,
-                        Some(mock_destroy),
-                        label,
-                        0.0,
-                        0.0,
-                        24.0,
-                        1,
-                        1.0,
-                        1.0,
-                        1.0,
-                        1.0,
-                        0,
-                        now_ms,
-                    )
+                    draw_text(api, label, paint, now_ms)
                 }
             }
         };

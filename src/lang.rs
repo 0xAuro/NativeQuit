@@ -163,7 +163,7 @@ const LANG_CODES: [(Lang, &[&str]); 12] = [
 ];
 
 /// Legacy small language ids, kept as a fallback for hosts that return them.
-const GTA5_IDS: [Lang; 13] = [
+const LEGACY_RAGE_LANG_IDS: [Lang; 13] = [
     Lang::En,
     Lang::Fr,
     Lang::De,
@@ -181,8 +181,8 @@ const GTA5_IDS: [Lang; 13] = [
 
 /// Maps the value returned by `LOCALIZATION::GET_CURRENT_LANGUAGE` onto a [`Lang`].
 pub fn from_native_id(raw: u32) -> Option<Lang> {
-    if raw < GTA5_IDS.len() as u32 {
-        return Some(GTA5_IDS[raw as usize]);
+    if raw < LEGACY_RAGE_LANG_IDS.len() as u32 {
+        return Some(LEGACY_RAGE_LANG_IDS[raw as usize]);
     }
     LANG_CODES
         .iter()
@@ -750,7 +750,13 @@ mod tests {
         Lang::Tr,
     ];
 
-    const PLACEHOLDERS: [&str; 4] = ["{latest}", "{current}", "{installed}", "{target}"];
+    const PLACEHOLDERS: [&str; 5] = [
+        "{latest}",
+        "{current}",
+        "{installed}",
+        "{target}",
+        "{seconds}",
+    ];
 
     fn placeholders_of(text: &str) -> Vec<&'static str> {
         PLACEHOLDERS
@@ -763,13 +769,14 @@ mod tests {
     #[test]
     fn every_table_matches_the_english_placeholder_set() {
         type Field = fn(&Strings) -> &'static str;
-        let fields: [Field; 6] = [
+        let fields: [Field; 7] = [
             |s| s.mod_line1,
             |s| s.mod_hint,
             |s| s.vise_min_line1,
             |s| s.vise_min_hint,
             |s| s.vise_rec_line1,
             |s| s.vise_rec_hint,
+            |s| s.toast_timer,
         ];
         for lang in ALL_LANGS {
             for field in fields {
@@ -779,6 +786,22 @@ mod tests {
                     "{lang:?} placeholder drift"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pause_labels_are_bounded_and_clean() {
+        for lang in ALL_LANGS {
+            let label = table(lang).pause_label;
+            assert!(
+                !label.is_empty() && label.len() <= 255,
+                "{lang:?} pause_label length {} out of 1..=255",
+                label.len()
+            );
+            assert!(
+                !label.chars().any(char::is_control),
+                "{lang:?} pause_label contains control char"
+            );
         }
     }
 
