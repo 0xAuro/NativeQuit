@@ -1957,12 +1957,14 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
         refresh_input_device_state();
         // Stamp open time before publishing `ALERT` so `on_tick` cannot race and auto-close it.
         LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
-        if should_use_unified_backdrop(is_hud_drawing(), native_alert::hud_can_close_alert()) {
+        let hud_drawing = is_hud_drawing();
+        if should_use_unified_backdrop(hud_drawing, native_alert::hud_can_close_alert()) {
             let over_alert = native_alert::show_backdrop_only(saves, background);
             open_panel(saves, over_alert, false);
             return 1;
         }
-        if native_alert::show(saves, background) {
+        // A HUD thread that cannot close the alert would leave it stuck over the paused game.
+        if !hud_drawing && native_alert::show(saves, background) {
             return 1;
         }
     }

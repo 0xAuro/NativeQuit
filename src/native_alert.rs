@@ -410,7 +410,7 @@ fn two_button_labels(strings: &Strings) -> [&'static str; 2] {
     [strings.yes, strings.no]
 }
 
-/// Shows the buttoned native alert (fallback for no-overlay or non-TLS hosts). Title thread only.
+/// Shows the buttoned native alert (fallback when no overlay is drawing). Title thread only.
 pub fn show(saves: bool, background: u8) -> bool {
     close_on_title_thread();
     let strings = crate::lang::strings();
