@@ -25,6 +25,7 @@ const PAD_LEFT: u16 = 0x0004;
 const PAD_RIGHT: u16 = 0x0008;
 const PAD_A: u16 = 0x1000;
 const PAD_B: u16 = 0x2000;
+const PAD_X: u16 = 0x4000;
 
 /// The pad is read while the panel asked for it this recently.
 const IDLE_MS: u64 = 1_000;
@@ -188,7 +189,10 @@ pub fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<u16> {
         7 => PAD_LEFT | PAD_UP,
         _ => 0,
     };
-    // Cross is A (confirm), circle is B (cancel).
+    // Cross is A (confirm), circle is B (cancel), square is X (quit without saving).
+    if b & 0x10 != 0 {
+        out |= PAD_X;
+    }
     if b & 0x20 != 0 {
         out |= PAD_A;
     }
@@ -585,6 +589,9 @@ mod tests {
         // Hat 6 (left) and cross.
         r[9] = 0x06 | 0x20;
         assert_eq!(parse(Sony::DualSense, &r, true), Some(PAD_LEFT | PAD_A));
+        // Square maps to PAD_X (Quit Without Saving shortcut).
+        r[9] = 0x08 | 0x10;
+        assert_eq!(parse(Sony::DualSense, &r, true), Some(PAD_X));
         // Stick pushed right, hat none.
         r[9] = 0x08;
         r[2] = 255;
