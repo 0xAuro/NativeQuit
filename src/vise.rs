@@ -1901,6 +1901,14 @@ const fn should_use_unified_backdrop(hud_drawing: bool, hud_can_close_alert: boo
     hud_drawing && hud_can_close_alert
 }
 
+/// Only open a buttoned native alert when `on_hud` can close it via VISE `page_close` (or when
+/// no HUD overlay is drawing at all). On hosts where the DX12 HUD thread lacks title TLS,
+/// `page_close` from `on_hud` returns `VISE_ERR_UNAVAILABLE` and leaves the alert stuck on screen,
+/// so fall back directly to our drawn overlay panel instead.
+const fn should_use_buttoned_native_alert(hud_drawing: bool, hud_can_close_alert: bool) -> bool {
+    !hud_drawing || hud_can_close_alert
+}
+
 unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
     native_alert::drain_pending_close_on_title_thread();
     if should_ignore_pause_select(
@@ -1957,12 +1965,16 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
         refresh_input_device_state();
         // Stamp open time before publishing `ALERT` so `on_tick` cannot race and auto-close it.
         LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
-        if should_use_unified_backdrop(is_hud_drawing(), native_alert::hud_can_close_alert()) {
+        let hud_drawing = is_hud_drawing();
+        let hud_can_close = native_alert::hud_can_close_alert();
+        if should_use_unified_backdrop(hud_drawing, hud_can_close) {
             let over_alert = native_alert::show_backdrop_only(saves, background);
             open_panel(saves, over_alert, false);
             return 1;
         }
-        if native_alert::show(saves, background) {
+        if should_use_buttoned_native_alert(hud_drawing, hud_can_close)
+            && native_alert::show(saves, background)
+        {
             return 1;
         }
     }
@@ -2461,9 +2473,7 @@ fn apply_modal_outcome(
     match outcome {
         ModalOutcome::None => {}
         ModalOutcome::Close => {
-            if MODAL_OVER_NATIVE_ALERT.load(Ordering::Acquire)
-                && MODAL_CONFIRMING_UNSAVED.load(Ordering::Acquire)
-            {
+            if MODAL_CONFIRMING_UNSAVED.load(Ordering::Acquire) {
                 MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
                 MODAL_SAVES.store(true, Ordering::Release);
                 reset_pollers_on_transition();
@@ -5116,5 +5126,13 @@ mod toast_board_tests {
         assert!(!should_use_unified_backdrop(false, true));
         assert!(!should_use_unified_backdrop(true, false));
         assert!(!should_use_unified_backdrop(false, false));
+    }
+
+    #[test]
+    fn buttoned_native_alert_skipped_when_drawing_hud_lacks_title_tls() {
+        assert!(should_use_buttoned_native_alert(true, true));
+        assert!(!should_use_buttoned_native_alert(true, false));
+        assert!(should_use_buttoned_native_alert(false, false));
+        assert!(should_use_buttoned_native_alert(false, true));
     }
 }
