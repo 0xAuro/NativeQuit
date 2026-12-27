@@ -203,19 +203,48 @@ fn slot(table: &[u8; GAMEUI_COPY_SIZE], offset: usize) -> usize {
     usize::from_ne_bytes(bytes)
 }
 
-/// Side-effect-free probe of VISE's `runtime.thread_ready()` on the calling thread.
-/// `notice_cancel(ctx, u32::MAX)` checks `thread_ready()` before scanning the notice list,
-/// returning `VISE_ERR_UNAVAILABLE` (7) when title TLS is absent and `VISE_ERR_NOT_FOUND` (6)
-/// when present.
-fn current_thread_has_title_tls(table: &[u8; GAMEUI_COPY_SIZE]) -> Option<bool> {
-    let function = slot(table, GAMEUI_NOTICE_CANCEL_OFFSET);
+/// Side-effect-free probe of whether the calling thread can safely call VISE's
+/// `page_close` and `page_update_buttons`.
+///
+/// Prefers probing `page_update_buttons(ctx, u64::MAX, "", "", null, 0)` directly:
+/// - Returns `Some(true)` on `VISE_ERR_NOT_FOUND` (either this thread carries title TLS,
+///   or the VISE host queues off-thread page updates/closes onto a title thread safely).
+/// - Returns `Some(false)` on `VISE_ERR_UNAVAILABLE` (older VISE host that requires
+///   title TLS on the calling thread).
+///
+/// Falls back to `notice_cancel(ctx, u32::MAX)` only if `page_update_buttons` is absent.
+fn current_thread_can_manage_pages(table: &[u8; GAMEUI_COPY_SIZE]) -> Option<bool> {
     let ctx = slot(table, GAMEUI_CTX_OFFSET);
-    if function == 0 || ctx == 0 {
+    if ctx == 0 {
+        return None;
+    }
+    let update_fn_addr = slot(table, GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET);
+    if update_fn_addr != 0 {
+        // SAFETY: validated `vise_gameui_api_v1::page_update_buttons` slot and non-null host ctx.
+        let status = unsafe {
+            let update_fn: PageUpdateButtonsFn = std::mem::transmute(update_fn_addr);
+            update_fn(
+                ctx as *mut c_void,
+                u64::MAX,
+                c"".as_ptr(),
+                c"".as_ptr(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        return match status {
+            STATUS_NOT_FOUND => Some(true),
+            STATUS_UNAVAILABLE => Some(false),
+            _ => None,
+        };
+    }
+    let cancel_fn_addr = slot(table, GAMEUI_NOTICE_CANCEL_OFFSET);
+    if cancel_fn_addr == 0 {
         return None;
     }
     // SAFETY: validated `vise_gameui_api_v1::notice_cancel` slot and non-null host ctx.
     let status = unsafe {
-        let cancel: NoticeCancelFn = std::mem::transmute(function);
+        let cancel: NoticeCancelFn = std::mem::transmute(cancel_fn_addr);
         cancel(ctx as *mut c_void, u32::MAX)
     };
     Some(status != STATUS_UNAVAILABLE)
@@ -335,10 +364,10 @@ fn try_host_page_close(alert: u64) -> HostCloseOutcome {
     if status == STATUS_OK {
         HostCloseOutcome::Closed
     } else if status == STATUS_UNAVAILABLE {
-        if current_thread_has_title_tls(&table) == Some(false) {
+        if current_thread_can_manage_pages(&table) == Some(false) {
             HostCloseOutcome::NoTitleTls
         } else {
-            // Valid title thread, alert manager gone or already closed.
+            // Valid title thread (or thread-safe host), alert manager gone or already closed.
             HostCloseOutcome::Closed
         }
     } else {
@@ -652,13 +681,13 @@ pub fn on_hud_frame(now_ms: u64) {
     let prev_tid = HUD_TITLE_TLS_TID.load(Ordering::Relaxed);
     if tid != prev_tid || HUD_TITLE_TLS.load(Ordering::Acquire) == HUD_TLS_UNKNOWN {
         if let Some(table) = gameui_table() {
-            if let Some(has_tls) = current_thread_has_title_tls(&table) {
-                let state = if has_tls { HUD_TLS_YES } else { HUD_TLS_NO };
+            if let Some(can_manage) = current_thread_can_manage_pages(&table) {
+                let state = if can_manage { HUD_TLS_YES } else { HUD_TLS_NO };
                 let prev_state = HUD_TITLE_TLS.swap(state, Ordering::AcqRel);
                 HUD_TITLE_TLS_TID.store(tid, Ordering::Release);
-                if !has_tls && prev_state != HUD_TLS_NO {
+                if !can_manage && prev_state != HUD_TLS_NO {
                     log::line_nonblocking(
-                        "NativeQuit: alert: HUD thread has no title TLS; skipping buttonless overlays",
+                        "NativeQuit: alert: HUD thread cannot manage pages directly; skipping buttonless overlays",
                     );
                 }
             }
@@ -804,5 +833,61 @@ mod tests {
         set_hud_title_tls_for_test(Some(true));
         assert!(hud_can_close_alert());
         set_hud_title_tls_for_test(None);
+    }
+
+    #[test]
+    fn probe_prefers_page_update_buttons_over_notice_cancel() {
+        use super::{
+            current_thread_can_manage_pages, GAMEUI_CTX_OFFSET, GAMEUI_NOTICE_CANCEL_OFFSET,
+            STATUS_NOT_FOUND, STATUS_UNAVAILABLE,
+        };
+        use std::ffi::{c_char, c_void};
+
+        unsafe extern "C" fn fake_update_not_found(
+            _ctx: *mut c_void,
+            _handle: u64,
+            _heading: *const c_char,
+            _body: *const c_char,
+            _buttons: *const *const c_char,
+            _count: u32,
+        ) -> i32 {
+            STATUS_NOT_FOUND
+        }
+
+        unsafe extern "C" fn fake_update_unavailable(
+            _ctx: *mut c_void,
+            _handle: u64,
+            _heading: *const c_char,
+            _body: *const c_char,
+            _buttons: *const *const c_char,
+            _count: u32,
+        ) -> i32 {
+            STATUS_UNAVAILABLE
+        }
+
+        unsafe extern "C" fn fake_cancel_unavailable(_ctx: *mut c_void, _id: u32) -> i32 {
+            STATUS_UNAVAILABLE
+        }
+
+        let mut table = [0u8; GAMEUI_COPY_SIZE];
+        table[GAMEUI_CTX_OFFSET..GAMEUI_CTX_OFFSET + 8].copy_from_slice(&1usize.to_ne_bytes());
+        table[GAMEUI_NOTICE_CANCEL_OFFSET..GAMEUI_NOTICE_CANCEL_OFFSET + 8]
+            .copy_from_slice(&(fake_cancel_unavailable as *const () as usize).to_ne_bytes());
+
+        // Thread-safe VISE host returns STATUS_NOT_FOUND from page_update_buttons even when
+        // notice_cancel returns STATUS_UNAVAILABLE.
+        table[GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET..GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET + 8]
+            .copy_from_slice(&(fake_update_not_found as *const () as usize).to_ne_bytes());
+        assert_eq!(current_thread_can_manage_pages(&table), Some(true));
+
+        // Older VISE host returns STATUS_UNAVAILABLE from page_update_buttons off-thread.
+        table[GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET..GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET + 8]
+            .copy_from_slice(&(fake_update_unavailable as *const () as usize).to_ne_bytes());
+        assert_eq!(current_thread_can_manage_pages(&table), Some(false));
+
+        // Missing page_update_buttons slot falls back to notice_cancel.
+        table[GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET..GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET + 8]
+            .copy_from_slice(&0usize.to_ne_bytes());
+        assert_eq!(current_thread_can_manage_pages(&table), Some(false));
     }
 }
