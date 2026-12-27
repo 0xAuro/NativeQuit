@@ -830,9 +830,10 @@ impl IconId {
     }
 }
 
-/// Cap live button-icon canvases to 4 (`NativeQuit` only displays 2 at a time) so we stay well
-/// inside VISE's process-wide `kMaxLiveCanvases = 16` budget across sibling plugins.
-const MAX_LIVE_ICONS: usize = 4;
+/// Cap live button-icon canvases to 5 (3 controller glyphs + 2 keyboard glyphs so switching
+/// live between gamepad and keyboard never triggers LRU churn) while staying well inside
+/// VISE's process-wide `kMaxLiveCanvases = 16` budget across sibling plugins.
+const MAX_LIVE_ICONS: usize = 5;
 
 struct IconCache {
     ctx_key: usize,

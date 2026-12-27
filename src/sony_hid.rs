@@ -589,6 +589,9 @@ mod tests {
         // Hat 6 (left) and cross.
         r[9] = 0x06 | 0x20;
         assert_eq!(parse(Sony::DualSense, &r, true), Some(PAD_LEFT | PAD_A));
+        // Square maps to PAD_X (Quit Without Saving shortcut).
+        r[9] = 0x08 | 0x10;
+        assert_eq!(parse(Sony::DualSense, &r, true), Some(PAD_X));
         // Stick pushed right, hat none.
         r[9] = 0x08;
         r[2] = 255;

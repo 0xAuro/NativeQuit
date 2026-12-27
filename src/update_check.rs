@@ -39,9 +39,9 @@ const MAX_COMPAT_BYTES: usize = 4096;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
-pub const MIN_VISE_VERSION: &str = "0.9.10";
+pub const MIN_VISE_VERSION: &str = "1.1.0";
 /// Compiled-in fallback recommended VISE version (overridden live by `vise-compat.json` when online).
-pub const RECOMMENDED_VISE_VERSION: &str = "1.0.1";
+pub const RECOMMENDED_VISE_VERSION: &str = "1.1.0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateNotice {

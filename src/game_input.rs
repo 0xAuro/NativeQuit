@@ -1043,8 +1043,8 @@ mod tests {
         find_gameinput_create, gameinput_state_to_mask, is_connected, is_native_input_basename,
         rva_in_image, set_target_image_base, should_query_gameinput, stop, winmm_buttons_to_mask,
         FallbackMode, GameInputGamepadState, GameInputSession, PeImportDescriptor, GI_BUTTON_A,
-        GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, PAD_A, PAD_B, PAD_LEFT, PAD_RIGHT,
-        PAD_X,
+        GI_BUTTON_B, GI_BUTTON_DPAD_LEFT, GI_BUTTON_DPAD_RIGHT, GI_BUTTON_X, PAD_A, PAD_B,
+        PAD_LEFT, PAD_RIGHT, PAD_X,
     };
 
     unsafe extern "system" fn dummy_gameinput_create(_out: *mut *mut c_void) -> i32 {
@@ -1246,6 +1246,7 @@ mod tests {
         assert_eq!(gameinput_state_to_mask(0, 0.0), 0);
         assert_eq!(gameinput_state_to_mask(GI_BUTTON_A, 0.0), PAD_A);
         assert_eq!(gameinput_state_to_mask(GI_BUTTON_B, 0.0), PAD_B);
+        assert_eq!(gameinput_state_to_mask(GI_BUTTON_X, 0.0), PAD_X);
         assert_eq!(gameinput_state_to_mask(GI_BUTTON_DPAD_LEFT, 0.0), PAD_LEFT);
         assert_eq!(
             gameinput_state_to_mask(GI_BUTTON_DPAD_RIGHT, 0.0),

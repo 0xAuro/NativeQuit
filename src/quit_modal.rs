@@ -2750,6 +2750,27 @@ mod tests {
     }
 
     #[test]
+    fn pad_x_shortcut_triggers_quit_without_saving_only_in_choices_mode() {
+        use super::{GamepadPoller, XINPUT_X};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut pad = GamepadPoller::new();
+        assert!(pad.step_mask(0, true, t0).is_empty());
+        assert_eq!(
+            pad.step_mask(XINPUT_X, true, t0 + Duration::from_millis(200)),
+            vec![ModalAction::QuitWithoutSaving]
+        );
+        let mut st = QuitModalState::new();
+        st.open(true);
+        st.apply(ModalAction::QuitWithoutSaving, 500);
+        assert_eq!(st.take_outcome(), ModalOutcome::QuitWithoutSaving);
+        st.open(false);
+        st.apply(ModalAction::QuitWithoutSaving, 600);
+        assert_eq!(st.take_outcome(), ModalOutcome::None);
+    }
+
+    #[test]
     fn external_overlay_focus_and_shutdown_audio_policy() {
         use super::{
             is_modal_input_focused, is_overlay_ex_style, should_restore_audio_on_shutdown,

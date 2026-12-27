@@ -283,16 +283,12 @@ impl HudPrewarmState {
 const KEY_OPEN_DEBOUNCE_MS: u64 = 160;
 /// Defer Pause Menu registration briefly so "Quit Game" appears at the bottom (below other plugins).
 const REGISTER_DELAY_TICKS: u32 = 30;
-/// How often the game's alert is prepared or follows a language change.
-const ALERT_SYNC_TICKS: u32 = 30;
 /// Host API slot of the ABI 1.2 `target_image` entry inside `vise_host_api_v1`.
 const TARGET_IMAGE_OFF: usize = 96;
 /// Host API slots of the ABI 1.4 script fiber entries inside `vise_host_api_v1`.
 const REGISTER_SCRIPT_OFF: usize = 128;
 const UNREGISTER_SCRIPT_OFF: usize = 136;
 const SCRIPT_WAIT_OFF: usize = 144;
-const REGISTER_HOOK_OFF: usize = 216;
-const UNREGISTER_HOOK_OFF: usize = 224;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -1837,19 +1833,20 @@ fn refresh_input_device_state() {
     INPUT_IS_GAMEPAD.store(open_is_pad, Ordering::Release);
 }
 
-/// The player's answer on the game's own alert. Called on the Pause Menu title thread.
+/// Handles an answer from the buttoned native alert fallback (polled via VISE `page_poll`).
+/// Safe to invoke from both title threads and render/HUD threads.
 fn on_alert_choice(choice: AlertChoice) {
     let now = monotonic_ms();
     // The press that answered must not select the row again.
     LAST_CLOSED_MS.store(now, Ordering::Release);
     match choice {
         AlertChoice::Cancel => {
-            native_alert::close_on_title_thread();
+            let _ = native_alert::try_close_off_thread(now);
         }
         AlertChoice::BackToThree => {
             LAST_OPENED_MS.store(now, Ordering::Release);
-            if !native_alert::restore_three_button_alert() {
-                native_alert::close_on_title_thread();
+            if !native_alert::hud_can_close_alert() || !native_alert::restore_three_button_alert() {
+                let _ = native_alert::try_close_off_thread(now);
             }
         }
         AlertChoice::ConfirmUnsaved => {
@@ -1862,26 +1859,26 @@ fn on_alert_choice(choice: AlertChoice) {
                 UnsavedConfirmAction::ModalOverDimmedAlert => {
                     let over_alert = native_alert::show_backdrop_with_text();
                     if !over_alert {
-                        native_alert::close_on_title_thread();
+                        let _ = native_alert::try_close_off_thread(now);
                     }
                     MODAL_SAVES.store(false, Ordering::Release);
                     open_panel(false, over_alert, true);
                 }
                 UnsavedConfirmAction::ModalOverPauseMenu => {
-                    native_alert::close_on_title_thread();
+                    let _ = native_alert::try_close_off_thread(now);
                     MODAL_SAVES.store(false, Ordering::Release);
                     open_panel(false, false, true);
                 }
                 UnsavedConfirmAction::NativeTwoButtonAlert => {
                     if !native_alert::show_confirm_unsaved() {
-                        native_alert::close_on_title_thread();
+                        let _ = native_alert::try_close_off_thread(now);
                     }
                 }
             }
         }
         AlertChoice::QuitWithoutSaving => {
             if !is_hud_drawing() {
-                native_alert::close_on_title_thread();
+                let _ = native_alert::try_close_off_thread(now);
             }
             CLOSING_WITHOUT_PANEL.store(true, Ordering::Release);
             quit_without_saving();
@@ -1892,36 +1889,12 @@ fn on_alert_choice(choice: AlertChoice) {
                 && native_alert::hud_can_close_alert()
                 && native_alert::show_saving(None);
             if !keep_alert {
-                native_alert::close_on_title_thread();
+                let _ = native_alert::try_close_off_thread(now);
             }
             CLOSING_WITHOUT_PANEL.store(keep_alert, Ordering::Release);
             start_save_then_quit(false);
         }
     }
-}
-
-/// Prepares the game's alert as soon as the image is known, and keeps its words in the
-/// current language. Script thread.
-fn sync_native_alert() {
-    let host = {
-        let guard = SESSION
-            .get()
-            .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner));
-        guard.as_ref().and_then(|g| g.as_ref()).map(|s| s.host)
-    };
-    let Some(host) = host else {
-        return;
-    };
-    let host = host as *const ViseHostHeader;
-    // SAFETY: `host` is the active VISE host table.
-    unsafe {
-        native_alert::install(
-            (*host).ctx,
-            host_ptr::<native_alert::RegisterHookFn>(host, REGISTER_HOOK_OFF),
-            on_alert_choice,
-        );
-    }
-    native_alert::sync_words(crate::lang::current(), crate::lang::strings());
 }
 
 const fn should_use_unified_backdrop(hud_drawing: bool, hud_can_close_alert: bool) -> bool {
@@ -2374,19 +2347,6 @@ unsafe fn draw_modal_prompt(
             },
         );
         let Some(icon) = icon else {
-            if !fallback_key.is_empty() {
-                draw_modal_prompt_fallback_badge(
-                    draw,
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    fallback_key,
-                    is_circle,
-                    scale,
-                    alpha,
-                );
-            }
             return;
         };
         if !try_draw_icon(
@@ -2475,6 +2435,22 @@ impl ModalFrameInteraction {
     }
 }
 
+fn reset_pollers_on_transition() {
+    LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
+    let _ = KEY_POLLER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+    let _ = PAD_POLLER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+    MOUSE_TRACKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_on_open();
+}
+
 fn apply_modal_outcome(
     st: &mut QuitModalState,
     outcome: ModalOutcome,
@@ -2490,11 +2466,7 @@ fn apply_modal_outcome(
             {
                 MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
                 MODAL_SAVES.store(true, Ordering::Release);
-                LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
-                let _ = KEY_POLLER
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reset_on_open();
+                reset_pollers_on_transition();
                 st.open(true);
                 out.selected = st.selected;
             } else {
@@ -2509,11 +2481,7 @@ fn apply_modal_outcome(
                 );
                 MODAL_SAVES.store(false, Ordering::Release);
                 MODAL_CONFIRMING_UNSAVED.store(true, Ordering::Release);
-                LAST_OPENED_MS.store(monotonic_ms(), Ordering::Release);
-                let _ = KEY_POLLER
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reset_on_open();
+                reset_pollers_on_transition();
                 st.open(false);
                 out.selected = st.selected;
             } else {
@@ -3654,6 +3622,9 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
     }
     LAST_HUD_MS.store(monotonic_ms(), Ordering::Release);
     native_alert::on_hud_frame(monotonic_ms());
+    if let Some(choice) = native_alert::poll_choice() {
+        on_alert_choice(choice);
+    }
     let _ = HUD_FIRST_SEEN.get_or_init(Instant::now);
     // SAFETY: `draw` is the validated active VISE draw view for this frame.
     unsafe {
@@ -4233,7 +4204,6 @@ fn try_sync_target_image_from_host(
     let status = unsafe { target_image((*host).ctx, &raw mut info) };
     if status == VISE_OK && info.base_address != 0 {
         crate::game_input::set_target_image_base(info.base_address);
-        native_alert::set_image(info.base_address, info.image_size);
         TARGET_IMAGE_RESOLVED.store(true, Ordering::Release);
         return true;
     }
@@ -4280,6 +4250,9 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
         *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
         close_modal_now();
     }
+    if let Some(choice) = native_alert::poll_choice() {
+        on_alert_choice(choice);
+    }
     if should_tick_close_modal(
         native_alert::is_asking(),
         QUITTING.load(Ordering::Acquire),
@@ -4293,9 +4266,6 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     if ticks >= REGISTER_DELAY_TICKS {
         maybe_sync_language();
-        if ticks.is_multiple_of(ALERT_SYNC_TICKS) {
-            sync_native_alert();
-        }
         if crate::lang::detected().is_some() || ticks >= LANGUAGE_WAIT_TICKS {
             ensure_pause_entry_registered();
         }
@@ -4461,13 +4431,10 @@ pub unsafe extern "C" fn vise_plugin_init(
 /// Removes every callback of the session from the host.
 fn unregister_session(s: &HostSession) {
     let host = s.host as *const ViseHostHeader;
+    native_alert::shutdown();
     // SAFETY: `host` and all stored handles come from the session registered in
     // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
     unsafe {
-        native_alert::uninstall(
-            (*host).ctx,
-            host_ptr::<native_alert::UnregisterHookFn>(host, UNREGISTER_HOOK_OFF),
-        );
         if let Some(script) = s.script {
             if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
                 let _ = unreg((*host).ctx, script);
