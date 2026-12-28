@@ -20,6 +20,10 @@ native_alert = true
 ; Picture behind the full-screen alert: 1 to 6, or 0 for none.
 alert_background = 2
 
+; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,
+; ignoring alert_background. Set to true to randomize.
+alert_background_random = false
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; "auto" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.

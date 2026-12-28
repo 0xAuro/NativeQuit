@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static CHECK_UPDATES: AtomicBool = AtomicBool::new(true);
 static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
@@ -14,6 +14,7 @@ static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
 static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
 static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
 static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
+static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(false);
 /// The picture behind most of the game's own alerts.
 const DEFAULT_ALERT_BACKGROUND: u8 = 2;
 
@@ -58,6 +59,12 @@ native_alert = true",
         "alert_background",
         "; Picture behind the full-screen alert: 1 to 6, or 0 for none.\n\
 alert_background = 2",
+    ),
+    (
+        "alert_background_random",
+        "; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,\n\
+; ignoring alert_background. Set to true to randomize.\n\
+alert_background_random = false",
     ),
     (
         "language",
@@ -272,7 +279,7 @@ fn append_missing_keys(existing: &str) -> Option<(String, Vec<&'static str>)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "mirrors five independent boolean INI settings"
+    reason = "mirrors six independent boolean INI settings"
 )]
 struct ParsedConfig {
     check_updates: bool,
@@ -281,6 +288,7 @@ struct ParsedConfig {
     save_before_quit: bool,
     native_alert: bool,
     alert_background: u8,
+    alert_background_random: bool,
     language: Option<Lang>,
 }
 
@@ -311,6 +319,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         save_before_quit: true,
         native_alert: true,
         alert_background: DEFAULT_ALERT_BACKGROUND,
+        alert_background_random: false,
         language: None,
     };
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
@@ -342,6 +351,10 @@ fn parse_config(text: &str) -> ParsedConfig {
         } else if key.eq_ignore_ascii_case("alert_background") {
             if let Some(n) = v.trim().parse().ok().filter(|n| *n <= 6) {
                 cfg.alert_background = n;
+            }
+        } else if key.eq_ignore_ascii_case("alert_background_random") {
+            if let Some(b) = parse_bool(v) {
+                cfg.alert_background_random = b;
             }
         } else if key.eq_ignore_ascii_case("language") {
             cfg.language = Lang::parse(v);
@@ -384,6 +397,7 @@ fn load_file(path: &Path) -> bool {
     SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
     NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
     ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
+    ALERT_BACKGROUND_RANDOM.store(cfg.alert_background_random, Ordering::Relaxed);
     crate::lang::set_pinned(cfg.language);
     true
 }
@@ -417,6 +431,7 @@ pub fn init(path: PathBuf) {
         SAVE_BEFORE_QUIT.store(cfg.save_before_quit, Ordering::Relaxed);
         NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
         ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
+        ALERT_BACKGROUND_RANDOM.store(cfg.alert_background_random, Ordering::Relaxed);
         crate::lang::set_pinned(cfg.language);
     }
     let mtime = file_mtime(&path);
@@ -469,12 +484,32 @@ pub fn modal_open_flags() -> (bool, bool) {
     )
 }
 
-/// Cached `(native_alert, alert_background)`, read on the Pause Menu click path.
-pub fn native_alert_flags() -> (bool, u8) {
+/// Cached `(native_alert, alert_background, alert_background_random)`, read on the Pause
+/// Menu click path.
+pub fn native_alert_flags() -> (bool, u8, bool) {
     (
         NATIVE_ALERT.load(Ordering::Relaxed),
         ALERT_BACKGROUND.load(Ordering::Relaxed),
+        ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed),
     )
+}
+
+/// Pure: deterministically maps any `seed` to an alert background picture in `1..=6`.
+/// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all six.
+fn mix_seed_to_background(seed: u64) -> u8 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    1 + (z % 6) as u8
+}
+
+/// Picks a uniformly random alert background picture (`1..=6`), seeded from the current clock.
+pub fn random_alert_background() -> u8 {
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    mix_seed_to_background(seed)
 }
 
 #[cfg(test)]
@@ -494,12 +529,15 @@ mod tests {
         let cfg = parse_config("");
         assert!(cfg.native_alert);
         assert_eq!(cfg.alert_background, 2);
+        assert!(!cfg.alert_background_random);
         let cfg = parse_config("native_alert = false\nalert_background = 0 ; none\n");
         assert!(!cfg.native_alert);
         assert_eq!(cfg.alert_background, 0);
         assert_eq!(parse_config("alert_background = 7").alert_background, 2);
         assert_eq!(parse_config("alert_background = -1").alert_background, 2);
         assert_eq!(parse_config("alert_background = blue").alert_background, 2);
+        assert!(parse_config("alert_background_random = true").alert_background_random);
+        assert!(!parse_config("alert_background_random = maybe").alert_background_random);
     }
 
     #[test]
@@ -513,6 +551,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
+                alert_background_random: false,
                 language: None,
             }
         );
@@ -525,6 +564,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
+                alert_background_random: false,
                 language: None,
             }
         );
@@ -539,6 +579,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
+                alert_background_random: false,
                 language: None,
             }
         );
@@ -555,6 +596,7 @@ mod tests {
                 "save_before_quit",
                 "native_alert",
                 "alert_background",
+                "alert_background_random",
                 "language"
             ]
         );
@@ -564,13 +606,15 @@ mod tests {
         let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
         let pos_skip = updated.find("skip_confirmation = true").unwrap();
         let pos_save = updated.find("save_before_quit = true").unwrap();
+        let pos_bg_random = updated.find("alert_background_random = false").unwrap();
         let pos_lang = updated.find("language = auto").unwrap();
         assert!(updated.starts_with("; custom comment\ncheck_updates = false\n"));
         assert!(
             pos_check < pos_warn
                 && pos_warn < pos_skip
                 && pos_skip < pos_save
-                && pos_save < pos_lang
+                && pos_save < pos_bg_random
+                && pos_bg_random < pos_lang
         );
         let cfg = parse_config(&updated);
         assert!(!cfg.check_updates);
@@ -604,6 +648,10 @@ native_alert = true
 ; Picture behind the full-screen alert: 1 to 6, or 0 for none.
 alert_background = 2
 
+; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,
+; ignoring alert_background. Set to true to randomize.
+alert_background_random = false
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; \"auto\" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.
@@ -625,8 +673,9 @@ language = en
     #[test]
     fn handles_utf8_bom_and_trailing_blank_lines() {
         let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\nnative_alert = false\r\nalert_background = 0\r\n\r\n\r\n";
-        let (updated, added) = append_missing_keys(old).expect("only language should be appended");
-        assert_eq!(added, vec!["language"]);
+        let (updated, added) = append_missing_keys(old)
+            .expect("alert_background_random and language should be appended");
+        assert_eq!(added, vec!["alert_background_random", "language"]);
         assert!(updated.starts_with("\u{FEFF}check_updates = false\r\n"));
         assert!(
             !updated.contains("\r\n\r\n\r\n"),
@@ -648,7 +697,37 @@ language = en
         assert!(cfg.warn_outdated_vise);
         assert!(!cfg.skip_confirmation);
         assert!(cfg.save_before_quit);
+        assert!(!cfg.alert_background_random);
         assert_eq!(cfg.language, None);
+    }
+
+    #[test]
+    fn random_background_covers_every_picture_and_stays_deterministic() {
+        use super::{mix_seed_to_background, random_alert_background};
+
+        for seed in [0, 1, 7, 12_345, u64::MAX] {
+            let bg = mix_seed_to_background(seed);
+            assert!(
+                (1..=6).contains(&bg),
+                "seed {seed} produced out-of-range {bg}"
+            );
+        }
+        assert_eq!(
+            mix_seed_to_background(42),
+            mix_seed_to_background(42),
+            "same seed maps to the same picture"
+        );
+        assert!(
+            (1..=6).contains(&random_alert_background()),
+            "clock-seeded pick stays within the picture range"
+        );
+        let mut seen = [false; 7];
+        for seed in 0..6_000u64 {
+            seen[mix_seed_to_background(seed) as usize] = true;
+        }
+        for (picture, selected) in seen.iter().enumerate().skip(1) {
+            assert!(*selected, "picture {picture} never selected");
+        }
     }
 
     #[test]
@@ -683,7 +762,7 @@ language = en
     #[test]
     fn malformed_booleans_fall_back_to_defaults_without_corrupting_siblings() {
         let cfg = parse_config(
-            "check_updates = nope\nwarn_outdated_vise = 42\nskip_confirmation = maybe\nsave_before_quit = false\n",
+            "check_updates = nope\nwarn_outdated_vise = 42\nskip_confirmation = maybe\nsave_before_quit = false\nalert_background_random = 42\n",
         );
         assert_eq!(
             cfg,
@@ -694,6 +773,7 @@ language = en
                 save_before_quit: false,
                 native_alert: true,
                 alert_background: 2,
+                alert_background_random: false,
                 language: None,
             }
         );
@@ -726,7 +806,7 @@ language = en
 
     #[test]
     fn sync_ini_keys_preserves_section_divider_above_anchor_key() {
-        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nnative_alert = true\nalert_background = 2\nlanguage = auto\n";
+        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nnative_alert = true\nalert_background = 2\nalert_background_random = false\nlanguage = auto\n";
         let (updated, added) = append_missing_keys(old).expect("check_updates should be inserted");
         assert_eq!(added, vec!["check_updates"]);
         let div_pos = updated.find("; --- General ---").unwrap();

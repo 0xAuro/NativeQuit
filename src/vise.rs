@@ -1929,7 +1929,12 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
         }
     }
     let (skip_confirmation, saves) = config::modal_open_flags();
-    let (native, background) = config::native_alert_flags();
+    let (native, background, random_background) = config::native_alert_flags();
+    let background = if random_background {
+        config::random_alert_background()
+    } else {
+        background
+    };
     CLOSING_WITHOUT_PANEL.store(false, Ordering::Release);
     MODAL_SAVES.store(saves, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
