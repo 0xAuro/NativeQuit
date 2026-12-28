@@ -37,7 +37,7 @@ GPL-3.0-or-later. Not affiliated with the game's rights holder. This repo ships 
 ## Compatibility & Requirements
 
 - Windows 10 or 11 x64
-- [VISE loader](https://github.com/letilav0/VISE) (`v1.1.0+` required / recommended, ABI 1.10+) installed with a working `plugins/` folder
+- [VISE loader](https://github.com/letilav0/VISE) (`v1.2.0+` recommended; `v1.1.0+` minimum, ABI 1.10+) installed with a working `plugins/` folder
 - Any VISE-compatible host runtime (uses zero memory hooks or game RVAs)
 
 ## Quick start
