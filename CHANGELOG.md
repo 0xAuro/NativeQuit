@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1](https://github.com/0xAuro/NativeQuit/compare/v0.5.0...v0.5.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* make the native quit screen work reliably with Frame Generation Safe Mode and multi-threaded renderers on updated VISE builds ([e63e414](https://github.com/0xAuro/NativeQuit/commit/e63e4149793355fb784d68eaa8f32693a2f79a20))
+
 ## [0.5.0](https://github.com/0xAuro/NativeQuit/compare/v0.4.5...v0.5.0) (2026-12-27)
 
 
