@@ -785,6 +785,7 @@ struct HostSession {
     hud: Option<ViseHandle>,
     key: Option<ViseHandle>,
     pause_entry: Option<ViseHandle>,
+    settings_entry: Option<ViseHandle>,
     script: Option<ViseHandle>,
 }
 
@@ -3645,6 +3646,7 @@ unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
 }
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
+    crate::native_settings::poll_if_active();
     // SAFETY: `DrawView::from_raw` checks `draw.is_null()` and `size` before copying fields.
     let Some(draw) = (unsafe { DrawView::from_raw(draw) }) else {
         return;
@@ -3911,6 +3913,7 @@ fn ensure_pause_entry_registered() -> bool {
                 crate::lang::current().code(),
             ),
         );
+        register_settings_entry_if_supported(session, host_ptr_raw, reg_pause);
         true
     } else {
         emit_log(
@@ -3919,6 +3922,57 @@ fn ensure_pause_entry_registered() -> bool {
             &format!("NativeQuit: register_pause_entry returned {st}"),
         );
         false
+    }
+}
+
+unsafe extern "C" fn on_settings_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
+    if SHUTTING_DOWN.load(Ordering::Acquire) || QUITTING.load(Ordering::Acquire) {
+        return 0;
+    }
+    if HOST_ABI_MINOR.load(Ordering::Acquire) < 9 && !is_gameplay_paused() {
+        return 0;
+    }
+    i32::from(crate::native_settings::try_open_from_live_config())
+}
+
+fn register_settings_entry_if_supported(
+    session: &mut HostSession,
+    host_ptr_raw: *const ViseHostHeader,
+    reg_pause: ViseRegisterPauseEntryFn,
+) {
+    if session.settings_entry.is_some() || !crate::native_settings::is_available() {
+        return;
+    }
+    let desc = VisePauseEntryDesc {
+        size: size_of::<VisePauseEntryDesc>() as u32,
+        flags: 0,
+        label: static_view("Native Quit"),
+        on_select: on_settings_select,
+        on_command: None,
+        user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_QUIT,
+        icon_key: 0,
+    };
+    let mut handle = ViseHandle {
+        id: 0,
+        generation: 0,
+    };
+    // SAFETY: `host_ptr_raw` is the active VISE host table and `desc`/`handle` are valid structs.
+    let st = unsafe { reg_pause((*host_ptr_raw).ctx, &raw const desc, &raw mut handle) };
+    if st == VISE_OK {
+        session.settings_entry = Some(handle);
+        emit_log(
+            Some(session.host),
+            VISE_LOG_INFO,
+            "NativeQuit: registered Plugins Settings entry (\"Native Quit\")",
+        );
+    } else {
+        emit_log(
+            Some(session.host),
+            VISE_LOG_WARN,
+            &format!("NativeQuit: settings entry registration returned {st}"),
+        );
     }
 }
 
@@ -4277,6 +4331,8 @@ fn maybe_sync_target_image() {
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now = monotonic_ms();
     LAST_TICK_MS.store(now, Ordering::Relaxed);
+    crate::native_settings::on_tick_resumed();
+    config::flush_pending_save();
     native_alert::drain_pending_close_on_title_thread();
     maybe_sync_target_image();
     tick_save_flow();
@@ -4463,6 +4519,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         hud: hud_handle,
         key: key_handle,
         pause_entry: None,
+        settings_entry: None,
         script: None,
     });
 
@@ -4477,6 +4534,8 @@ pub unsafe extern "C" fn vise_plugin_init(
 /// Removes every callback of the session from the host.
 fn unregister_session(s: &HostSession) {
     let host = s.host as *const ViseHostHeader;
+    crate::native_settings::shutdown();
+    config::flush_pending_save();
     native_alert::shutdown();
     // SAFETY: `host` and all stored handles come from the session registered in
     // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
@@ -4484,6 +4543,11 @@ fn unregister_session(s: &HostSession) {
         if let Some(script) = s.script {
             if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
                 let _ = unreg((*host).ctx, script);
+            }
+        }
+        if let Some(entry) = s.settings_entry {
+            if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
+                let _ = unreg((*host).ctx, entry);
             }
         }
         if let Some(entry) = s.pause_entry {

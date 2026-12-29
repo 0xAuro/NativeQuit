@@ -17,6 +17,7 @@ static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
 static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(true);
 static LAST_RANDOM_BACKGROUND: AtomicU8 = AtomicU8::new(0);
 static RANDOM_BG_COUNTER: AtomicU64 = AtomicU64::new(0);
+static INI_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
 /// The picture behind most of the game's own alerts.
 const DEFAULT_ALERT_BACKGROUND: u8 = 2;
 
@@ -496,6 +497,146 @@ pub fn native_alert_flags() -> (bool, u8, bool) {
     )
 }
 
+/// Live snapshot of all user-facing settings, shared with the native Settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors six independent boolean INI settings"
+)]
+pub(crate) struct LiveConfigSnapshot {
+    pub check_updates: bool,
+    pub warn_outdated_vise: bool,
+    pub skip_confirmation: bool,
+    pub save_before_quit: bool,
+    pub native_alert: bool,
+    pub alert_background: u8,
+    pub alert_background_random: bool,
+    pub language: Option<Lang>,
+}
+
+/// Returns the current in-memory values of all settings (lock-free, no disk I/O).
+pub(crate) fn snapshot() -> LiveConfigSnapshot {
+    LiveConfigSnapshot {
+        check_updates: CHECK_UPDATES.load(Ordering::Relaxed),
+        warn_outdated_vise: WARN_OUTDATED_VISE.load(Ordering::Relaxed),
+        skip_confirmation: SKIP_CONFIRMATION.load(Ordering::Relaxed),
+        save_before_quit: SAVE_BEFORE_QUIT.load(Ordering::Relaxed),
+        native_alert: NATIVE_ALERT.load(Ordering::Relaxed),
+        alert_background: ALERT_BACKGROUND.load(Ordering::Relaxed),
+        alert_background_random: ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed),
+        language: crate::lang::pinned(),
+    }
+}
+
+/// Applies live settings changes in memory (safe on the render thread) and marks the INI dirty
+/// so `flush_pending_save` persists them on the next script tick or shutdown.
+pub(crate) fn apply_live_in_memory(next: LiveConfigSnapshot) {
+    CHECK_UPDATES.store(next.check_updates, Ordering::Relaxed);
+    WARN_OUTDATED_VISE.store(next.warn_outdated_vise, Ordering::Relaxed);
+    SKIP_CONFIRMATION.store(next.skip_confirmation, Ordering::Relaxed);
+    SAVE_BEFORE_QUIT.store(next.save_before_quit, Ordering::Relaxed);
+    NATIVE_ALERT.store(next.native_alert, Ordering::Relaxed);
+    ALERT_BACKGROUND.store(next.alert_background.min(6), Ordering::Relaxed);
+    ALERT_BACKGROUND_RANDOM.store(next.alert_background_random, Ordering::Relaxed);
+    crate::lang::set_pinned(next.language);
+    INI_SAVE_DIRTY.store(true, Ordering::Release);
+}
+
+fn ini_bool(v: bool) -> &'static str {
+    if v {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Pure: updates all known setting keys in `existing` in place while preserving user comments
+/// and line endings, appending any missing keys from the template.
+pub(crate) fn update_ini_values(existing: &str, cfg: LiveConfigSnapshot) -> String {
+    let base =
+        sync_ini_keys(existing, DEPRECATED_KEYS).map_or_else(|| existing.to_string(), |s| s.text);
+    let has_bom = base.starts_with('\u{FEFF}');
+    let body = base.trim_start_matches('\u{FEFF}');
+    let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let bg_str = cfg.alert_background.min(6).to_string();
+    let lang_str = cfg.language.map_or("auto", Lang::code);
+
+    let mut out = String::with_capacity(base.len() + 64);
+    if has_bom {
+        out.push('\u{FEFF}');
+    }
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        let replacement =
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                None
+            } else if let Some((k, _)) = trimmed.split_once('=') {
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("check_updates") {
+                    Some(format!("check_updates = {}", ini_bool(cfg.check_updates)))
+                } else if key.eq_ignore_ascii_case("warn_outdated_vise") {
+                    Some(format!(
+                        "warn_outdated_vise = {}",
+                        ini_bool(cfg.warn_outdated_vise)
+                    ))
+                } else if key.eq_ignore_ascii_case("skip_confirmation") {
+                    Some(format!(
+                        "skip_confirmation = {}",
+                        ini_bool(cfg.skip_confirmation)
+                    ))
+                } else if key.eq_ignore_ascii_case("save_before_quit") {
+                    Some(format!(
+                        "save_before_quit = {}",
+                        ini_bool(cfg.save_before_quit)
+                    ))
+                } else if key.eq_ignore_ascii_case("native_alert") {
+                    Some(format!("native_alert = {}", ini_bool(cfg.native_alert)))
+                } else if key.eq_ignore_ascii_case("alert_background") {
+                    Some(format!("alert_background = {bg_str}"))
+                } else if key.eq_ignore_ascii_case("alert_background_random") {
+                    Some(format!(
+                        "alert_background_random = {}",
+                        ini_bool(cfg.alert_background_random)
+                    ))
+                } else if key.eq_ignore_ascii_case("language") {
+                    Some(format!("language = {lang_str}"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        match replacement {
+            Some(line) => out.push_str(&line),
+            None => out.push_str(raw_line),
+        }
+        out.push_str(eol);
+    }
+    out
+}
+
+/// Persists any pending live settings edits to `NativeQuit.ini` off the DX12 Present thread.
+pub(crate) fn flush_pending_save() {
+    if !INI_SAVE_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let snap = snapshot();
+    let Ok(mut guard) = WATCH.lock() else {
+        return;
+    };
+    let Some(watch) = guard.as_mut() else {
+        return;
+    };
+    let existing = crate::read_bounded_utf8(&watch.path, crate::MAX_CONFIG_FILE_BYTES)
+        .unwrap_or_else(|_| default_ini());
+    let updated = update_ini_values(&existing, snap);
+    if write_text_file_atomic(&watch.path, &updated).is_ok() {
+        watch.mtime = file_mtime(&watch.path);
+    } else {
+        INI_SAVE_DIRTY.store(true, Ordering::Release);
+    }
+}
+
 /// Returns `true` when randomized full-screen exit alert backgrounds are active.
 pub fn alert_background_random_enabled() -> bool {
     NATIVE_ALERT.load(Ordering::Relaxed) && ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed)
@@ -812,6 +953,33 @@ language = en
             None,
             "unknown value falls back to following the game"
         );
+    }
+
+    #[test]
+    fn update_ini_values_preserves_comments_and_round_trips_all_fields() {
+        let initial = "; custom user header\n".to_string() + &default_ini();
+        let next = super::LiveConfigSnapshot {
+            check_updates: false,
+            warn_outdated_vise: false,
+            skip_confirmation: true,
+            save_before_quit: false,
+            native_alert: false,
+            alert_background: 5,
+            alert_background_random: false,
+            language: Some(Lang::ZhTw),
+        };
+        let written = super::update_ini_values(&initial, next);
+        assert!(written.starts_with("; custom user header\n"));
+        assert!(written.contains("language = zh-tw\n"));
+        let parsed = parse_config(&written);
+        assert_eq!(parsed.check_updates, next.check_updates);
+        assert_eq!(parsed.warn_outdated_vise, next.warn_outdated_vise);
+        assert_eq!(parsed.skip_confirmation, next.skip_confirmation);
+        assert_eq!(parsed.save_before_quit, next.save_before_quit);
+        assert_eq!(parsed.native_alert, next.native_alert);
+        assert_eq!(parsed.alert_background, next.alert_background);
+        assert_eq!(parsed.alert_background_random, next.alert_background_random);
+        assert_eq!(parsed.language, next.language);
     }
 
     #[test]
