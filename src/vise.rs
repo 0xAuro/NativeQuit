@@ -629,7 +629,7 @@ unsafe fn draw_crisp_text_impl(
         // SAFETY: `text` is a valid `ViseStrView` borrowed from a live Rust `&str`.
         let slice = unsafe { std::slice::from_raw_parts(text.data, text.len) };
         if let Ok(s) = std::str::from_utf8(slice) {
-            if crate::cjk_text::needs_canvas_text(s) {
+            if crate::cjk_text::uses_canvas(s, snapped.weight) {
                 if let Some(api) = canvas_api(draw) {
                     let now_ms = monotonic_ms();
                     // SAFETY: `api` holds validated ABI 1.10 canvas callbacks for the active frame.
@@ -647,6 +647,13 @@ unsafe fn draw_crisp_text_impl(
             }
         }
     }
+    // Without a canvas, game-style text falls back to VISE's bold font, placed by its top.
+    let weight = host_weight(snapped.weight);
+    let sy = if crate::cjk_text::is_game_style(snapped.weight) {
+        (sy - snapped.size_px * 0.5).round()
+    } else {
+        sy
+    };
     if let Some(f) = draw.draw_text_px {
         // SAFETY: `draw_text_px` was validated present within `draw.size`.
         unsafe {
@@ -656,7 +663,7 @@ unsafe fn draw_crisp_text_impl(
                 sy,
                 text,
                 snapped.size_px.round(),
-                snapped.weight,
+                weight,
                 r,
                 g,
                 b,
@@ -2075,6 +2082,7 @@ unsafe fn draw_fading_rule(draw: &DrawView, rect: [f32; 4], color: [f32; 4]) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Choice {
     button: ModalButton,
     label: &'static str,
@@ -2082,49 +2090,76 @@ struct Choice {
     w: f32,
 }
 
-/// Places the three choices from left to right, ending at `right`, shrinking spacing/widths
-/// slightly on narrow aspect ratios so the leftmost option never clips off-screen.
+/// Width of a button, from the left of its label to the right of its icon, with its side room.
+unsafe fn prompt_width(draw: &DrawView, label: &'static str, scale: f32) -> f32 {
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    let text = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * scale) };
+    text + (PROMPT_ICON_GAP + PROMPT_ICON_PX + PROMPT_PAD_X * 2.0) * scale
+}
+
+/// Places the buttons from left to right against the right edge of the screen, shrinking them
+/// on narrow aspect ratios so the leftmost one never clips off-screen.
 unsafe fn layout_choices(
     draw: &DrawView,
-    right: f32,
-    avail_w: f32,
-    scale: f32,
-) -> ([Choice; 3], f32) {
+    geom: &ModalGeometry,
+    offers_choices: bool,
+) -> ([Choice; 3], usize, f32) {
     let strings = crate::lang::strings();
+    let three = [
+        (ModalButton::QuitWithoutSaving, strings.quit_without_saving),
+        (ModalButton::Quit, strings.save_and_quit),
+        (ModalButton::Cancel, strings.cancel),
+    ];
+    let two = [
+        (ModalButton::Quit, strings.yes),
+        (ModalButton::Cancel, strings.no),
+    ];
+    let buttons: &[(ModalButton, &'static str)] = if offers_choices { &three } else { &two };
+    let count = buttons.len();
+    let scale = geom.prompt_scale;
+    let gaps = PROMPT_GAP * count.saturating_sub(1) as f32;
     // SAFETY: `draw` is the active VISE draw context for this frame.
-    let (w_cancel, w_save, w_plain) = unsafe {
-        (
-            prompt_label_width(draw, strings.cancel, PROMPT_LABEL_PX * scale) + 72.0 * scale,
-            prompt_label_width(draw, strings.save_and_quit, PROMPT_LABEL_PX * scale) + 72.0 * scale,
-            prompt_label_width(draw, strings.quit_without_saving, PROMPT_LABEL_PX * scale)
-                + 72.0 * scale,
-        )
-    };
-    let gap = 12.0 * scale;
-    let total = w_cancel + w_save + w_plain + gap * 2.0;
+    let total = buttons
+        .iter()
+        .map(|&(_, label)| unsafe { prompt_width(draw, label, scale) })
+        .sum::<f32>()
+        + gaps * scale;
+    let avail_w = geom.vw - PROMPT_MARGIN_X * 2.0 * scale;
     let fit = if total > avail_w && total > 1.0 {
         (avail_w / total).clamp(0.55, 1.0)
     } else {
         1.0
     };
     let ps = scale * fit;
-    let mut end = right;
-    let mut place = |button, label: &'static str| {
+    let mut end = geom.vw - (PROMPT_MARGIN_X - PROMPT_PAD_X) * scale;
+    let mut placed = [Choice {
+        button: ModalButton::Cancel,
+        label: "",
+        x: 0.0,
+        w: 0.0,
+    }; 3];
+    for (idx, &(button, label)) in buttons.iter().enumerate().rev() {
         // SAFETY: `draw` is the active VISE draw context for this frame.
-        let w = unsafe { prompt_label_width(draw, label, PROMPT_LABEL_PX * ps) } + 72.0 * ps;
+        let w = unsafe { prompt_width(draw, label, ps) };
         let x = end - w;
-        end = x - 12.0 * ps;
-        Choice {
+        end = x - PROMPT_GAP * ps;
+        placed[idx] = Choice {
             button,
             label,
             x,
             w,
-        }
-    };
-    let cancel = place(ModalButton::Cancel, strings.cancel);
-    let save = place(ModalButton::Quit, strings.save_and_quit);
-    let plain = place(ModalButton::QuitWithoutSaving, strings.quit_without_saving);
-    ([plain, save, cancel], ps)
+        };
+    }
+    (placed, count, ps)
+}
+
+/// The weight VISE's own font uses for one of our text weights.
+fn host_weight(weight: i32) -> i32 {
+    if crate::cjk_text::is_game_style(weight) {
+        VISE_FONT_BOLD
+    } else {
+        weight
+    }
 }
 
 unsafe fn fit_text_px(
@@ -2138,7 +2173,7 @@ unsafe fn fit_text_px(
     if text.is_empty() || max_w <= 1.0 {
         return target_px;
     }
-    let is_cjk_canvas = crate::cjk_text::needs_canvas_text(text)
+    let is_cjk_canvas = crate::cjk_text::uses_canvas(text, weight)
         && has_abi_110_canvas(draw)
         && crate::cjk_text::canvas_available(draw.ctx, monotonic_ms());
     let effective_max_w = if is_cjk_canvas {
@@ -2157,7 +2192,7 @@ unsafe fn fit_text_px(
                     draw.ctx,
                     view_of(text),
                     target_px.round(),
-                    weight,
+                    host_weight(weight),
                     &raw mut mw,
                     &raw mut mh,
                 ),
@@ -2180,11 +2215,8 @@ unsafe fn fit_text_px(
 }
 
 unsafe fn prompt_label_width(draw: &DrawView, label: &'static str, size_px: f32) -> f32 {
-    if crate::cjk_text::needs_canvas_text(label)
-        && has_abi_110_canvas(draw)
-        && crate::cjk_text::canvas_available(draw.ctx, monotonic_ms())
-    {
-        return crate::cjk_text::measure_text(label, size_px, VISE_FONT_BOLD).0;
+    if has_abi_110_canvas(draw) && crate::cjk_text::canvas_available(draw.ctx, monotonic_ms()) {
+        return crate::cjk_text::measure_text(label, size_px, crate::cjk_text::STYLE_PROMPT).0;
     }
     let (mut w, mut h) = (0.0f32, 0.0f32);
     // SAFETY: `draw` is the active VISE draw context and `w`/`h` are valid stack outputs.
@@ -2210,7 +2242,23 @@ unsafe fn prompt_label_width(draw: &DrawView, label: &'static str, size_px: f32)
     w
 }
 
-const PROMPT_LABEL_PX: f32 = 23.0;
+// The bottom-right buttons, in 1080p pixels, measured on the game's own save screen.
+/// Font size giving 18 px capitals.
+const PROMPT_LABEL_PX: f32 = 18.0 / crate::cjk_text::CAP_SHARE;
+/// Size of an icon mask; the disc inside is one pixel smaller on each side, 27 px wide.
+const PROMPT_ICON_PX: f32 = 28.2;
+const PROMPT_ICON_GAP: f32 = 11.5;
+/// Room on each side of a button inside its clickable area.
+const PROMPT_PAD_X: f32 = 8.0;
+const PROMPT_GAP: f32 = 4.5;
+const PROMPT_H: f32 = 38.0;
+/// Distance from the right edge of the screen to the last button.
+const PROMPT_MARGIN_X: f32 = 40.0;
+/// Distance from the bottom of the screen to the middle of the buttons.
+const PROMPT_MIDDLE_Y: f32 = 43.0;
+/// The game's own light grey, and the brighter one of a pointed-at button.
+const PROMPT_SHADE: f32 = 0.88;
+const PROMPT_SHADE_HOVER: f32 = 1.0;
 
 #[expect(
     clippy::too_many_arguments,
@@ -2231,9 +2279,11 @@ unsafe fn draw_modal_prompt_fallback_badge(
     let cap_w = if is_circle {
         cap_h
     } else {
-        (44.0 * scale).round()
+        (42.0 * scale).round()
     };
-    let cap_x = (rx + rw - cap_w - 6.0 * scale).round();
+    // The wide key keeps clear of the label, which ends where the icon's room begins.
+    let side = if is_circle { 6.0 } else { 2.0 };
+    let cap_x = (rx + rw - cap_w - side * scale).round();
     let cap_y = (ry + (rh - cap_h) * 0.5).round();
     let radius = if is_circle { cap_h * 0.5 } else { 5.0 * scale };
     // SAFETY: `draw` is the active VISE draw context for this frame.
@@ -2311,12 +2361,15 @@ unsafe fn draw_modal_prompt(
     let ry = y.round();
     let rw = w.round();
     let rh = h.round();
-    let icon_sz = (36.0 * scale).round();
-    let icon_x = (rx + rw - icon_sz - 10.0 * scale).round();
-    let icon_y = (ry + (rh - icon_sz) * 0.5).round();
-    let label_size = PROMPT_LABEL_PX * scale;
-    let label_x = icon_x - 10.0 * scale;
-    let label_y = ry + (rh - label_size) * 0.5 - 1.0 * scale;
+    let icon_sz = PROMPT_ICON_PX * scale;
+    let icon_x = rx + rw - icon_sz - PROMPT_PAD_X * scale;
+    let icon_y = ry + (rh - icon_sz) * 0.5;
+    let label_x = icon_x - PROMPT_ICON_GAP * scale;
+    let shade = if hovered {
+        PROMPT_SHADE_HOVER
+    } else {
+        PROMPT_SHADE
+    };
 
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
@@ -2339,10 +2392,10 @@ unsafe fn draw_modal_prompt(
             static_view(label),
             crate::cjk_text::TextPaint {
                 x: label_x,
-                y: label_y,
-                size_px: label_size,
-                weight: VISE_FONT_BOLD,
-                rgba: [0.98, 0.97, 1.0, (if hovered { 1.0 } else { 0.92 }) * alpha],
+                y: ry + rh * 0.5,
+                size_px: PROMPT_LABEL_PX * scale,
+                weight: crate::cjk_text::STYLE_PROMPT,
+                rgba: [shade, shade, shade, alpha],
                 align: VISE_TEXT_ALIGN_RIGHT,
             },
         );
@@ -2355,7 +2408,7 @@ unsafe fn draw_modal_prompt(
             icon_x,
             icon_y,
             icon_sz,
-            [0.98, 0.97, 1.0, (if hovered { 1.0 } else { 0.96 }) * alpha],
+            [shade, shade, shade, alpha],
         ) {
             draw_modal_prompt_fallback_badge(
                 draw,
@@ -2382,9 +2435,9 @@ struct ModalGeometry {
     content_max_w: f32,
     opt_h: f32,
     opt_y: f32,
-    opt_w: f32,
-    yes_x: f32,
-    no_x: f32,
+    prompt_scale: f32,
+    prompt_y: f32,
+    prompt_h: f32,
 }
 
 impl ModalGeometry {
@@ -2396,10 +2449,10 @@ impl ModalGeometry {
         let content_max_w = (vw - margin_x * 2.0).max(160.0);
         let opt_h = 48.0 * scale;
         let opt_y = vh - 76.0 * scale;
-        let opt_w = 132.0 * scale;
-        let opt_gap = 12.0 * scale;
-        let no_x = vw - margin_x - opt_w;
-        let yes_x = no_x - opt_gap - opt_w;
+        // The game keeps scaling its buttons above 1080p, so these follow without a ceiling.
+        let prompt_scale = (vh / 1080.0).min(vw / 1920.0).max(0.55);
+        let prompt_h = PROMPT_H * prompt_scale;
+        let prompt_y = vh - PROMPT_MIDDLE_Y * prompt_scale - prompt_h * 0.5;
         Self {
             vw,
             vh,
@@ -2410,9 +2463,9 @@ impl ModalGeometry {
             content_max_w,
             opt_h,
             opt_y,
-            opt_w,
-            yes_x,
-            no_x,
+            prompt_scale,
+            prompt_y,
+            prompt_h,
         }
     }
 }
@@ -2551,7 +2604,7 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
             let above_sheet = m.y < geom.base_panel_y;
             let hovered = choices
                 .iter()
-                .find(|c| hit(m.x, m.y, c.x, geom.opt_y, c.w, geom.opt_h))
+                .find(|c| hit(m.x, m.y, c.x, geom.prompt_y, c.w, geom.prompt_h))
                 .map(|c| c.button);
             if st.choices {
                 out.hover_cancel = hovered == Some(ModalButton::Cancel);
@@ -2564,8 +2617,8 @@ fn poll_modal_input(geom: &ModalGeometry, choices: &[Choice]) -> ModalFrameInter
                     _ => {}
                 }
             } else {
-                out.hover_yes = hit(m.x, m.y, geom.yes_x, geom.opt_y, geom.opt_w, geom.opt_h);
-                out.hover_no = hit(m.x, m.y, geom.no_x, geom.opt_y, geom.opt_w, geom.opt_h);
+                out.hover_yes = hovered == Some(ModalButton::Quit);
+                out.hover_no = hovered == Some(ModalButton::Cancel);
                 if clicked {
                     if out.hover_yes {
                         st.choose(ModalButton::Quit);
@@ -2716,15 +2769,17 @@ unsafe fn render_modal_prompts(
     // SAFETY: `draw` is the active VISE draw context for this frame.
     unsafe {
         for c in choices {
-            let focused =
-                !is_pad && c.button == frame.render_selected && c.button != ModalButton::Cancel;
+            let focused = offers_choices
+                && !is_pad
+                && c.button == frame.render_selected
+                && c.button != ModalButton::Cancel;
             if focused {
                 (draw.draw_rect)(
                     draw.ctx,
                     c.x.round(),
-                    (draw_opt_y + geom.opt_h).round(),
+                    (draw_opt_y + geom.prompt_h).round(),
                     c.w.round(),
-                    (3.0 * geom.scale).round(),
+                    (3.0 * geom.prompt_scale).round(),
                     0.94,
                     0.43,
                     0.63,
@@ -2741,55 +2796,29 @@ unsafe fn render_modal_prompts(
                     ModalButton::QuitWithoutSaving => (Some(alt_icon), alt_key),
                     ModalButton::Cancel => (Some(no_icon), no_key),
                 }
-            } else if focused {
+            } else if focused || !offers_choices {
                 (Some(yes_icon), yes_key)
             } else {
                 (None, "")
             };
-            let highlight = focused || (c.button == ModalButton::Cancel && inter.hover_cancel);
+            let highlight = focused
+                || match c.button {
+                    ModalButton::Cancel => inter.hover_cancel || inter.hover_no,
+                    ModalButton::Quit => inter.hover_yes,
+                    ModalButton::QuitWithoutSaving => false,
+                };
             draw_modal_prompt(
                 draw,
                 c.x,
                 draw_opt_y,
                 c.w,
-                geom.opt_h,
+                geom.prompt_h,
                 c.label,
                 icon,
                 key,
                 is_pad,
                 highlight,
                 choice_scale,
-                prompts_alpha,
-            );
-        }
-        if !offers_choices {
-            let strings = crate::lang::strings();
-            draw_modal_prompt(
-                draw,
-                geom.yes_x,
-                draw_opt_y,
-                geom.opt_w,
-                geom.opt_h,
-                strings.yes,
-                Some(yes_icon),
-                yes_key,
-                is_pad,
-                inter.hover_yes,
-                geom.scale,
-                prompts_alpha,
-            );
-            draw_modal_prompt(
-                draw,
-                geom.no_x,
-                draw_opt_y,
-                geom.opt_w,
-                geom.opt_h,
-                strings.no,
-                Some(no_icon),
-                no_key,
-                is_pad,
-                inter.hover_no,
-                geom.scale,
                 prompts_alpha,
             );
         }
@@ -2881,9 +2910,9 @@ unsafe fn render_modal_backdrop_and_copy(
             target_title_px,
             (22.0 * geom.scale).max(14.0),
             geom.content_max_w,
-            VISE_FONT_BOLD,
+            crate::cjk_text::STYLE_TITLE,
         );
-        let title_y = panel_y + 36.0 * geom.scale + (target_title_px - title_px) * 0.5;
+        let title_y = panel_y + 36.0 * geom.scale + target_title_px * 0.5;
         draw_crisp_text(
             draw,
             static_view(title),
@@ -2891,7 +2920,7 @@ unsafe fn render_modal_backdrop_and_copy(
                 x: geom.margin_x,
                 y: title_y,
                 size_px: title_px,
-                weight: VISE_FONT_BOLD,
+                weight: crate::cjk_text::STYLE_TITLE,
                 rgba: [0.97, 0.97, 0.99, alpha],
                 align: VISE_TEXT_ALIGN_LEFT,
             },
@@ -2954,7 +2983,7 @@ unsafe fn render_modal_sheet(
     };
     let prompts_alpha = frame.alpha * (1.0 - busy_t);
     let panel_y = (geom.base_panel_y + frame.slide_y).round();
-    let draw_opt_y = geom.opt_y + frame.slide_y;
+    let draw_opt_y = geom.prompt_y + frame.slide_y;
     let over_native = MODAL_OVER_NATIVE_ALERT.load(Ordering::Acquire);
     let confirming_unsaved = MODAL_CONFIRMING_UNSAVED.load(Ordering::Acquire);
     let base_scrim = if over_native { 0.48 } else { 0.38 };
@@ -3002,7 +3031,7 @@ unsafe fn render_modal_sheet(
             frame,
             inter,
             if buttons_only_over_alert {
-                geom.opt_y
+                geom.prompt_y
             } else {
                 draw_opt_y
             },
@@ -3061,25 +3090,26 @@ unsafe fn draw_and_update_modal(draw: &DrawView) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .choices;
-    let (choices_storage, choice_scale) = if offers_choices {
-        // SAFETY: `draw` is the active VISE draw context for this frame.
-        let (arr, cs) =
-            unsafe { layout_choices(draw, vw - geom.margin_x, geom.content_max_w, geom.scale) };
-        (Some(arr), cs)
-    } else {
-        (None, geom.scale)
-    };
-    let choices = choices_storage.as_ref().map_or(&[][..], |a| a.as_slice());
+    // SAFETY: `draw` is the active VISE draw context for this frame.
+    let (mut choices_buf, mut choice_count, mut choice_scale) =
+        unsafe { layout_choices(draw, &geom, offers_choices) };
     let inter = if MODAL_OPEN.load(Ordering::Acquire) {
-        poll_modal_input(&geom, choices)
+        poll_modal_input(&geom, &choices_buf[..choice_count])
     } else {
         ModalFrameInteraction::default_cancel()
     };
+    let offered_choices = offers_choices;
     let offers_choices = MODAL_STATE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .choices;
-    let choices = if offers_choices { choices } else { &[] };
+    if offers_choices != offered_choices {
+        // The input just moved between the three choices and the yes/no question.
+        // SAFETY: `draw` is the active VISE draw context for this frame.
+        (choices_buf, choice_count, choice_scale) =
+            unsafe { layout_choices(draw, &geom, offers_choices) };
+    }
+    let choices = &choices_buf[..choice_count];
     let Some(frame) = advance_modal_anim(geom.scale, inter.selected) else {
         // Modal just finished closing: release button icon, busy ring, and CJK canvases back to
         // VISE's process-wide 16-canvas pool so sibling mods and VISE Settings never starve.
@@ -3568,7 +3598,7 @@ unsafe fn tick_and_draw_toast(
     unsafe { draw_toast_card(d, &notice, elapsed_s, total_s, state, accent) };
 }
 
-/// Spreads one-time modal resource warmup (VISE bold font atlas rebuild, post-boot SDL3
+/// Spreads one-time modal resource warmup (button label font, post-boot SDL3
 /// resolution, and GPU upload of the two active button-prompt canvases) across early idle
 /// `on_hud` frames so the very first modal open is as instant as every subsequent open.
 unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
@@ -4007,14 +4037,22 @@ fn maybe_prewarm_cjk_fonts() {
     }
     let s = crate::lang::strings();
     for &(text, px, weight) in &[
-        (s.modal_title, 48.0, VISE_FONT_BOLD),
+        (s.modal_title, 48.0, crate::cjk_text::STYLE_TITLE),
         (s.save_body, 24.0, VISE_FONT_REGULAR),
         (s.modal_body, 24.0, VISE_FONT_REGULAR),
-        (s.save_and_quit, PROMPT_LABEL_PX, VISE_FONT_BOLD),
-        (s.quit_without_saving, PROMPT_LABEL_PX, VISE_FONT_BOLD),
-        (s.cancel, PROMPT_LABEL_PX, VISE_FONT_BOLD),
-        (s.yes, PROMPT_LABEL_PX, VISE_FONT_BOLD),
-        (s.no, PROMPT_LABEL_PX, VISE_FONT_BOLD),
+        (
+            s.save_and_quit,
+            PROMPT_LABEL_PX,
+            crate::cjk_text::STYLE_PROMPT,
+        ),
+        (
+            s.quit_without_saving,
+            PROMPT_LABEL_PX,
+            crate::cjk_text::STYLE_PROMPT,
+        ),
+        (s.cancel, PROMPT_LABEL_PX, crate::cjk_text::STYLE_PROMPT),
+        (s.yes, PROMPT_LABEL_PX, crate::cjk_text::STYLE_PROMPT),
+        (s.no, PROMPT_LABEL_PX, crate::cjk_text::STYLE_PROMPT),
     ] {
         let _ = crate::cjk_text::measure_text(text, px, weight);
     }
