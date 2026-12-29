@@ -35,8 +35,7 @@ const GAMEUI_MIN_SIZE_SETTINGS_PAGES: usize = GAMEUI_OFF_PAGE_IS_OPEN + size_of:
 
 const OPEN_GRACE: Duration = Duration::from_millis(1500);
 
-const BACKGROUND_OPTIONS: [*const c_char; 7] = [
-    c"None".as_ptr(),
+const BACKGROUND_OPTIONS: [*const c_char; 6] = [
     c"Picture 1".as_ptr(),
     c"Picture 2".as_ptr(),
     c"Picture 3".as_ptr(),
@@ -237,6 +236,16 @@ pub(crate) const fn list_index_to_lang(idx: i32) -> Option<Lang> {
     }
 }
 
+/// Pure: maps a stored alert background (`1..=6`) to its `BACKGROUND_OPTIONS` index (`0..=5`).
+pub(crate) fn bg_to_list_index(bg: u8) -> i32 {
+    i32::from(bg.clamp(1, 6) - 1)
+}
+
+/// Pure: maps a `BACKGROUND_OPTIONS` index (`0..=5`) to a stored alert background (`1..=6`).
+pub(crate) fn list_index_to_bg(idx: i32) -> u8 {
+    (idx.clamp(0, 5) + 1) as u8
+}
+
 /// Pure: reconciles `(alert_background_random, alert_background)` after polling both rows.
 ///
 /// Picking a specific static picture automatically turns `alert_background_random` off so the
@@ -247,11 +256,11 @@ pub(crate) fn reconcile_background_pair(
     prev_bg: u8,
     random_val: i32,
     random_changed: bool,
-    bg_val: i32,
+    bg_idx: i32,
     bg_changed: bool,
 ) -> (bool, u8, Option<i32>) {
     let next_bg = if bg_changed {
-        bg_val.clamp(0, 6) as u8
+        list_index_to_bg(bg_idx)
     } else {
         prev_bg
     };
@@ -463,10 +472,10 @@ fn build_quit_tab(
             sec_background,
             &make_list_desc(
                 c"Alert Background",
-                c"Static picture behind the full-screen quit alert (None or Picture 1-6). Changing this turns off Randomize Alert Background.",
+                c"Static picture behind the full-screen quit alert (Picture 1-6). Changing this turns off Randomize Alert Background.",
                 &BACKGROUND_OPTIONS,
-                i32::from(snap.alert_background.min(6)),
-                2,
+                bg_to_list_index(snap.alert_background),
+                1,
             ),
         )?;
         Some((
@@ -614,7 +623,7 @@ fn sync_handles_from_snapshot(h: &NativePageHandles, snap: LiveConfigSnapshot) {
         let _ = (h.api.row_set_int)(
             h.api.ctx,
             h.alert_bg_id,
-            i32::from(snap.alert_background.min(6)),
+            bg_to_list_index(snap.alert_background),
         );
         let _ = (h.api.row_set_int)(h.api.ctx, h.language_id, lang_to_list_index(snap.language));
         let _ = (h.api.row_set_int)(h.api.ctx, h.check_updates_id, i32::from(snap.check_updates));
@@ -847,25 +856,35 @@ mod tests {
 
     #[test]
     fn picking_static_background_disables_randomize_and_restore_all_keeps_it_on() {
-        // User picks Picture 4 while Randomize is On -> turns Randomize Off and syncs toggle.
+        // List indices 0..=5 map cleanly to pictures 1..=6 (no "None" option).
+        for pic in 1..=6u8 {
+            let idx = bg_to_list_index(pic);
+            assert_eq!(list_index_to_bg(idx), pic);
+        }
+        assert_eq!(bg_to_list_index(0), 0);
+        // User picks Picture 4 (index 3) while Randomize is On -> turns Randomize Off and syncs toggle.
         assert_eq!(
-            reconcile_background_pair(true, 2, 1, false, 4, true),
+            reconcile_background_pair(true, 2, 1, false, 3, true),
             (false, 4, Some(0))
         );
         // User toggles Randomize back On -> keeps stored static background untouched.
         assert_eq!(
-            reconcile_background_pair(false, 4, 1, true, 4, false),
+            reconcile_background_pair(false, 4, 1, true, 3, false),
             (true, 4, None)
         );
-        // Restore All changes both rows back to defaults (random=On, bg=2) -> Randomize wins.
+        // Restore All changes both rows back to defaults (random=On, Picture 2 = index 1) -> Randomize wins.
         assert_eq!(
-            reconcile_background_pair(false, 5, 1, true, 2, true),
+            reconcile_background_pair(false, 5, 1, true, 1, true),
             (true, 2, None)
         );
-        // Out-of-range index clamps cleanly to 0..=6.
+        // Out-of-range indices clamp cleanly to 1..=6.
         assert_eq!(
             reconcile_background_pair(false, 2, 0, false, 99, true),
             (false, 6, None)
+        );
+        assert_eq!(
+            reconcile_background_pair(false, 2, 0, false, -5, true),
+            (false, 1, None)
         );
     }
 
