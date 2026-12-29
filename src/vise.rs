@@ -84,6 +84,9 @@ const VISE_PAUSE_ICON_GAME: u32 = 1;
 const VISE_PAUSE_ICON_QUIT: u32 = 6;
 /// Pause Menu entry flag requesting a top-level row instead of the VISE Plugins list.
 const VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL: u32 = 1 << 0;
+/// Pause Menu entry flag forcing placement strictly inside the nested VISE Plugins list.
+/// Rejected with `VISE_ERR_INVALID_ARG` on older VISE builds that lack bundled-entry support.
+const VISE_PAUSE_ENTRY_FLAG_BUNDLED: u32 = 1 << 1;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 15.0;
@@ -785,6 +788,7 @@ struct HostSession {
     hud: Option<ViseHandle>,
     key: Option<ViseHandle>,
     pause_entry: Option<ViseHandle>,
+    settings_entry: Option<ViseHandle>,
     script: Option<ViseHandle>,
 }
 
@@ -817,9 +821,16 @@ static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static TARGET_IMAGE_RESOLVED: AtomicBool = AtomicBool::new(false);
 static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
+static SETTINGS_ENTRY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn settings_entry_registered() -> bool {
+    SETTINGS_ENTRY_REGISTERED.load(Ordering::Acquire)
+}
 static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_INI_POLL_MS: AtomicU64 = AtomicU64::new(0);
+const INI_POLL_INTERVAL_MS: u64 = 500;
 /// When the host last drew our HUD callback. A host can accept the registration and still
 /// never draw it (VISE with `frame_gen_compat = safe` keeps its overlay off).
 static LAST_HUD_MS: AtomicU64 = AtomicU64::new(0);
@@ -1928,6 +1939,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
             return 1;
         }
     }
+    config::reload_if_changed();
     let (skip_confirmation, saves) = config::modal_open_flags();
     let (native, background, random_background) = config::native_alert_flags();
     let background = if native && random_background {
@@ -3645,6 +3657,7 @@ unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
 }
 
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
+    crate::native_settings::poll_if_active();
     // SAFETY: `DrawView::from_raw` checks `draw.is_null()` and `size` before copying fields.
     let Some(draw) = (unsafe { DrawView::from_raw(draw) }) else {
         return;
@@ -3911,6 +3924,7 @@ fn ensure_pause_entry_registered() -> bool {
                 crate::lang::current().code(),
             ),
         );
+        register_settings_entry_if_supported(session, host_ptr_raw, reg_pause);
         true
     } else {
         emit_log(
@@ -3919,6 +3933,61 @@ fn ensure_pause_entry_registered() -> bool {
             &format!("NativeQuit: register_pause_entry returned {st}"),
         );
         false
+    }
+}
+
+unsafe extern "C" fn on_settings_select(_user: *mut c_void, _entry: ViseHandle) -> i32 {
+    if SHUTTING_DOWN.load(Ordering::Acquire) || QUITTING.load(Ordering::Acquire) {
+        return 0;
+    }
+    if HOST_ABI_MINOR.load(Ordering::Acquire) < 9 && !is_gameplay_paused() {
+        return 0;
+    }
+    i32::from(crate::native_settings::try_open_from_live_config())
+}
+
+fn register_settings_entry_if_supported(
+    session: &mut HostSession,
+    host_ptr_raw: *const ViseHostHeader,
+    reg_pause: ViseRegisterPauseEntryFn,
+) {
+    if session.settings_entry.is_some() || !crate::native_settings::is_available() {
+        return;
+    }
+    let desc = VisePauseEntryDesc {
+        size: size_of::<VisePauseEntryDesc>() as u32,
+        flags: VISE_PAUSE_ENTRY_FLAG_BUNDLED,
+        label: static_view("Native Quit"),
+        on_select: on_settings_select,
+        on_command: None,
+        user: std::ptr::null_mut(),
+        icon_kind: VISE_PAUSE_ICON_STOCK,
+        icon_index: VISE_PAUSE_ICON_QUIT,
+        icon_key: 0,
+    };
+    let mut handle = ViseHandle {
+        id: 0,
+        generation: 0,
+    };
+    // SAFETY: `host_ptr_raw` is the active VISE host table and `desc`/`handle` are valid structs.
+    let st = unsafe { reg_pause((*host_ptr_raw).ctx, &raw const desc, &raw mut handle) };
+    if st == VISE_OK {
+        session.settings_entry = Some(handle);
+        SETTINGS_ENTRY_REGISTERED.store(true, Ordering::Release);
+        emit_log(
+            Some(session.host),
+            VISE_LOG_INFO,
+            "NativeQuit: registered VISE Plugins Settings entry (\"Native Quit\")",
+        );
+    } else {
+        SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
+        emit_log(
+            Some(session.host),
+            VISE_LOG_INFO,
+            &format!(
+                "NativeQuit: skipping VISE Plugins Settings entry (host returned {st}; requires VISE_PAUSE_ENTRY_FLAG_BUNDLED)"
+            ),
+        );
     }
 }
 
@@ -3971,6 +4040,7 @@ fn sync_pause_entry_label() {
         // Without clearing this, the registration below would be skipped as
         // "already done" and the entry would simply vanish from the Pause Menu.
         PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+        SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
         REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
         true
     };
@@ -4277,6 +4347,13 @@ fn maybe_sync_target_image() {
 unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     let now = monotonic_ms();
     LAST_TICK_MS.store(now, Ordering::Relaxed);
+    crate::native_settings::on_tick_resumed();
+    config::flush_pending_save();
+    let last_ini = LAST_INI_POLL_MS.load(Ordering::Relaxed);
+    if last_ini == 0 || now.saturating_sub(last_ini) >= INI_POLL_INTERVAL_MS {
+        LAST_INI_POLL_MS.store(now, Ordering::Relaxed);
+        config::reload_if_changed();
+    }
     native_alert::drain_pending_close_on_title_thread();
     maybe_sync_target_image();
     tick_save_flow();
@@ -4463,6 +4540,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         hud: hud_handle,
         key: key_handle,
         pause_entry: None,
+        settings_entry: None,
         script: None,
     });
 
@@ -4477,6 +4555,8 @@ pub unsafe extern "C" fn vise_plugin_init(
 /// Removes every callback of the session from the host.
 fn unregister_session(s: &HostSession) {
     let host = s.host as *const ViseHostHeader;
+    crate::native_settings::shutdown();
+    config::flush_pending_save();
     native_alert::shutdown();
     // SAFETY: `host` and all stored handles come from the session registered in
     // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
@@ -4484,6 +4564,11 @@ fn unregister_session(s: &HostSession) {
         if let Some(script) = s.script {
             if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
                 let _ = unreg((*host).ctx, script);
+            }
+        }
+        if let Some(entry) = s.settings_entry {
+            if let Some(unreg) = host_ptr::<ViseUnregisterPauseEntryFn>(host, 192) {
+                let _ = unreg((*host).ctx, entry);
             }
         }
         if let Some(entry) = s.pause_entry {
@@ -4517,6 +4602,7 @@ fn reset_session_state(join_bg: bool) {
     MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
     MODAL_RESTORE_ALERT_ON_CLOSE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+    SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
     close_closing_event();
     *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
     *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();
@@ -4545,6 +4631,7 @@ fn reset_session_state(join_bg: bool) {
     CJK_FONT_PREWARMED_LANG.store(u8::MAX, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
     LAST_TICK_MS.store(0, Ordering::Release);
+    LAST_INI_POLL_MS.store(0, Ordering::Release);
     LAST_HUD_MS.store(0, Ordering::Release);
     SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
