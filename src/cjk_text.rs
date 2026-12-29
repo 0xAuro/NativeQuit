@@ -1,8 +1,8 @@
 //! GDI-to-canvas text rasterizer for scripts outside VISE's built-in `ImGui` font atlas
 //! (Chinese, Japanese, Korean). Rasterizes UTF-16 text via Windows `gdi32.dll` using
-//! native system UI fonts (`Microsoft YaHei UI`, `Yu Gothic UI`, `Malgun Gothic`) into
-//! cached VISE ABI 1.10 RGBA8888 canvases so CJK modal labels render crisply instead of
-//! `???????`.
+//! native system UI fonts (`Microsoft YaHei UI`, `Microsoft JhengHei UI`, `Yu Gothic UI`,
+//! `Malgun Gothic`) into cached VISE ABI 1.10 RGBA8888 canvases so CJK modal labels render
+//! crisply instead of `???????`.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -168,6 +168,7 @@ pub fn needs_canvas_text(text: &str) -> bool {
 fn font_face_for_lang(lang: Lang) -> &'static str {
     match lang {
         Lang::Zh => "Microsoft YaHei UI",
+        Lang::ZhTw => "Microsoft JhengHei UI",
         Lang::Ja => "Yu Gothic UI",
         Lang::Ko => "Malgun Gothic",
         _ => "Segoe UI",
@@ -922,6 +923,20 @@ mod tests {
         assert!(
             lit_pixels > 50,
             "expected rendered Chinese glyphs, got {lit_pixels} lit pixels"
+        );
+    }
+
+    #[test]
+    fn rasterizes_traditional_chinese_text_with_jhenghei() {
+        assert_eq!(font_face_for_lang(Lang::ZhTw), "Microsoft JhengHei UI");
+        let (w, h, rgba) = rasterize_text_rgba("儲存並結束", 28, 1, "Microsoft JhengHei UI")
+            .expect("rasterize zh-tw");
+        assert!(w > 20 && h >= 20);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+        let lit_pixels = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 32).count();
+        assert!(
+            lit_pixels > 50,
+            "expected rendered Traditional Chinese glyphs, got {lit_pixels} lit pixels"
         );
     }
 

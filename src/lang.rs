@@ -31,6 +31,7 @@ pub enum Lang {
     Ja = 9,
     Zh = 10,
     Tr = 11,
+    ZhTw = 12,
 }
 
 impl Lang {
@@ -49,6 +50,7 @@ impl Lang {
             Lang::Ja => "ja",
             Lang::Zh => "zh",
             Lang::Tr => "tr",
+            Lang::ZhTw => "zh-tw",
         }
     }
 
@@ -72,6 +74,7 @@ impl Lang {
             9 => Some(Lang::Ja),
             10 => Some(Lang::Zh),
             11 => Some(Lang::Tr),
+            12 => Some(Lang::ZhTw),
             _ => None,
         }
     }
@@ -108,7 +111,7 @@ pub fn joaat(text: &str) -> u32 {
 
 /// Language codes each language answers to, both as reported by the game and as
 /// written by players in `NativeQuit.ini`.
-const LANG_CODES: [(Lang, &[&str]); 12] = [
+const LANG_CODES: [(Lang, &[&str]); 13] = [
     (
         Lang::En,
         &[
@@ -145,17 +148,25 @@ const LANG_CODES: [(Lang, &[&str]); 12] = [
         &[
             "zh",
             "zh-cn",
-            "zh-tw",
             "zh_cn",
-            "zh_tw",
             "zh-hans",
-            "zh-hant",
             "chs",
-            "cht",
             "cn",
-            "tw",
             "chinese",
             "chinesesimp",
+        ],
+    ),
+    (
+        Lang::ZhTw,
+        &[
+            "zh-tw",
+            "zh_tw",
+            "zh-hant",
+            "zh-hk",
+            "zh_hk",
+            "cht",
+            "tw",
+            "hk",
             "chinesetrad",
         ],
     ),
@@ -173,7 +184,7 @@ const LEGACY_RAGE_LANG_IDS: [Lang; 13] = [
     Lang::Pl,
     Lang::Ru,
     Lang::Ko,
-    Lang::Zh,
+    Lang::ZhTw,
     Lang::Ja,
     Lang::Es,
     Lang::Zh,
@@ -618,6 +629,41 @@ const ZH: Strings = Strings {
     requested_by: "请求者",
 };
 
+const ZH_TW: Strings = Strings {
+    pause_label: "結束遊戲",
+    modal_title: "要結束遊戲嗎？",
+    confirm_unsaved_title: "不儲存直接結束嗎？",
+    modal_body: "任何未儲存的進度將會遺失。",
+    yes: "是",
+    no: "否",
+    save_body: "遊戲將先執行一次自動儲存，然後結束。",
+    save_alert_body: "結束前可先儲存進度，或不儲存直接結束。",
+    save_and_quit: "儲存並結束",
+    quit_without_saving: "不儲存直接結束",
+    cancel: "取消",
+    exiting_title: "正在結束遊戲",
+    saving: "正在儲存遊戲並結束...",
+    save_failed_title: "無法儲存",
+    save_failed_body: "目前無法進行自動儲存。如需結束，請再次選擇「結束遊戲」，然後選擇「不儲存直接結束」。",
+    mod_update_title: "NativeQuit 更新",
+    feature_alert_title: "NativeQuit 新功能",
+    feature_save_line1: "「儲存並結束」現已預設開啟",
+    feature_save_line2: "在 NativeQuit.ini 中設定 save_before_quit = false 可切回經典結束",
+    vise_required_title: "需要更新 VISE",
+    vise_recommended_title: "建議更新 VISE",
+    mod_line1: "已有 v{latest}（目前安裝：v{current}）",
+    mod_line2: "請至 GitHub 下載最新版本",
+    mod_hint: "v{latest} 已發布（目前為 v{current}）。請至 github.com/0xAuro/NativeQuit/releases 下載",
+    vise_min_line1: "已安裝的 VISE v{installed} 低於最低需求 v{target}",
+    vise_min_line2: "請更新 VISE 以避免錯誤（warn_outdated_vise = false 可隱藏）",
+    vise_min_hint: "已安裝的 VISE v{installed} 低於最低需求 v{target}。請更新 VISE 以避免錯誤。如需隱藏提示，請在 NativeQuit.ini 中設定 warn_outdated_vise = false。",
+    vise_rec_line1: "已安裝的 VISE v{installed}（建議：v{target}）",
+    vise_rec_line2: "更新 VISE 以取得新功能與修正（warn_outdated_vise = false 可隱藏）",
+    vise_rec_hint: "已安裝的 VISE v{installed} 低於建議版本 v{target}。更新 VISE 以取得新功能與修正。如需隱藏提示，請在 NativeQuit.ini 中設定 warn_outdated_vise = false。",
+    toast_timer: "（{seconds} 秒後隱藏）",
+    requested_by: "請求者",
+};
+
 const TR: Strings = Strings {
     pause_label: "Oyundan çık",
     modal_title: "OYUNDAN ÇIKILSIN MI?",
@@ -666,6 +712,7 @@ fn table(lang: Lang) -> &'static Strings {
         Lang::Ko => &KO,
         Lang::Ja => &JA,
         Lang::Zh => &ZH,
+        Lang::ZhTw => &ZH_TW,
         Lang::Tr => &TR,
     }
 }
@@ -735,7 +782,7 @@ pub fn clamp_bytes(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
-    const ALL_LANGS: [Lang; 12] = [
+    const ALL_LANGS: [Lang; 13] = [
         Lang::En,
         Lang::Fr,
         Lang::De,
@@ -747,6 +794,7 @@ mod tests {
         Lang::Ko,
         Lang::Ja,
         Lang::Zh,
+        Lang::ZhTw,
         Lang::Tr,
     ];
 
@@ -838,6 +886,11 @@ mod tests {
         assert_eq!(from_native_id(0), Some(Lang::En));
         assert_eq!(from_native_id(joaat("es")), Some(Lang::Es));
         assert_eq!(from_native_id(joaat("zh-cn")), Some(Lang::Zh));
+        assert_eq!(from_native_id(joaat("zh-tw")), Some(Lang::ZhTw));
+        assert_eq!(from_native_id(joaat("zh-hant")), Some(Lang::ZhTw));
+        assert_eq!(from_native_id(joaat("chinesetrad")), Some(Lang::ZhTw));
+        assert_eq!(from_native_id(9), Some(Lang::ZhTw));
+        assert_eq!(from_native_id(12), Some(Lang::Zh));
         assert_eq!(from_native_id(joaat("pt-br")), Some(Lang::Pt));
         assert_eq!(from_native_id(joaat("turkish")), Some(Lang::Tr));
         assert_eq!(from_native_id(0xFFFF_FFFF), None);
@@ -848,6 +901,9 @@ mod tests {
         assert_eq!(Lang::parse("ru"), Some(Lang::Ru));
         assert_eq!(Lang::parse(" ru-RU "), Some(Lang::Ru));
         assert_eq!(Lang::parse("russian"), Some(Lang::Ru));
+        assert_eq!(Lang::parse("zh-tw"), Some(Lang::ZhTw));
+        assert_eq!(Lang::parse("cht"), Some(Lang::ZhTw));
+        assert_eq!(Lang::parse("zh-cn"), Some(Lang::Zh));
         assert_eq!(Lang::parse("auto"), None);
         assert_eq!(Lang::parse(""), None);
         assert_eq!(Lang::parse("klingon"), None);

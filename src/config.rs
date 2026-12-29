@@ -63,7 +63,7 @@ alert_background = 2",
         "language",
         "; Language of the Pause Menu entry, the confirmation panel, and the update alerts.\n\
 ; \"auto\" follows the game's own language setting; or pin one of:\n\
-; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.\n\
+; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.\n\
 ; Followed live: the game is asked for its language every 10 s, and the Pause Menu\n\
 ; entry is replaced with a newly registered one when that language changes.\n\
 language = auto",
@@ -606,7 +606,7 @@ alert_background = 2
 
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; \"auto\" follows the game's own language setting; or pin one of:
-; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, tr.
+; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.
 ; Followed live: the game is asked for its language every 10 s, and the Pause Menu
 ; entry is replaced with a newly registered one when that language changes.
 language = en
@@ -662,6 +662,11 @@ language = en
             parse_config("language = pt-BR ; brazilian\n").language,
             Some(Lang::Pt),
             "locale form and trailing comment are accepted"
+        );
+        assert_eq!(
+            parse_config("language = zh-TW ; traditional\n").language,
+            Some(Lang::ZhTw),
+            "traditional chinese pins zh-tw separately from simplified zh"
         );
         assert_eq!(
             parse_config("language = auto\n").language,

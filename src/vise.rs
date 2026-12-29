@@ -3994,7 +3994,10 @@ fn maybe_prewarm_cjk_fonts() {
     let lang = crate::lang::current();
     if !matches!(
         lang,
-        crate::lang::Lang::Zh | crate::lang::Lang::Ja | crate::lang::Lang::Ko
+        crate::lang::Lang::Zh
+            | crate::lang::Lang::ZhTw
+            | crate::lang::Lang::Ja
+            | crate::lang::Lang::Ko
     ) {
         return;
     }
