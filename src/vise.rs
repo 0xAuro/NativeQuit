@@ -2082,6 +2082,7 @@ unsafe fn draw_fading_rule(draw: &DrawView, rect: [f32; 4], color: [f32; 4]) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Choice {
     button: ModalButton,
     label: &'static str,
@@ -2102,7 +2103,7 @@ unsafe fn layout_choices(
     draw: &DrawView,
     geom: &ModalGeometry,
     offers_choices: bool,
-) -> (Vec<Choice>, f32) {
+) -> ([Choice; 3], usize, f32) {
     let strings = crate::lang::strings();
     let three = [
         (ModalButton::QuitWithoutSaving, strings.quit_without_saving),
@@ -2114,8 +2115,9 @@ unsafe fn layout_choices(
         (ModalButton::Cancel, strings.no),
     ];
     let buttons: &[(ModalButton, &'static str)] = if offers_choices { &three } else { &two };
+    let count = buttons.len();
     let scale = geom.prompt_scale;
-    let gaps = PROMPT_GAP * (buttons.len() - 1) as f32;
+    let gaps = PROMPT_GAP * count.saturating_sub(1) as f32;
     // SAFETY: `draw` is the active VISE draw context for this frame.
     let total = buttons
         .iter()
@@ -2130,24 +2132,25 @@ unsafe fn layout_choices(
     };
     let ps = scale * fit;
     let mut end = geom.vw - (PROMPT_MARGIN_X - PROMPT_PAD_X) * scale;
-    let mut placed: Vec<Choice> = buttons
-        .iter()
-        .rev()
-        .map(|&(button, label)| {
-            // SAFETY: `draw` is the active VISE draw context for this frame.
-            let w = unsafe { prompt_width(draw, label, ps) };
-            let x = end - w;
-            end = x - PROMPT_GAP * ps;
-            Choice {
-                button,
-                label,
-                x,
-                w,
-            }
-        })
-        .collect();
-    placed.reverse();
-    (placed, ps)
+    let mut placed = [Choice {
+        button: ModalButton::Cancel,
+        label: "",
+        x: 0.0,
+        w: 0.0,
+    }; 3];
+    for (idx, &(button, label)) in buttons.iter().enumerate().rev() {
+        // SAFETY: `draw` is the active VISE draw context for this frame.
+        let w = unsafe { prompt_width(draw, label, ps) };
+        let x = end - w;
+        end = x - PROMPT_GAP * ps;
+        placed[idx] = Choice {
+            button,
+            label,
+            x,
+            w,
+        };
+    }
+    (placed, count, ps)
 }
 
 /// The weight VISE's own font uses for one of our text weights.
@@ -2776,7 +2779,7 @@ unsafe fn render_modal_prompts(
                     c.x.round(),
                     (draw_opt_y + geom.prompt_h).round(),
                     c.w.round(),
-                    (3.0 * geom.scale).round(),
+                    (3.0 * geom.prompt_scale).round(),
                     0.94,
                     0.43,
                     0.63,
@@ -3088,9 +3091,10 @@ unsafe fn draw_and_update_modal(draw: &DrawView) {
         .unwrap_or_else(PoisonError::into_inner)
         .choices;
     // SAFETY: `draw` is the active VISE draw context for this frame.
-    let (mut choices, mut choice_scale) = unsafe { layout_choices(draw, &geom, offers_choices) };
+    let (mut choices_buf, mut choice_count, mut choice_scale) =
+        unsafe { layout_choices(draw, &geom, offers_choices) };
     let inter = if MODAL_OPEN.load(Ordering::Acquire) {
-        poll_modal_input(&geom, &choices)
+        poll_modal_input(&geom, &choices_buf[..choice_count])
     } else {
         ModalFrameInteraction::default_cancel()
     };
@@ -3102,8 +3106,10 @@ unsafe fn draw_and_update_modal(draw: &DrawView) {
     if offers_choices != offered_choices {
         // The input just moved between the three choices and the yes/no question.
         // SAFETY: `draw` is the active VISE draw context for this frame.
-        (choices, choice_scale) = unsafe { layout_choices(draw, &geom, offers_choices) };
+        (choices_buf, choice_count, choice_scale) =
+            unsafe { layout_choices(draw, &geom, offers_choices) };
     }
+    let choices = &choices_buf[..choice_count];
     let Some(frame) = advance_modal_anim(geom.scale, inter.selected) else {
         // Modal just finished closing: release button icon, busy ring, and CJK canvases back to
         // VISE's process-wide 16-canvas pool so sibling mods and VISE Settings never starve.
@@ -3126,7 +3132,7 @@ unsafe fn draw_and_update_modal(draw: &DrawView) {
         render_modal_sheet(
             draw,
             &geom,
-            &choices,
+            choices,
             choice_scale,
             offers_choices,
             &frame,

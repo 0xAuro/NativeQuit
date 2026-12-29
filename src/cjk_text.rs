@@ -235,6 +235,7 @@ extern "system" {
         offset: u32,
     ) -> *mut c_void;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, len: i32, sz: *mut Size) -> i32;
+    fn GetTextFaceW(hdc: *mut c_void, count: i32, name: *mut u16) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn SetTextAlign(hdc: *mut c_void, align: u32) -> u32;
@@ -298,6 +299,27 @@ fn make_font(size_px: u16, weight: i32, face: &str) -> *mut c_void {
     }
 }
 
+/// Applies condensed-font letter spacing only when GDI actually resolved `GAME_FACE`
+/// (avoids adding extra tracking onto a wider substituted fallback font).
+unsafe fn apply_letter_spacing(hdc: *mut c_void, size_px: u16, weight: i32, face: &str) {
+    let extra = letter_spacing(size_px, weight, face);
+    if extra == 0 {
+        return;
+    }
+    let mut resolved = [0u16; 64];
+    // SAFETY: `hdc` is valid and `resolved` has space for 64 UTF-16 code units.
+    let len = unsafe { GetTextFaceW(hdc, resolved.len() as i32, resolved.as_mut_ptr()) };
+    let actual_matches = if len > 0 {
+        let used = (len as usize).min(resolved.len());
+        let trimmed = resolved[..used].split(|&u| u == 0).next().unwrap_or(&[]);
+        String::from_utf16_lossy(trimmed).eq_ignore_ascii_case(face)
+    } else {
+        false
+    };
+    // SAFETY: `hdc` is a valid GDI device context.
+    unsafe { SetTextCharacterExtra(hdc, if actual_matches { extra } else { 0 }) };
+}
+
 /// Measures UTF-16 text on `hdc`, shrinking the selected font proportionally if the text would
 /// exceed VISE's `kMaxLiveCanvasDim = 1024` limit. Returns `(selected_font, prev_font, size)`.
 unsafe fn select_fitted_font(
@@ -316,7 +338,7 @@ unsafe fn select_fitted_font(
     // SAFETY: `hdc` and `font` are valid GDI handles and `utf16` has `len` elements.
     let (prev_font, mut measured) = unsafe {
         let prev = SelectObject(hdc, font);
-        SetTextCharacterExtra(hdc, letter_spacing(size_px, weight, face));
+        apply_letter_spacing(hdc, size_px, weight, face);
         let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
         (prev, ok)
     };
@@ -331,6 +353,7 @@ unsafe fn select_fitted_font(
                 SelectObject(hdc, smaller);
                 DeleteObject(font);
                 font = smaller;
+                apply_letter_spacing(hdc, scaled_px, weight, face);
                 measured = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
             }
         }
@@ -682,7 +705,7 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     // resources are restored/destroyed before returning.
     let ok = unsafe {
         let prev = SelectObject(hdc, font);
-        SetTextCharacterExtra(hdc, letter_spacing(px, weight, font_face(lang, weight)));
+        apply_letter_spacing(hdc, px, weight, font_face(lang, weight));
         let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
         SelectObject(hdc, prev);
         DeleteObject(font);
