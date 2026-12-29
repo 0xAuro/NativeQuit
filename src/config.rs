@@ -59,7 +59,7 @@ native_alert = true",
     ),
     (
         "alert_background",
-        "; Picture behind the full-screen alert: 1 to 6, or 0 for none.\n\
+        "; Picture behind the full-screen alert: 1 to 6.\n\
 alert_background = 2",
     ),
     (
@@ -351,7 +351,7 @@ fn parse_config(text: &str) -> ParsedConfig {
                 cfg.native_alert = b;
             }
         } else if key.eq_ignore_ascii_case("alert_background") {
-            if let Some(n) = v.trim().parse().ok().filter(|n| *n <= 6) {
+            if let Some(n) = v.trim().parse().ok().filter(|n| (1..=6).contains(n)) {
                 cfg.alert_background = n;
             }
         } else if key.eq_ignore_ascii_case("alert_background_random") {
@@ -562,9 +562,10 @@ mod tests {
         assert!(cfg.native_alert);
         assert_eq!(cfg.alert_background, 2);
         assert!(cfg.alert_background_random);
-        let cfg = parse_config("native_alert = false\nalert_background = 0 ; none\n");
+        let cfg = parse_config("native_alert = false\nalert_background = 4 ; custom\n");
         assert!(!cfg.native_alert);
-        assert_eq!(cfg.alert_background, 0);
+        assert_eq!(cfg.alert_background, 4);
+        assert_eq!(parse_config("alert_background = 0").alert_background, 2);
         assert_eq!(parse_config("alert_background = 7").alert_background, 2);
         assert_eq!(parse_config("alert_background = -1").alert_background, 2);
         assert_eq!(parse_config("alert_background = blue").alert_background, 2);
@@ -677,7 +678,7 @@ save_before_quit = false
 ; The panel is used whenever the alert is not available. Set to false to always use the panel.
 native_alert = true
 
-; Picture behind the full-screen alert: 1 to 6, or 0 for none.
+; Picture behind the full-screen alert: 1 to 6.
 alert_background = 2
 
 ; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,

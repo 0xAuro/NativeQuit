@@ -17,7 +17,7 @@ save_before_quit = true
 ; The panel is used whenever the alert is not available. Set to false to always use the panel.
 native_alert = true
 
-; Picture behind the full-screen alert: 1 to 6, or 0 for none.
+; Picture behind the full-screen alert: 1 to 6.
 alert_background = 2
 
 ; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,
