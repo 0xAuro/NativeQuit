@@ -5,6 +5,11 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 pub const ICON_SIZE: u32 = 48;
+/// Room for the black edge around the 48x48 mask.
+const ICON_PAD: u32 = 5;
+const CANVAS_SIZE: u32 = ICON_SIZE + ICON_PAD * 2;
+/// Black edge around a button, in canvas pixels (2.5 px around a 36 px disc in game).
+const ICON_EDGE: f32 = 3.2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -813,6 +818,14 @@ const ICON_SWITCHY: &[u8] = &[
 ];
 
 impl IconId {
+    /// Makes up for the masks drawn 44 px wide instead of 46, so all buttons get the same size.
+    fn size_fix(self) -> f32 {
+        match self {
+            IconId::XboxX | IconId::PsSquare | IconId::SwitchY => 46.0 / 44.0,
+            _ => 1.0,
+        }
+    }
+
     fn rle(self) -> &'static [u8] {
         match self {
             IconId::XboxA => ICON_XBOXA,
@@ -933,6 +946,46 @@ fn decode_rle_rgba(src: &[u8]) -> Vec<u8> {
     rgba
 }
 
+/// The icon as the game draws its own buttons: white, with a black glyph and a black edge.
+fn icon_canvas_rgba(id: IconId) -> Vec<u8> {
+    let mask = decode_rle_rgba(id.rle());
+    let (mask_w, side, pad) = (ICON_SIZE as usize, CANVAS_SIZE as usize, ICON_PAD as usize);
+    let mut rgba = vec![0u8; side * side * 4];
+    for y in 0..mask_w {
+        let from = y * mask_w * 4;
+        let to = ((y + pad) * side + pad) * 4;
+        rgba[to..to + mask_w * 4].copy_from_slice(&mask[from..from + mask_w * 4]);
+    }
+    // Transparent pixels reachable from the corner are outside the button; the others are its glyph.
+    let mut outside = vec![false; side * side];
+    outside[0] = true;
+    let mut todo = vec![0usize];
+    while let Some(i) = todo.pop() {
+        let (x, y) = (i % side, i / side);
+        let near = [
+            (x > 0).then(|| i - 1),
+            (x + 1 < side).then_some(i + 1),
+            (y > 0).then(|| i - side),
+            (y + 1 < side).then_some(i + side),
+        ];
+        for n in near.into_iter().flatten() {
+            if !outside[n] && rgba[n * 4 + 3] < 128 {
+                outside[n] = true;
+                todo.push(n);
+            }
+        }
+    }
+    crate::cjk_text::add_black_edge(&mut rgba, side, side, ICON_EDGE);
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        if !outside[i] {
+            // Inside the button everything is opaque: white face or black glyph.
+            let shade = (u16::from(px[0]) * u16::from(px[3]) / 255) as u8;
+            *px = [shade, shade, shade, 255];
+        }
+    }
+    rgba
+}
+
 unsafe fn acquire_icon_canvas(
     ctx: *mut c_void,
     create_fn: CreateCanvasFn,
@@ -972,13 +1025,13 @@ unsafe fn acquire_icon_canvas(
             }
         }
         // SAFETY: `ctx` and `create_fn` are valid for the active VISE draw callback.
-        let new_id = unsafe { create_fn(ctx, ICON_SIZE, ICON_SIZE) };
+        let new_id = unsafe { create_fn(ctx, CANVAS_SIZE, CANVAS_SIZE) };
         if new_id != 0 {
-            let rgba = decode_rle_rgba(id.rle());
-            // SAFETY: `rgba` contains `ICON_SIZE * ICON_SIZE * 4` bytes and `new_id` was
+            let rgba = icon_canvas_rgba(id);
+            // SAFETY: `rgba` contains `CANVAS_SIZE * CANVAS_SIZE * 4` bytes and `new_id` was
             // allocated on `ctx`.
             let updated =
-                unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), ICON_SIZE * 4) };
+                unsafe { update_fn(ctx, new_id, rgba.as_ptr(), rgba.len(), CANVAS_SIZE * 4) };
             if updated != 0 {
                 guard.ids[idx] = new_id;
                 created_now = true;
@@ -1010,6 +1063,7 @@ unsafe fn acquire_icon_canvas(
     (guard.ids[idx], created_now, guard.failed_attempts[idx] != 0)
 }
 
+/// Draws the icon with its 48x48 mask filling the `size` px square at (`x`, `y`); the edge goes past it.
 pub unsafe fn draw_icon(
     api: CanvasApi,
     id: IconId,
@@ -1034,7 +1088,8 @@ pub unsafe fn draw_icon(
     if cid == 0 {
         return false;
     }
-    let s = size.round();
+    let s = (size * id.size_fix() * CANVAS_SIZE as f32 / ICON_SIZE as f32).round();
+    let (x, y) = (x + (size - s) * 0.5, y + (size - s) * 0.5);
     let [r, g, b, a] = rgba;
     // SAFETY: `ctx`, `api.draw_canvas`, and `cid` are valid for the active VISE draw callback.
     if unsafe { (api.draw_canvas)(ctx, cid, x.round(), y.round(), s, s, r, g, b, a) != 0 } {
@@ -1121,6 +1176,23 @@ mod tests {
     }
 
     #[test]
+    fn icons_get_a_black_glyph_and_a_black_edge() {
+        let side = CANVAS_SIZE as usize;
+        for icon in ALL_ICONS {
+            let rgba = icon_canvas_rgba(icon);
+            let px = rgba.as_chunks::<4>().0;
+            assert_eq!(px[0][3], 0, "{icon:?} corner stays transparent");
+            // First visible pixel from the left on the middle row belongs to the edge.
+            let row = &px[side * (side / 2)..side * (side / 2 + 1)];
+            let first = row.iter().find(|p| p[3] > 200).copied();
+            assert_eq!(first.map(|p| p[0] < 60), Some(true), "{icon:?} edge");
+            let white = px.iter().filter(|p| p[3] == 255 && p[0] > 240).count();
+            let black = px.iter().filter(|p| p[3] == 255 && p[0] < 15).count();
+            assert!(white > 100 && black > 100, "{icon:?} {white} {black}");
+        }
+    }
+
+    #[test]
     fn cache_retries_transient_failures_and_resets_when_context_changes() {
         static NEXT_ID: AtomicU32 = AtomicU32::new(10);
         static FAIL_CREATE: AtomicBool = AtomicBool::new(false);
@@ -1128,7 +1200,7 @@ mod tests {
         static DESTROYED: AtomicU32 = AtomicU32::new(0);
 
         unsafe extern "C" fn mock_create(_: *mut c_void, w: u32, h: u32) -> u32 {
-            assert_eq!((w, h), (ICON_SIZE, ICON_SIZE));
+            assert_eq!((w, h), (CANVAS_SIZE, CANVAS_SIZE));
             if FAIL_CREATE.load(Ordering::Relaxed) {
                 0
             } else {
@@ -1142,8 +1214,8 @@ mod tests {
             len: usize,
             pitch: u32,
         ) -> i32 {
-            assert_eq!(len, (ICON_SIZE * ICON_SIZE * 4) as usize);
-            assert_eq!(pitch, ICON_SIZE * 4);
+            assert_eq!(len, (CANVAS_SIZE * CANVAS_SIZE * 4) as usize);
+            assert_eq!(pitch, CANVAS_SIZE * 4);
             i32::from(!FAIL_UPDATE.load(Ordering::Relaxed))
         }
         unsafe extern "C" fn mock_draw(

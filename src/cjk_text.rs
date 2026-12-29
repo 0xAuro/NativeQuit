@@ -2,7 +2,8 @@
 //! (Chinese, Japanese, Korean). Rasterizes UTF-16 text via Windows `gdi32.dll` using
 //! native system UI fonts (`Microsoft YaHei UI`, `Microsoft JhengHei UI`, `Yu Gothic UI`,
 //! `Malgun Gothic`) into cached VISE ABI 1.10 RGBA8888 canvases so CJK modal labels render
-//! crisply instead of `???????`.
+//! crisply instead of `???????`. The modal's button labels and title use the same path in every
+//! language, with a font close to the game's own button bar.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -35,6 +36,8 @@ const FF_DONTCARE: u32 = 0;
 const FW_NORMAL: i32 = 400;
 const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
+const TA_BASELINE: u32 = 24;
+const GAME_FACE: &str = "Bahnschrift Condensed";
 
 /// Cap live CJK GPU canvases well under VISE's process-wide `kMaxLiveCanvases = 16` limit
 /// so `NativeQuit` coexists cleanly with sibling plugins and VISE Settings.
@@ -44,6 +47,91 @@ const MAX_MEASURE_ENTRIES: usize = 64;
 /// Matches VISE's `kMaxLiveCanvasDim = 1024`.
 pub const MAX_CANVAS_DIM: u32 = 1024;
 const PAD_PX: u32 = 2;
+
+/// Text weight for button labels: narrow bold capitals with a black edge, like the game's own.
+pub const STYLE_PROMPT: i32 = 3;
+/// Text weight for the panel title: the same letters without the edge.
+pub const STYLE_TITLE: i32 = 4;
+/// Height of the capitals in a Windows font, as a share of its size.
+pub const CAP_SHARE: f32 = 0.71;
+/// Width of the black edge, as a share of the font size (2.5 px for 24 px capitals in game).
+const EDGE_SHARE: f32 = 0.074;
+
+/// Game-style text is placed by the middle of its capitals instead of its top.
+pub fn is_game_style(weight: i32) -> bool {
+    matches!(weight, STYLE_PROMPT | STYLE_TITLE)
+}
+
+/// Whether `text` is drawn on a canvas of ours rather than with VISE's built-in font.
+pub fn uses_canvas(text: &str, weight: i32) -> bool {
+    is_game_style(weight) || needs_canvas_text(text)
+}
+
+fn edge_px(size_px: u16, weight: i32) -> f32 {
+    if weight == STYLE_PROMPT {
+        (f32::from(size_px) * EDGE_SHARE).max(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn pad_px(size_px: u16, weight: i32) -> u32 {
+    if weight == STYLE_PROMPT {
+        edge_px(size_px, weight).ceil() as u32 + 1
+    } else {
+        PAD_PX
+    }
+}
+
+/// The game spaces its narrow letters wider than Bahnschrift Condensed does.
+fn letter_spacing(size_px: u16, weight: i32, face: &str) -> i32 {
+    if is_game_style(weight) && face == GAME_FACE {
+        (f32::from(size_px) * 0.07).round() as i32
+    } else {
+        0
+    }
+}
+
+/// Paints a black edge of `radius` pixels around the white coverage stored in `rgba`'s alpha.
+pub fn add_black_edge(rgba: &mut [u8], w: usize, h: usize, radius: f32) {
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 {
+        return;
+    }
+    let cover: Vec<f32> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| f32::from(p[3]) / 255.0)
+        .collect();
+    let reach = radius.ceil() as isize;
+    let mut brush = Vec::new();
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let strength = (radius + 0.5 - (dx as f32).hypot(dy as f32)).clamp(0.0, 1.0);
+            if strength > 0.0 {
+                brush.push((dx, dy, strength));
+            }
+        }
+    }
+    for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as isize, (i / w) as isize);
+        let mut black = 0.0f32;
+        for &(dx, dy, strength) in &brush {
+            let (sx, sy) = (x + dx, y + dy);
+            if sx >= 0 && sy >= 0 && sx < w as isize && sy < h as isize {
+                black = black.max(cover[sy as usize * w + sx as usize] * strength);
+            }
+        }
+        let white = cover[i];
+        let alpha = white + black * (1.0 - white);
+        let shade = if alpha > 0.0 {
+            (255.0 * white / alpha).round() as u8
+        } else {
+            0
+        };
+        *px = [shade, shade, shade, (255.0 * alpha).round() as u8];
+    }
+}
 /// Consecutive canvas creation/update/draw failures before tripping the cooldown circuit breaker.
 const MAX_CREATE_RETRIES: u8 = 4;
 /// Cooldown window after tripping the circuit breaker (prevents per-frame GDI raster storms on
@@ -149,6 +237,8 @@ extern "system" {
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, len: i32, sz: *mut Size) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn SetTextAlign(hdc: *mut c_void, align: u32) -> u32;
+    fn SetTextCharacterExtra(hdc: *mut c_void, extra: i32) -> i32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, len: i32) -> i32;
 }
 
@@ -165,12 +255,13 @@ pub fn needs_canvas_text(text: &str) -> bool {
     })
 }
 
-fn font_face_for_lang(lang: Lang) -> &'static str {
+fn font_face(lang: Lang, weight: i32) -> &'static str {
     match lang {
         Lang::Zh => "Microsoft YaHei UI",
         Lang::ZhTw => "Microsoft JhengHei UI",
         Lang::Ja => "Yu Gothic UI",
         Lang::Ko => "Malgun Gothic",
+        _ if is_game_style(weight) => GAME_FACE,
         _ => "Segoe UI",
     }
 }
@@ -178,7 +269,7 @@ fn font_face_for_lang(lang: Lang) -> &'static str {
 fn gdi_weight(vise_weight: i32) -> i32 {
     match vise_weight {
         1 => FW_SEMIBOLD,
-        2 => FW_BOLD,
+        2 | STYLE_PROMPT | STYLE_TITLE => FW_BOLD,
         _ => FW_NORMAL,
     }
 }
@@ -225,10 +316,11 @@ unsafe fn select_fitted_font(
     // SAFETY: `hdc` and `font` are valid GDI handles and `utf16` has `len` elements.
     let (prev_font, mut measured) = unsafe {
         let prev = SelectObject(hdc, font);
+        SetTextCharacterExtra(hdc, letter_spacing(size_px, weight, face));
         let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
         (prev, ok)
     };
-    let max_text_w = MAX_CANVAS_DIM.saturating_sub(PAD_PX * 2);
+    let max_text_w = MAX_CANVAS_DIM.saturating_sub(pad_px(size_px, weight) * 2);
     if measured != 0 && sz.cx > 0 && (sz.cx as u32) > max_text_w && size_px > 8 {
         let scaled_px = ((f32::from(size_px) * (max_text_w as f32 / sz.cx as f32)).floor() as u16)
             .clamp(8, size_px.saturating_sub(1).max(8));
@@ -252,6 +344,15 @@ unsafe fn select_fitted_font(
         return None;
     }
     Some((font, prev_font, sz))
+}
+
+/// Game-style text hangs from a baseline one font size below the top edge, whatever the font.
+fn text_height(size_px: u16, weight: i32, cell_h: u32) -> u32 {
+    if is_game_style(weight) {
+        (f32::from(size_px) * 1.32).ceil() as u32
+    } else {
+        cell_h
+    }
 }
 
 /// Rasterizes `text` into a tightly fitted RGBA8888 white-with-alpha pixel buffer.
@@ -281,10 +382,10 @@ pub fn rasterize_text_rgba(
         return None;
     };
 
-    let w = (sz.cx as u32)
-        .saturating_add(PAD_PX * 2)
-        .min(MAX_CANVAS_DIM);
-    let h = (sz.cy as u32).saturating_add(PAD_PX * 2).min(512);
+    let pad = pad_px(size_px, weight);
+    let w = (sz.cx as u32).saturating_add(pad * 2).min(MAX_CANVAS_DIM);
+    let text_h = text_height(size_px, weight, sz.cy as u32);
+    let h = text_h.saturating_add(pad * 2).min(512);
     let bmi = BitmapInfo {
         header: BitmapInfoHeader {
             bi_size: size_of::<BitmapInfoHeader>() as u32,
@@ -338,12 +439,17 @@ pub fn rasterize_text_rgba(
     let byte_len = pixel_count * 4;
     // SAFETY: `bits_nn` points to the live `w * h * 4` byte DIB section owned by `bmp` until
     // `DeleteObject(bmp)` is called at the end of this block.
-    let rgba = unsafe {
+    let mut rgba = unsafe {
         let prev_bmp = SelectObject(hdc, bmp);
         std::slice::from_raw_parts_mut(bits_nn.as_ptr(), byte_len).fill(0);
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, 0x00FF_FFFF);
-        TextOutW(hdc, PAD_PX as i32, PAD_PX as i32, utf16.as_ptr(), len);
+        let mut text_y = pad as i32;
+        if is_game_style(weight) {
+            SetTextAlign(hdc, TA_BASELINE);
+            text_y += i32::from(size_px);
+        }
+        TextOutW(hdc, pad as i32, text_y, utf16.as_ptr(), len);
 
         let src = std::slice::from_raw_parts(bits_nn.as_ptr(), byte_len);
         let mut out = vec![0u8; byte_len];
@@ -363,7 +469,29 @@ pub fn rasterize_text_rgba(
         out
     };
 
+    if weight == STYLE_PROMPT {
+        add_black_edge(&mut rgba, w as usize, h as usize, edge_px(size_px, weight));
+    }
     Some((w, h, rgba))
+}
+
+/// Top-left corner of a `w` px wide text canvas for `paint`.
+fn canvas_origin(paint: &TextPaint, px: u16, w: f32) -> (f32, f32) {
+    let game_style = is_game_style(paint.weight);
+    let pad = pad_px(px, paint.weight) as f32;
+    // Game-style widths leave out the padding, so the letters themselves touch `paint.x`.
+    let side = if game_style { pad } else { 0.0 };
+    let x = match paint.align {
+        1 => paint.x - w * 0.5,
+        2 => paint.x - w + side,
+        _ => paint.x - side,
+    };
+    let y = if game_style {
+        paint.y - pad - f32::from(px) * (1.0 - CAP_SHARE * 0.5)
+    } else {
+        paint.y - pad
+    };
+    (x.round(), y.round())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -447,11 +575,13 @@ unsafe fn release_canvases_only(draw_ctx: *mut c_void, destroy_canvas: Option<De
     }
 }
 
+/// `immediate` skips the retries. Button labels need it: they sit next to each other, so they all
+/// have to fall back to VISE's font together, with the widths measured in that font.
 unsafe fn record_canvas_failure(
     draw_ctx: *mut c_void,
     destroy_canvas: Option<DestroyCanvasFn>,
     now_ms: u64,
-    freshly_created_draw_fail: bool,
+    immediate: bool,
     reason: &str,
 ) {
     let attempts = FAILED_ATTEMPTS
@@ -459,10 +589,10 @@ unsafe fn record_canvas_failure(
         .saturating_add(1);
     if !FAILURE_LOGGED.swap(true, Ordering::AcqRel) {
         crate::log::line_nonblocking(&format!(
-            "NativeQuit: CJK canvas {reason} (attempts={attempts}, immediate={freshly_created_draw_fail})"
+            "NativeQuit: CJK canvas {reason} (attempts={attempts}, immediate={immediate})"
         ));
     }
-    if freshly_created_draw_fail || attempts >= MAX_CREATE_RETRIES {
+    if immediate || attempts >= MAX_CREATE_RETRIES {
         COOLDOWN_UNTIL_MS.store(
             now_ms.saturating_add(BREAKER_COOLDOWN_MS),
             Ordering::Release,
@@ -514,7 +644,12 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
                 && e.key.lang == lang.index()
                 && e.key.text == text
         }) {
-            return (hit.w as f32, hit.h as f32);
+            let side = if is_game_style(weight) {
+                pad_px(px, weight) * 2
+            } else {
+                0
+            };
+            return (hit.w.saturating_sub(side) as f32, hit.h as f32);
         }
     }
     if let Ok(mcache) = MEASURE_CACHE.lock() {
@@ -536,7 +671,7 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     if hdc.is_null() {
         return (0.0, size_px);
     }
-    let font = make_font(px, weight, font_face_for_lang(lang));
+    let font = make_font(px, weight, font_face(lang, weight));
     if font.is_null() {
         // SAFETY: `hdc` was created above and has no selected custom GDI objects.
         unsafe { DeleteDC(hdc) };
@@ -547,6 +682,7 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     // resources are restored/destroyed before returning.
     let ok = unsafe {
         let prev = SelectObject(hdc, font);
+        SetTextCharacterExtra(hdc, letter_spacing(px, weight, font_face(lang, weight)));
         let ok = GetTextExtentPoint32W(hdc, utf16.as_ptr(), len, &raw mut sz);
         SelectObject(hdc, prev);
         DeleteObject(font);
@@ -555,7 +691,7 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     };
     if ok != 0 && sz.cx > 0 && sz.cy > 0 {
         let res = (
-            (sz.cx as u32 + PAD_PX * 2) as f32,
+            (sz.cx as u32 + if is_game_style(weight) { 0 } else { PAD_PX * 2 }) as f32,
             (sz.cy as u32 + PAD_PX * 2) as f32,
         );
         if let Ok(mut mcache) = MEASURE_CACHE.lock() {
@@ -609,7 +745,7 @@ unsafe fn acquire_dynamic_canvas(
     if slot.canvas_id != 0 && slot.key.as_ref() == Some(&key) {
         return Some((slot.canvas_id, slot.w, slot.h, false));
     }
-    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))?;
+    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face(lang, weight))?;
     let mut cid = slot.canvas_id;
     let mut created_now = false;
     if cid != 0 && (slot.w != w || slot.h != h) {
@@ -693,12 +829,7 @@ pub unsafe fn draw_dynamic_text(api: CanvasApi, text: &str, paint: TextPaint, no
 
     let wf = w as f32;
     let hf = h as f32;
-    let draw_x = match paint.align {
-        1 => (paint.x - wf * 0.5).round(),
-        2 => (paint.x - wf).round(),
-        _ => paint.x.round(),
-    };
-    let draw_y = (paint.y - PAD_PX as f32).round();
+    let (draw_x, draw_y) = canvas_origin(&paint, px, wf);
     // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
     let drawn =
         unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
@@ -767,7 +898,7 @@ unsafe fn acquire_cached_canvas(
     if let Some((id, w, h)) = cached {
         return Some((id, w, h, false));
     }
-    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face_for_lang(lang))?;
+    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face(lang, weight))?;
     // SAFETY: `draw_ctx` and `create_canvas` are valid for the active VISE draw callback.
     let id = unsafe { create_canvas(draw_ctx, w, h) };
     if id == 0 {
@@ -777,7 +908,7 @@ unsafe fn acquire_cached_canvas(
                 draw_ctx,
                 destroy_canvas,
                 now_ms,
-                false,
+                is_game_style(weight),
                 "create_canvas returned 0",
             );
         }
@@ -796,7 +927,7 @@ unsafe fn acquire_cached_canvas(
                 draw_ctx,
                 destroy_canvas,
                 now_ms,
-                false,
+                is_game_style(weight),
                 "update_canvas returned 0",
             );
         }
@@ -859,12 +990,7 @@ pub unsafe fn draw_text(api: CanvasApi, text: &str, paint: TextPaint, now_ms: u6
 
     let wf = w as f32;
     let hf = h as f32;
-    let draw_x = match paint.align {
-        1 => (paint.x - wf * 0.5).round(),
-        2 => (paint.x - wf).round(),
-        _ => paint.x.round(),
-    };
-    let draw_y = (paint.y - PAD_PX as f32).round();
+    let (draw_x, draw_y) = canvas_origin(&paint, px, wf);
     // SAFETY: `draw_ctx`, `draw_canvas`, and `canvas_id` are valid for the active draw callback.
     let drawn =
         unsafe { draw_canvas(draw_ctx, canvas_id, draw_x, draw_y, wf, hf, r, g, b, a) != 0 };
@@ -938,6 +1064,90 @@ mod tests {
             lit_pixels > 50,
             "expected rendered Traditional Chinese glyphs, got {lit_pixels} lit pixels"
         );
+    }
+
+    #[test]
+    fn button_labels_are_white_letters_with_a_black_edge_placed_by_their_middle() {
+        for (text, face) in [("QUITTER", GAME_FACE), ("保存", "Microsoft YaHei UI")] {
+            let px = 34;
+            let (w, h, rgba) =
+                rasterize_text_rgba(text, px, STYLE_PROMPT, face).expect("rasterize label");
+            let row = |y: u32| {
+                rgba[(y * w * 4) as usize..((y + 1) * w * 4) as usize]
+                    .as_chunks::<4>()
+                    .0
+            };
+            let lit: Vec<u32> = (0..h)
+                .filter(|&y| row(y).iter().any(|p| p[3] > 200 && p[0] > 200))
+                .collect();
+            let (top, bottom) = (lit[0], lit[lit.len() - 1]);
+            assert!(
+                row(top - 1).iter().any(|p| p[3] > 100 && p[0] < 100),
+                "{text} edge"
+            );
+            assert!(row(0).iter().all(|p| p[3] == 0), "{text} not clipped");
+            assert!(row(h - 1).iter().all(|p| p[3] == 0), "{text} not clipped");
+            let paint = TextPaint {
+                x: 500.0,
+                y: 100.0,
+                size_px: f32::from(px),
+                weight: STYLE_PROMPT,
+                rgba: [1.0; 4],
+                align: 2,
+            };
+            let (_, y) = canvas_origin(&paint, px, w as f32);
+            let middle = y + (top + bottom + 1) as f32 * 0.5;
+            assert!((middle - 100.0).abs() <= 3.0, "{text} middle at {middle}");
+        }
+    }
+
+    #[test]
+    fn a_label_without_canvas_sends_all_labels_to_the_host_font() {
+        unsafe extern "C" fn no_canvas(_: *mut c_void, _: u32, _: u32) -> u32 {
+            0
+        }
+        unsafe extern "C" fn update(_: *mut c_void, _: u32, _: *const u8, _: usize, _: u32) -> i32 {
+            1
+        }
+        unsafe extern "C" fn draw(
+            _: *mut c_void,
+            _: u32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+            _: f32,
+        ) -> i32 {
+            1
+        }
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        let ctx = 0xBEEFusize as *mut c_void;
+        let api = CanvasApi {
+            ctx,
+            create_canvas: no_canvas,
+            update_canvas: update,
+            draw_canvas: draw,
+            destroy_canvas: None,
+        };
+        let paint = TextPaint {
+            x: 0.0,
+            y: 50.0,
+            size_px: 25.0,
+            weight: STYLE_PROMPT,
+            rgba: [1.0; 4],
+            align: 2,
+        };
+        assert!(canvas_available(ctx, 1_000));
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(!unsafe { draw_text(api, "CANCEL", paint, 1_000) });
+        assert!(!canvas_available(ctx, 1_001));
+        reset();
     }
 
     #[test]
