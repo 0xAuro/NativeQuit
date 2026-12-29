@@ -456,6 +456,9 @@ pub fn warn_outdated_vise_enabled() -> bool {
 /// If the file is temporarily locked by an editor mid-save, keeps the previous
 /// mtime and active values so the next tick retries cleanly.
 fn refresh_if_changed() {
+    if INI_SAVE_DIRTY.load(Ordering::Acquire) {
+        return;
+    }
     if let Ok(mut guard) = WATCH.lock() {
         if let Some(watch) = guard.as_mut() {
             let Some(mtime) = file_mtime(&watch.path) else {
@@ -463,6 +466,7 @@ fn refresh_if_changed() {
             };
             if watch.mtime != Some(mtime) && load_file(&watch.path) {
                 watch.mtime = Some(mtime);
+                crate::log::line("NativeQuit: reloaded NativeQuit.ini");
             }
         }
     }
@@ -536,7 +540,7 @@ pub(crate) fn apply_live_in_memory(next: LiveConfigSnapshot) {
     SKIP_CONFIRMATION.store(next.skip_confirmation, Ordering::Relaxed);
     SAVE_BEFORE_QUIT.store(next.save_before_quit, Ordering::Relaxed);
     NATIVE_ALERT.store(next.native_alert, Ordering::Relaxed);
-    ALERT_BACKGROUND.store(next.alert_background.min(6), Ordering::Relaxed);
+    ALERT_BACKGROUND.store(next.alert_background.clamp(1, 6), Ordering::Relaxed);
     ALERT_BACKGROUND_RANDOM.store(next.alert_background_random, Ordering::Relaxed);
     crate::lang::set_pinned(next.language);
     INI_SAVE_DIRTY.store(true, Ordering::Release);
@@ -558,7 +562,7 @@ pub(crate) fn update_ini_values(existing: &str, cfg: LiveConfigSnapshot) -> Stri
     let has_bom = base.starts_with('\u{FEFF}');
     let body = base.trim_start_matches('\u{FEFF}');
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let bg_str = cfg.alert_background.min(6).to_string();
+    let bg_str = cfg.alert_background.clamp(1, 6).to_string();
     let lang_str = cfg.language.map_or("auto", Lang::code);
 
     let mut out = String::with_capacity(base.len() + 64);

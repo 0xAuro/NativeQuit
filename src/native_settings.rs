@@ -709,6 +709,7 @@ pub(crate) fn is_available() -> bool {
 
 /// Opens the native VISE Settings Page for `NativeQuit`, syncing live config values first.
 pub(crate) fn try_open_from_live_config() -> bool {
+    config::reload_if_changed();
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
     let snap = config::snapshot();
     if guard.handles.is_none() {

@@ -821,6 +821,8 @@ static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
 static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_INI_POLL_MS: AtomicU64 = AtomicU64::new(0);
+const INI_POLL_INTERVAL_MS: u64 = 500;
 /// When the host last drew our HUD callback. A host can accept the registration and still
 /// never draw it (VISE with `frame_gen_compat = safe` keeps its overlay off).
 static LAST_HUD_MS: AtomicU64 = AtomicU64::new(0);
@@ -1929,6 +1931,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
             return 1;
         }
     }
+    config::reload_if_changed();
     let (skip_confirmation, saves) = config::modal_open_flags();
     let (native, background, random_background) = config::native_alert_flags();
     let background = if native && random_background {
@@ -4333,6 +4336,11 @@ unsafe extern "C" fn on_tick(_user: *mut c_void, dt: f64) {
     LAST_TICK_MS.store(now, Ordering::Relaxed);
     crate::native_settings::on_tick_resumed();
     config::flush_pending_save();
+    let last_ini = LAST_INI_POLL_MS.load(Ordering::Relaxed);
+    if last_ini == 0 || now.saturating_sub(last_ini) >= INI_POLL_INTERVAL_MS {
+        LAST_INI_POLL_MS.store(now, Ordering::Relaxed);
+        config::reload_if_changed();
+    }
     native_alert::drain_pending_close_on_title_thread();
     maybe_sync_target_image();
     tick_save_flow();
@@ -4609,6 +4617,7 @@ fn reset_session_state(join_bg: bool) {
     CJK_FONT_PREWARMED_LANG.store(u8::MAX, Ordering::Release);
     TICK_COUNT.store(0, Ordering::Release);
     LAST_TICK_MS.store(0, Ordering::Release);
+    LAST_INI_POLL_MS.store(0, Ordering::Release);
     LAST_HUD_MS.store(0, Ordering::Release);
     SAVE_PENDING_RELEASE_MS.store(0, Ordering::Release);
     *SAVE_FAILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
