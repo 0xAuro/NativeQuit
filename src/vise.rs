@@ -84,6 +84,9 @@ const VISE_PAUSE_ICON_GAME: u32 = 1;
 const VISE_PAUSE_ICON_QUIT: u32 = 6;
 /// Pause Menu entry flag requesting a top-level row instead of the VISE Plugins list.
 const VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL: u32 = 1 << 0;
+/// Pause Menu entry flag forcing placement strictly inside the nested VISE Plugins list.
+/// Rejected with `VISE_ERR_INVALID_ARG` on older VISE builds that lack bundled-entry support.
+const VISE_PAUSE_ENTRY_FLAG_BUNDLED: u32 = 1 << 1;
 
 const VISE_SHOW_HINT_HASH: u64 = 0x5649_5345_484E_5431;
 const UPDATE_HINT_SECONDS: f32 = 15.0;
@@ -818,6 +821,11 @@ static MODAL_VISIBLE: AtomicBool = AtomicBool::new(false);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static TARGET_IMAGE_RESOLVED: AtomicBool = AtomicBool::new(false);
 static PAUSE_ENTRY_DONE: AtomicBool = AtomicBool::new(false);
+static SETTINGS_ENTRY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn settings_entry_registered() -> bool {
+    SETTINGS_ENTRY_REGISTERED.load(Ordering::Acquire)
+}
 static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -3948,7 +3956,7 @@ fn register_settings_entry_if_supported(
     }
     let desc = VisePauseEntryDesc {
         size: size_of::<VisePauseEntryDesc>() as u32,
-        flags: 0,
+        flags: VISE_PAUSE_ENTRY_FLAG_BUNDLED,
         label: static_view("Native Quit"),
         on_select: on_settings_select,
         on_command: None,
@@ -3965,16 +3973,20 @@ fn register_settings_entry_if_supported(
     let st = unsafe { reg_pause((*host_ptr_raw).ctx, &raw const desc, &raw mut handle) };
     if st == VISE_OK {
         session.settings_entry = Some(handle);
+        SETTINGS_ENTRY_REGISTERED.store(true, Ordering::Release);
         emit_log(
             Some(session.host),
             VISE_LOG_INFO,
-            "NativeQuit: registered Plugins Settings entry (\"Native Quit\")",
+            "NativeQuit: registered VISE Plugins Settings entry (\"Native Quit\")",
         );
     } else {
+        SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
         emit_log(
             Some(session.host),
-            VISE_LOG_WARN,
-            &format!("NativeQuit: settings entry registration returned {st}"),
+            VISE_LOG_INFO,
+            &format!(
+                "NativeQuit: skipping VISE Plugins Settings entry (host returned {st}; requires VISE_PAUSE_ENTRY_FLAG_BUNDLED)"
+            ),
         );
     }
 }
@@ -4028,6 +4040,7 @@ fn sync_pause_entry_label() {
         // Without clearing this, the registration below would be skipped as
         // "already done" and the entry would simply vanish from the Pause Menu.
         PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+        SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
         REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
         true
     };
@@ -4589,6 +4602,7 @@ fn reset_session_state(join_bg: bool) {
     MODAL_CONFIRMING_UNSAVED.store(false, Ordering::Release);
     MODAL_RESTORE_ALERT_ON_CLOSE.store(false, Ordering::Release);
     PAUSE_ENTRY_DONE.store(false, Ordering::Release);
+    SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
     close_closing_event();
     *MODAL_ANIM.lock().unwrap_or_else(PoisonError::into_inner) = ModalAnim::Hidden;
     *SAVE_FLOW.lock().unwrap_or_else(PoisonError::into_inner) = SaveFlow::new();

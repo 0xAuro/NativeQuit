@@ -46,11 +46,12 @@ fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
 
 fn alert_background_random_text() -> (&'static str, &'static str, &'static str) {
     let t = crate::lang::strings();
-    (
-        t.feature_alert_title,
-        t.feature_random_bg_line1,
-        t.feature_random_bg_line2,
-    )
+    let line2 = if crate::vise::settings_entry_registered() {
+        t.feature_random_bg_line2
+    } else {
+        t.feature_random_bg_ini_line2
+    };
+    (t.feature_alert_title, t.feature_random_bg_line1, line2)
 }
 
 /// Ordered registry of one-time feature announcements. Unseen applicable entries are queued
