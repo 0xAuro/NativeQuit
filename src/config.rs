@@ -14,7 +14,7 @@ static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
 static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
 static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
 static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
-static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(false);
+static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(true);
 static LAST_RANDOM_BACKGROUND: AtomicU8 = AtomicU8::new(0);
 static RANDOM_BG_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The picture behind most of the game's own alerts.
@@ -65,8 +65,8 @@ alert_background = 2",
     (
         "alert_background_random",
         "; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,\n\
-; ignoring alert_background. Set to true to randomize.\n\
-alert_background_random = false",
+; ignoring alert_background. Set to false to pin a static alert_background instead.\n\
+alert_background_random = true",
     ),
     (
         "language",
@@ -321,7 +321,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         save_before_quit: true,
         native_alert: true,
         alert_background: DEFAULT_ALERT_BACKGROUND,
-        alert_background_random: false,
+        alert_background_random: true,
         language: None,
     };
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
@@ -496,6 +496,11 @@ pub fn native_alert_flags() -> (bool, u8, bool) {
     )
 }
 
+/// Returns `true` when randomized full-screen exit alert backgrounds are active.
+pub fn alert_background_random_enabled() -> bool {
+    NATIVE_ALERT.load(Ordering::Relaxed) && ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed)
+}
+
 /// Pure: deterministically maps any `seed` to an alert background picture in `1..=6`,
 /// never repeating `last` when `last` is already a valid picture (`1..=6`).
 /// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all pictures.
@@ -556,15 +561,15 @@ mod tests {
         let cfg = parse_config("");
         assert!(cfg.native_alert);
         assert_eq!(cfg.alert_background, 2);
-        assert!(!cfg.alert_background_random);
+        assert!(cfg.alert_background_random);
         let cfg = parse_config("native_alert = false\nalert_background = 0 ; none\n");
         assert!(!cfg.native_alert);
         assert_eq!(cfg.alert_background, 0);
         assert_eq!(parse_config("alert_background = 7").alert_background, 2);
         assert_eq!(parse_config("alert_background = -1").alert_background, 2);
         assert_eq!(parse_config("alert_background = blue").alert_background, 2);
-        assert!(parse_config("alert_background_random = true").alert_background_random);
-        assert!(!parse_config("alert_background_random = maybe").alert_background_random);
+        assert!(!parse_config("alert_background_random = false").alert_background_random);
+        assert!(parse_config("alert_background_random = maybe").alert_background_random);
     }
 
     #[test]
@@ -578,7 +583,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
-                alert_background_random: false,
+                alert_background_random: true,
                 language: None,
             }
         );
@@ -591,7 +596,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
-                alert_background_random: false,
+                alert_background_random: true,
                 language: None,
             }
         );
@@ -606,7 +611,7 @@ mod tests {
                 save_before_quit: true,
                 native_alert: true,
                 alert_background: 2,
-                alert_background_random: false,
+                alert_background_random: true,
                 language: None,
             }
         );
@@ -633,7 +638,7 @@ mod tests {
         let pos_warn = updated.find("warn_outdated_vise = true").unwrap();
         let pos_skip = updated.find("skip_confirmation = true").unwrap();
         let pos_save = updated.find("save_before_quit = true").unwrap();
-        let pos_bg_random = updated.find("alert_background_random = false").unwrap();
+        let pos_bg_random = updated.find("alert_background_random = true").unwrap();
         let pos_lang = updated.find("language = auto").unwrap();
         assert!(updated.starts_with("; custom comment\ncheck_updates = false\n"));
         assert!(
@@ -676,8 +681,8 @@ native_alert = true
 alert_background = 2
 
 ; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,
-; ignoring alert_background. Set to true to randomize.
-alert_background_random = false
+; ignoring alert_background. Set to false to pin a static alert_background instead.
+alert_background_random = true
 
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; \"auto\" follows the game's own language setting; or pin one of:
@@ -724,7 +729,7 @@ language = en
         assert!(cfg.warn_outdated_vise);
         assert!(!cfg.skip_confirmation);
         assert!(cfg.save_before_quit);
-        assert!(!cfg.alert_background_random);
+        assert!(cfg.alert_background_random);
         assert_eq!(cfg.language, None);
     }
 
@@ -822,7 +827,7 @@ language = en
                 save_before_quit: false,
                 native_alert: true,
                 alert_background: 2,
-                alert_background_random: false,
+                alert_background_random: true,
                 language: None,
             }
         );

@@ -33,6 +33,7 @@ pub struct FeatureAnnouncement {
 }
 
 pub const FEATURE_SAVE_BEFORE_QUIT: &str = "save_before_quit";
+pub const FEATURE_ALERT_BACKGROUND_RANDOM: &str = "alert_background_random";
 
 fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
     let t = crate::lang::strings();
@@ -43,14 +44,31 @@ fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
     )
 }
 
+fn alert_background_random_text() -> (&'static str, &'static str, &'static str) {
+    let t = crate::lang::strings();
+    (
+        t.feature_alert_title,
+        t.feature_random_bg_line1,
+        t.feature_random_bg_line2,
+    )
+}
+
 /// Ordered registry of one-time feature announcements. Unseen applicable entries are queued
 /// FIFO on startup and shown one at a time.
-pub const FEATURES: &[FeatureAnnouncement] = &[FeatureAnnouncement {
-    id: FEATURE_SAVE_BEFORE_QUIT,
-    bypass_fresh_baseline: false,
-    is_applicable: crate::config::save_before_quit_enabled,
-    resolve_text: save_before_quit_text,
-}];
+pub const FEATURES: &[FeatureAnnouncement] = &[
+    FeatureAnnouncement {
+        id: FEATURE_SAVE_BEFORE_QUIT,
+        bypass_fresh_baseline: false,
+        is_applicable: crate::config::save_before_quit_enabled,
+        resolve_text: save_before_quit_text,
+    },
+    FeatureAnnouncement {
+        id: FEATURE_ALERT_BACKGROUND_RANDOM,
+        bypass_fresh_baseline: false,
+        is_applicable: crate::config::alert_background_random_enabled,
+        resolve_text: alert_background_random_text,
+    },
+];
 
 struct PendingQueue {
     path: PathBuf,
@@ -455,16 +473,22 @@ mod tests {
             "fresh install should silently seed save_before_quit instead of showing a toast"
         );
         assert!(is_seen(&fresh_path, FEATURE_SAVE_BEFORE_QUIT));
+        assert!(is_seen(&fresh_path, FEATURE_ALERT_BACKGROUND_RANDOM));
         let _ = fs::remove_dir_all(&fresh_root);
 
         let upgrade_root = temp_dir("prod_upgrade");
         let upgrade_path = state_path(&upgrade_root);
         ensure_state_file_exists(&upgrade_path);
         let upgrade_queue = prepare_queue(&upgrade_path, FEATURES);
+        let ids: Vec<&str> = upgrade_queue.iter().map(|f| f.id).collect();
+        let mut expected = Vec::new();
         if crate::config::save_before_quit_enabled() {
-            let ids: Vec<&str> = upgrade_queue.iter().map(|f| f.id).collect();
-            assert_eq!(ids, vec![FEATURE_SAVE_BEFORE_QUIT]);
+            expected.push(FEATURE_SAVE_BEFORE_QUIT);
         }
+        if crate::config::alert_background_random_enabled() {
+            expected.push(FEATURE_ALERT_BACKGROUND_RANDOM);
+        }
+        assert_eq!(ids, expected);
         let _ = fs::remove_dir_all(&upgrade_root);
     }
 }
