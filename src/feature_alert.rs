@@ -37,11 +37,12 @@ pub const FEATURE_ALERT_BACKGROUND_RANDOM: &str = "alert_background_random";
 
 fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
     let t = crate::lang::strings();
-    (
-        t.feature_alert_title,
-        t.feature_save_line1,
-        t.feature_save_line2,
-    )
+    let line2 = if crate::vise::settings_entry_registered() {
+        t.feature_save_line2
+    } else {
+        t.feature_save_ini_line2
+    };
+    (t.feature_alert_title, t.feature_save_line1, line2)
 }
 
 fn alert_background_random_text() -> (&'static str, &'static str, &'static str) {
