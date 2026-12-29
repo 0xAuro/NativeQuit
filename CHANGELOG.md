@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/0xAuro/NativeQuit/compare/v0.5.1...v0.6.0) (2026-12-29)
+
+
+### Features
+
+* add a Native Quit settings page under VISE Plugins in the Pause Menu (pending an upcoming VISE update to appear; for now, configure options in NativeQuit.ini, which now hot-reloads automatically) ([1fb8498](https://github.com/0xAuro/NativeQuit/commit/1fb84987a6752436311eea9c7ef26d721ead3d1f))
+* randomize the full-screen quit alert background across all six pictures by default without repeating the last one (set alert_background_random = false in NativeQuit.ini to pin a static background) ([efecc97](https://github.com/0xAuro/NativeQuit/commit/efecc97ab2207875e3a851bcd46e303f5ef6f1e4))
+* the buttons on the exit screen and its confirmation now look like the game's own ([78c2c10](https://github.com/0xAuro/NativeQuit/commit/78c2c1032c8fc4fec5b43c007ca3e0609a090c2e))
+
+
+### Bug Fixes
+
+* add full Traditional Chinese (zh-tw) translation and Microsoft JhengHei UI font support so Pause Menu, quit confirmation, and alerts render cleanly instead of garbled Simplified characters ([6595abc](https://github.com/0xAuro/NativeQuit/commit/6595abceaca276e452e67a95ecb7d5d540778778))
+* disallow alert_background = 0 in NativeQuit.ini so the full-screen exit alert never shows a blank white background (out-of-range values fall back to 2) ([1b6a019](https://github.com/0xAuro/NativeQuit/commit/1b6a019316319d0f7a36e0c4d261d57885e8ca5a))
+* point the Save and Quit feature alert to VISE Plugins -&gt; Native Quit when the in-game settings page is available, falling back to NativeQuit.ini instructions on older VISE versions ([fb9cdad](https://github.com/0xAuro/NativeQuit/commit/fb9cdade14d4681d7b31b6646c36b264a39ef6b6))
+
 ## [0.5.1](https://github.com/0xAuro/NativeQuit/compare/v0.5.0...v0.5.1) (2026-12-28)
 
 
