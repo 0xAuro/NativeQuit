@@ -1077,7 +1077,8 @@ mod tests {
 
     #[test]
     fn rasterizes_traditional_chinese_text_with_jhenghei() {
-        assert_eq!(font_face_for_lang(Lang::ZhTw), "Microsoft JhengHei UI");
+        assert_eq!(font_face(Lang::ZhTw, 1), "Microsoft JhengHei UI");
+        assert_eq!(font_face(Lang::ZhTw, STYLE_PROMPT), "Microsoft JhengHei UI");
         let (w, h, rgba) = rasterize_text_rgba("儲存並結束", 28, 1, "Microsoft JhengHei UI")
             .expect("rasterize zh-tw");
         assert!(w > 20 && h >= 20);
