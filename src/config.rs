@@ -4,7 +4,7 @@
 use crate::lang::Lang;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,8 @@ static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
 static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
 static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
 static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(false);
+static LAST_RANDOM_BACKGROUND: AtomicU8 = AtomicU8::new(0);
+static RANDOM_BG_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// The picture behind most of the game's own alerts.
 const DEFAULT_ALERT_BACKGROUND: u8 = 2;
 
@@ -494,22 +496,47 @@ pub fn native_alert_flags() -> (bool, u8, bool) {
     )
 }
 
-/// Pure: deterministically maps any `seed` to an alert background picture in `1..=6`.
-/// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all six.
-fn mix_seed_to_background(seed: u64) -> u8 {
+/// Pure: deterministically maps any `seed` to an alert background picture in `1..=6`,
+/// never repeating `last` when `last` is already a valid picture (`1..=6`).
+/// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all pictures.
+fn mix_seed_to_background(seed: u64, last: u8) -> u8 {
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    1 + (z % 6) as u8
+    if (1..=6).contains(&last) {
+        let pick = 1 + (z % 5) as u8;
+        if pick >= last {
+            pick + 1
+        } else {
+            pick
+        }
+    } else {
+        1 + (z % 6) as u8
+    }
 }
 
-/// Picks a uniformly random alert background picture (`1..=6`), seeded from the current clock.
+/// Picks a uniformly random alert background picture (`1..=6`), seeded from the current clock
+/// and a monotonic counter, guaranteeing consecutive opens never repeat the same picture.
 pub fn random_alert_background() -> u8 {
-    let seed = SystemTime::now()
+    let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    mix_seed_to_background(seed)
+    let step = RANDOM_BG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let seed = clock ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut last = LAST_RANDOM_BACKGROUND.load(Ordering::Relaxed);
+    loop {
+        let next = mix_seed_to_background(seed, last);
+        match LAST_RANDOM_BACKGROUND.compare_exchange_weak(
+            last,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => last = observed,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -702,31 +729,53 @@ language = en
     }
 
     #[test]
-    fn random_background_covers_every_picture_and_stays_deterministic() {
+    fn random_background_covers_every_picture_and_never_repeats_last() {
         use super::{mix_seed_to_background, random_alert_background};
 
         for seed in [0, 1, 7, 12_345, u64::MAX] {
-            let bg = mix_seed_to_background(seed);
+            let bg = mix_seed_to_background(seed, 0);
             assert!(
                 (1..=6).contains(&bg),
                 "seed {seed} produced out-of-range {bg}"
             );
         }
         assert_eq!(
-            mix_seed_to_background(42),
-            mix_seed_to_background(42),
+            mix_seed_to_background(42, 0),
+            mix_seed_to_background(42, 0),
             "same seed maps to the same picture"
-        );
-        assert!(
-            (1..=6).contains(&random_alert_background()),
-            "clock-seeded pick stays within the picture range"
         );
         let mut seen = [false; 7];
         for seed in 0..6_000u64 {
-            seen[mix_seed_to_background(seed) as usize] = true;
+            seen[mix_seed_to_background(seed, 0) as usize] = true;
         }
         for (picture, selected) in seen.iter().enumerate().skip(1) {
             assert!(*selected, "picture {picture} never selected");
+        }
+        for last in 1..=6u8 {
+            let mut seen_other = [false; 7];
+            for seed in 0..5_000u64 {
+                let next = mix_seed_to_background(seed, last);
+                assert!(
+                    (1..=6).contains(&next) && next != last,
+                    "seed {seed} repeated last={last} or went out of range ({next})"
+                );
+                seen_other[next as usize] = true;
+            }
+            for picture in 1..=6u8 {
+                assert_eq!(
+                    seen_other[picture as usize],
+                    picture != last,
+                    "picture {picture} coverage wrong for last={last}"
+                );
+            }
+        }
+        let mut prev = random_alert_background();
+        assert!((1..=6).contains(&prev));
+        for _ in 0..50 {
+            let next = random_alert_background();
+            assert!((1..=6).contains(&next));
+            assert_ne!(next, prev, "consecutive opens must not repeat background");
+            prev = next;
         }
     }
 

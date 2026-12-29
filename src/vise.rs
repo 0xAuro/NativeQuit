@@ -1930,7 +1930,7 @@ unsafe extern "C" fn on_pause_select(_user: *mut c_void, _entry: ViseHandle) -> 
     }
     let (skip_confirmation, saves) = config::modal_open_flags();
     let (native, background, random_background) = config::native_alert_flags();
-    let background = if random_background {
+    let background = if native && random_background {
         config::random_alert_background()
     } else {
         background
