@@ -4320,6 +4320,14 @@ fn try_sync_target_image_from_host(
     let status = unsafe { target_image((*host).ctx, &raw mut info) };
     if status == VISE_OK && info.base_address != 0 {
         crate::game_input::set_target_image_base(info.base_address);
+        let build = if !info.build.data.is_null() && info.build.len > 0 {
+            // SAFETY: VISE guarantees `info.build` is a valid UTF-8 slice for the duration of this call.
+            let bytes = unsafe { std::slice::from_raw_parts(info.build.data, info.build.len) };
+            std::str::from_utf8(bytes).unwrap_or("")
+        } else {
+            ""
+        };
+        let _ = crate::runner_exit::suppress_if_patched(info.base_address, info.image_size, build);
         TARGET_IMAGE_RESOLVED.store(true, Ordering::Release);
         return true;
     }
@@ -4666,6 +4674,7 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
     }
 
     if join_bg {
+        crate::runner_exit::restore_on_unload();
         log::flush_buffered();
         feature_alert::flush_pending_seen();
         if let Some((ctx_addr, destroy_fn)) = LAST_CANVAS_DESTROY

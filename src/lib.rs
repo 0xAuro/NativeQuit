@@ -12,6 +12,7 @@ mod log;
 mod native_alert;
 mod native_settings;
 mod quit_modal;
+mod runner_exit;
 mod save_flow;
 mod sony_hid;
 mod update_check;
