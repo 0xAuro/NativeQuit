@@ -39,9 +39,13 @@ const FW_BOLD: i32 = 700;
 const TA_BASELINE: u32 = 24;
 const GAME_FACE: &str = "Bahnschrift Condensed";
 
-/// Cap live CJK GPU canvases well under VISE's process-wide `kMaxLiveCanvases = 16` limit
-/// so `NativeQuit` coexists cleanly with sibling plugins and VISE Settings.
-const MAX_CACHE_ENTRIES: usize = 6;
+/// Cap live static CJK GPU canvases so two concurrent CJK toasts (`OutdatedVise` 4 static lines +
+/// `ModUpdate`/`FeatureAlert` 3 static lines = 7 lines) never evict each other while staying within
+/// VISE's process-wide `kMaxLiveCanvases = 16` limit alongside dynamic slots and button icons.
+const MAX_CACHE_ENTRIES: usize = 8;
+/// Dedicated dynamic GPU canvas slots for frequently-changing text (e.g. two concurrent toast
+/// countdown timers) so ticks reuse slots via LRU instead of overwriting each other every frame.
+const MAX_DYNAMIC_SLOTS: usize = 2;
 /// Separate CPU-only dimension cache cap (zero GPU canvas cost) for `fit_text_px`/`layout_choices`.
 const MAX_MEASURE_ENTRIES: usize = 64;
 /// Matches VISE's `kMaxLiveCanvasDim = 1024`.
@@ -525,6 +529,12 @@ struct CacheKey {
     lang: u8,
 }
 
+impl CacheKey {
+    fn matches(&self, text: &str, size_px: u16, weight: i32, lang: u8) -> bool {
+        self.size_px == size_px && self.weight == weight && self.lang == lang && self.text == text
+    }
+}
+
 struct CachedCanvas {
     key: CacheKey,
     canvas_id: u32,
@@ -538,11 +548,154 @@ struct CanvasCache {
 }
 
 struct DynamicSlot {
-    ctx_key: usize,
     key: Option<CacheKey>,
     canvas_id: u32,
     w: u32,
     h: u32,
+    last_used: u64,
+}
+
+impl DynamicSlot {
+    const fn empty() -> Self {
+        Self {
+            key: None,
+            canvas_id: 0,
+            w: 0,
+            h: 0,
+            last_used: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key = None;
+        self.canvas_id = 0;
+        self.w = 0;
+        self.h = 0;
+        self.last_used = 0;
+    }
+}
+
+struct DynamicCache {
+    ctx_key: usize,
+    use_clock: u64,
+    slots: [DynamicSlot; MAX_DYNAMIC_SLOTS],
+}
+
+impl DynamicCache {
+    const fn new() -> Self {
+        Self {
+            ctx_key: 0,
+            use_clock: 0,
+            slots: [const { DynamicSlot::empty() }; MAX_DYNAMIC_SLOTS],
+        }
+    }
+
+    fn sync_ctx(&mut self, ctx_key: usize) {
+        if self.ctx_key != ctx_key {
+            self.ctx_key = ctx_key;
+            self.use_clock = 0;
+            for slot in &mut self.slots {
+                slot.clear();
+            }
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        text: &str,
+        size_px: u16,
+        weight: i32,
+        lang: u8,
+    ) -> Option<(u32, u32, u32)> {
+        let idx = self.slots.iter().position(|slot| {
+            slot.canvas_id != 0
+                && slot
+                    .key
+                    .as_ref()
+                    .is_some_and(|k| k.matches(text, size_px, weight, lang))
+        })?;
+        self.use_clock = self.use_clock.saturating_add(1);
+        let slot = &mut self.slots[idx];
+        slot.last_used = self.use_clock;
+        Some((slot.canvas_id, slot.w, slot.h))
+    }
+
+    fn select_victim_slot(&self) -> usize {
+        let mut best_idx = 0;
+        for (idx, slot) in self.slots.iter().enumerate().skip(1) {
+            let best = &self.slots[best_idx];
+            let slot_live = slot.canvas_id != 0;
+            let best_live = best.canvas_id != 0;
+            if (!slot_live && best_live)
+                || (slot_live == best_live && slot.last_used < best.last_used)
+            {
+                best_idx = idx;
+            }
+        }
+        best_idx
+    }
+
+    fn take_victim(&mut self) -> (usize, u32, u32, u32) {
+        let idx = self.select_victim_slot();
+        let slot = &mut self.slots[idx];
+        let old = (idx, slot.canvas_id, slot.w, slot.h);
+        slot.clear();
+        old
+    }
+
+    fn store(
+        &mut self,
+        preferred_idx: usize,
+        key: CacheKey,
+        canvas_id: u32,
+        w: u32,
+        h: u32,
+    ) -> u32 {
+        let idx = if preferred_idx < self.slots.len() && self.slots[preferred_idx].canvas_id == 0 {
+            preferred_idx
+        } else {
+            self.select_victim_slot()
+        };
+        let evicted_id = self.slots[idx].canvas_id;
+        self.use_clock = self.use_clock.saturating_add(1);
+        self.slots[idx] = DynamicSlot {
+            key: Some(key),
+            canvas_id,
+            w,
+            h,
+            last_used: self.use_clock,
+        };
+        evicted_id
+    }
+
+    fn clear_canvas(&mut self, ctx_key: usize, canvas_id: u32) {
+        if self.ctx_key != ctx_key {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.canvas_id == canvas_id {
+                slot.clear();
+            }
+        }
+    }
+
+    fn drain_ids(&mut self, out: &mut Vec<u32>) {
+        self.use_clock = 0;
+        for slot in &mut self.slots {
+            if slot.canvas_id != 0 {
+                out.push(slot.canvas_id);
+                slot.clear();
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ctx_key = 0;
+        self.use_clock = 0;
+        for slot in &mut self.slots {
+            slot.clear();
+        }
+    }
 }
 
 struct MeasuredEntry {
@@ -556,13 +709,7 @@ static CACHE: Mutex<CanvasCache> = Mutex::new(CanvasCache {
     entries: Vec::new(),
 });
 
-static DYNAMIC_SLOT: Mutex<DynamicSlot> = Mutex::new(DynamicSlot {
-    ctx_key: 0,
-    key: None,
-    canvas_id: 0,
-    w: 0,
-    h: 0,
-});
+static DYNAMIC_CACHE: Mutex<DynamicCache> = Mutex::new(DynamicCache::new());
 
 static MEASURE_CACHE: Mutex<Vec<MeasuredEntry>> = Mutex::new(Vec::new());
 
@@ -579,16 +726,10 @@ unsafe fn release_canvases_only(draw_ctx: *mut c_void, destroy_canvas: Option<De
         }
     }
     {
-        let mut dyn_slot = DYNAMIC_SLOT
+        let mut dyn_cache = DYNAMIC_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if dyn_slot.canvas_id != 0 {
-            to_destroy.push(dyn_slot.canvas_id);
-            dyn_slot.canvas_id = 0;
-            dyn_slot.key = None;
-            dyn_slot.w = 0;
-            dyn_slot.h = 0;
-        }
+        dyn_cache.drain_ids(&mut to_destroy);
     }
     if let Some(destroy_fn) = destroy_canvas {
         for id in to_destroy {
@@ -640,14 +781,10 @@ pub fn reset() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.ctx_key = 0;
     cache.entries.clear();
-    let mut dyn_slot = DYNAMIC_SLOT
+    let mut dyn_cache = DYNAMIC_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    dyn_slot.ctx_key = 0;
-    dyn_slot.key = None;
-    dyn_slot.canvas_id = 0;
-    dyn_slot.w = 0;
-    dyn_slot.h = 0;
+    dyn_cache.reset();
     MEASURE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -738,57 +875,33 @@ pub fn measure_text(text: &str, size_px: f32, weight: i32) -> (f32, f32) {
     }
 }
 
-unsafe fn acquire_dynamic_canvas(
+unsafe fn upload_dynamic_canvas(
     api: CanvasApi,
-    text: &str,
-    px: u16,
-    weight: i32,
-    lang: Lang,
+    old: (u32, u32, u32),
+    rgba: &[u8],
+    w: u32,
+    h: u32,
     now_ms: u64,
-) -> Option<(u32, u32, u32, bool)> {
-    let draw_ctx = api.ctx;
-    let create_canvas = api.create_canvas;
-    let update_canvas = api.update_canvas;
-    let destroy_canvas = api.destroy_canvas;
-    let ctx_key = draw_ctx as usize;
-    let key = CacheKey {
-        text: text.to_owned(),
-        size_px: px,
-        weight,
-        lang: lang.index(),
-    };
-    let mut slot = DYNAMIC_SLOT.lock().ok()?;
-    if slot.ctx_key != ctx_key {
-        slot.ctx_key = ctx_key;
-        slot.canvas_id = 0;
-        slot.key = None;
-        slot.w = 0;
-        slot.h = 0;
-    }
-    if slot.canvas_id != 0 && slot.key.as_ref() == Some(&key) {
-        return Some((slot.canvas_id, slot.w, slot.h, false));
-    }
-    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face(lang, weight))?;
-    let mut cid = slot.canvas_id;
+) -> Option<(u32, bool)> {
+    let (old_cid, old_w, old_h) = old;
+    let mut cid = old_cid;
     let mut created_now = false;
-    if cid != 0 && (slot.w != w || slot.h != h) {
-        if let Some(destroy_fn) = destroy_canvas {
-            // SAFETY: `cid` was created on `draw_ctx` and dimensions changed.
-            unsafe { destroy_fn(draw_ctx, cid) };
+    if cid != 0 && (old_w != w || old_h != h) {
+        if let Some(destroy_fn) = api.destroy_canvas {
+            // SAFETY: `cid` was created on `api.ctx`, removed from `DYNAMIC_CACHE`, and dimensions changed.
+            unsafe { destroy_fn(api.ctx, cid) };
         }
         cid = 0;
-        slot.canvas_id = 0;
     }
     if cid == 0 {
-        // SAFETY: `draw_ctx` and `create_canvas` are valid for this draw callback.
-        cid = unsafe { create_canvas(draw_ctx, w, h) };
+        // SAFETY: `api.ctx` and `api.create_canvas` are valid for this draw callback.
+        cid = unsafe { (api.create_canvas)(api.ctx, w, h) };
         if cid == 0 {
-            drop(slot);
-            // SAFETY: `draw_ctx` and `destroy_canvas` belong to this draw callback.
+            // SAFETY: `api.ctx` and `api.destroy_canvas` belong to this draw callback.
             unsafe {
                 record_canvas_failure(
-                    draw_ctx,
-                    destroy_canvas,
+                    api.ctx,
+                    api.destroy_canvas,
                     now_ms,
                     false,
                     "create_canvas returned 0",
@@ -798,20 +911,17 @@ unsafe fn acquire_dynamic_canvas(
         }
         created_now = true;
     }
-    // SAFETY: `rgba` has `w * h * 4` bytes and `cid` is a live canvas on `draw_ctx`.
-    if unsafe { update_canvas(draw_ctx, cid, rgba.as_ptr(), rgba.len(), w * 4) } == 0 {
-        slot.canvas_id = 0;
-        slot.key = None;
-        drop(slot);
-        if let Some(destroy_fn) = destroy_canvas {
-            // SAFETY: `cid` failed upload; release it immediately.
-            unsafe { destroy_fn(draw_ctx, cid) };
+    // SAFETY: `rgba` has `w * h * 4` bytes and `cid` is a live canvas on `api.ctx`.
+    if unsafe { (api.update_canvas)(api.ctx, cid, rgba.as_ptr(), rgba.len(), w * 4) } == 0 {
+        if let Some(destroy_fn) = api.destroy_canvas {
+            // SAFETY: `cid` is not cached and failed upload; release it immediately.
+            unsafe { destroy_fn(api.ctx, cid) };
         }
-        // SAFETY: `draw_ctx` and `destroy_canvas` belong to this draw callback.
+        // SAFETY: `api.ctx` and `api.destroy_canvas` belong to this draw callback.
         unsafe {
             record_canvas_failure(
-                draw_ctx,
-                destroy_canvas,
+                api.ctx,
+                api.destroy_canvas,
                 now_ms,
                 false,
                 "update_canvas returned 0",
@@ -819,15 +929,71 @@ unsafe fn acquire_dynamic_canvas(
         }
         return None;
     }
-    slot.canvas_id = cid;
-    slot.key = Some(key);
-    slot.w = w;
-    slot.h = h;
-    Some((cid, w, h, created_now))
+    Some((cid, created_now))
 }
 
-/// Draws frequently-changing CJK strings (such as per-second toast countdowns) using a single
-/// dedicated canvas slot so countdown ticks never churn or exhaust the shared LRU cache.
+unsafe fn acquire_dynamic_canvas(
+    api: CanvasApi,
+    text: &str,
+    px: u16,
+    weight: i32,
+    lang: Lang,
+    now_ms: u64,
+) -> Option<(u32, u32, u32, bool)> {
+    let ctx_key = api.ctx as usize;
+    {
+        let mut cache = DYNAMIC_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.sync_ctx(ctx_key);
+        if let Some((cid, w, h)) = cache.lookup(text, px, weight, lang.index()) {
+            return Some((cid, w, h, false));
+        }
+    }
+
+    let (w, h, rgba) = rasterize_text_rgba(text, px, weight, font_face(lang, weight))?;
+    let (victim_idx, old_cid, old_w, old_h) = {
+        let mut cache = DYNAMIC_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.sync_ctx(ctx_key);
+        if let Some((cid, hit_w, hit_h)) = cache.lookup(text, px, weight, lang.index()) {
+            return Some((cid, hit_w, hit_h, false));
+        }
+        cache.take_victim()
+    };
+
+    // SAFETY: `api` holds validated callbacks for this frame and `old_cid` was detached above.
+    let (cid, created_now) =
+        unsafe { upload_dynamic_canvas(api, (old_cid, old_w, old_h), &rgba, w, h, now_ms)? };
+    let key = CacheKey {
+        text: text.to_owned(),
+        size_px: px,
+        weight,
+        lang: lang.index(),
+    };
+    let (evicted_id, ctx_changed) = {
+        let mut cache = DYNAMIC_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.ctx_key == ctx_key {
+            (cache.store(victim_idx, key, cid, w, h), false)
+        } else {
+            (cid, true)
+        }
+    };
+    if evicted_id != 0 {
+        if let Some(destroy_fn) = api.destroy_canvas {
+            // SAFETY: `evicted_id` was created on `api.ctx` and superseded.
+            unsafe { destroy_fn(api.ctx, evicted_id) };
+        }
+    }
+    (!ctx_changed).then_some((cid, w, h, created_now))
+}
+
+/// Draws frequently-changing CJK strings (such as per-second toast countdowns) using a small
+/// dedicated LRU pool (`MAX_DYNAMIC_SLOTS`) so concurrent countdown ticks reuse their own
+/// canvases without churning each other or the static text cache.
 pub unsafe fn draw_dynamic_text(api: CanvasApi, text: &str, paint: TextPaint, now_ms: u64) -> bool {
     if text.is_empty() {
         return true;
@@ -860,14 +1026,14 @@ pub unsafe fn draw_dynamic_text(api: CanvasApi, text: &str, paint: TextPaint, no
         FAILED_ATTEMPTS.store(0, Ordering::Release);
         return true;
     }
-    if let Ok(mut slot) = DYNAMIC_SLOT.lock() {
-        if slot.ctx_key == ctx_key && slot.canvas_id == canvas_id {
-            slot.canvas_id = 0;
-            slot.key = None;
-        }
+    {
+        let mut cache = DYNAMIC_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.clear_canvas(ctx_key, canvas_id);
     }
     if let Some(destroy_fn) = destroy_canvas {
-        // SAFETY: `canvas_id` failed draw and was cleared from `DYNAMIC_SLOT`; destroy to avoid leaking slots.
+        // SAFETY: `canvas_id` failed draw and was cleared from `DYNAMIC_CACHE`; destroy to avoid leaking slots.
         unsafe { destroy_fn(draw_ctx, canvas_id) };
     }
     // SAFETY: `draw_ctx` and `destroy_canvas` belong to this draw callback.
@@ -1407,6 +1573,323 @@ mod tests {
         assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
         // After cooldown expires, canvas_available becomes true again.
         assert!(canvas_available(ctx, 7_000));
+        reset();
+    }
+
+    #[test]
+    fn cache_slot_sizing_covers_concurrent_cjk_toasts_within_vise_budget() {
+        // 8 static + 2 dynamic = 10 CJK canvases max, staying within VISE's 16-canvas budget
+        // even alongside up to 5 button icons and 1 save spinner ring.
+        const {
+            assert!(MAX_CACHE_ENTRIES == 8);
+            assert!(MAX_DYNAMIC_SLOTS == 2);
+            assert!(MAX_CACHE_ENTRIES + MAX_DYNAMIC_SLOTS <= 10);
+        }
+    }
+
+    unsafe extern "C" fn mock_draw_ok(
+        _: *mut c_void,
+        _: u32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+    ) -> i32 {
+        1
+    }
+
+    fn test_paint(size_px: f32, align: i32) -> TextPaint {
+        TextPaint {
+            x: 0.0,
+            y: 0.0,
+            size_px,
+            weight: 0,
+            rgba: [1.0; 4],
+            align,
+        }
+    }
+
+    #[test]
+    fn static_cache_holds_eight_lines_without_thrashing_across_frames() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            1
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            if id != 0 {
+                DESTROYED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        CREATED.store(0, Ordering::Relaxed);
+        DESTROYED.store(0, Ordering::Relaxed);
+
+        let ctx = 0xD00Dusize as *mut c_void;
+        let api = CanvasApi {
+            ctx,
+            create_canvas: mock_create,
+            update_canvas: mock_update,
+            draw_canvas: mock_draw_ok,
+            destroy_canvas: Some(mock_destroy),
+        };
+        let paint = test_paint(18.0, 0);
+        let lines = [
+            "需要更新 VISE",
+            "已安装 VISE 1.2.0，建议升级到 1.2.2",
+            "请前往发布页下载最新运行库",
+            "请求插件：NativeQuit",
+            "发现 NativeQuit 更新",
+            "新版本 v0.6.1 现已发布",
+            "前往发布页获取更新说明",
+            "退出界面随机背景现已启用",
+        ];
+
+        // 5 consecutive frames drawing all 8 static CJK lines must create once and never evict.
+        for frame in 0..5u64 {
+            for line in lines {
+                // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+                assert!(unsafe { draw_text(api, line, paint, 1_000 + frame * 16) });
+            }
+        }
+        assert_eq!(CREATED.load(Ordering::Relaxed), 8);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 0);
+
+        // Drawing a 9th distinct static line evicts the oldest (1st) entry cleanly.
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_text(api, "第九条静态文本", paint, 1_200) });
+        assert_eq!(CREATED.load(Ordering::Relaxed), 9);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
+
+        // Releasing all destroys every remaining live canvas with zero leaks.
+        // SAFETY: mock destroy callback matches VISE ABI and never dereferences `ctx`.
+        unsafe { release_all(ctx, Some(mock_destroy)) };
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 9);
+        reset();
+    }
+
+    #[test]
+    fn dynamic_cache_holds_two_concurrent_timers_without_thrashing_and_evicts_lru() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        static UPDATED: AtomicU32 = AtomicU32::new(0);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            UPDATED.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            if id != 0 {
+                DESTROYED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        CREATED.store(0, Ordering::Relaxed);
+        UPDATED.store(0, Ordering::Relaxed);
+        DESTROYED.store(0, Ordering::Relaxed);
+
+        let ctx = 0xFACEusize as *mut c_void;
+        let api = CanvasApi {
+            ctx,
+            create_canvas: mock_create,
+            update_canvas: mock_update,
+            draw_canvas: mock_draw_ok,
+            destroy_canvas: Some(mock_destroy),
+        };
+        let paint = test_paint(15.0, 2);
+
+        // Two concurrent countdown timers rendered across 4 frames must hit cache with zero churn.
+        for frame in 0..4u64 {
+            // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+            assert!(unsafe { draw_dynamic_text(api, "14秒", paint, 2_000 + frame * 16) });
+            // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+            assert!(unsafe { draw_dynamic_text(api, "12秒", paint, 2_000 + frame * 16) });
+        }
+        assert_eq!(CREATED.load(Ordering::Relaxed), 2);
+        assert_eq!(UPDATED.load(Ordering::Relaxed), 2);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 0);
+
+        // Toast A ticks from "14秒" -> "13秒": evicts/reuses LRU slot ("14秒") while keeping "12秒" warm.
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "13秒", paint, 3_000) });
+        let updates_after_tick_a = UPDATED.load(Ordering::Relaxed);
+        assert_eq!(updates_after_tick_a, 3);
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "12秒", paint, 3_000) });
+        assert_eq!(UPDATED.load(Ordering::Relaxed), updates_after_tick_a);
+
+        // Wider dynamic string forces dimension reallocation on LRU slot ("13秒"), keeping "12秒" warm.
+        let created_before = CREATED.load(Ordering::Relaxed);
+        let destroyed_before = DESTROYED.load(Ordering::Relaxed);
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "剩余倒计时 120 秒", paint, 4_000) });
+        assert_eq!(CREATED.load(Ordering::Relaxed), created_before + 1);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), destroyed_before + 1);
+        let updates_after_wide = UPDATED.load(Ordering::Relaxed);
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "12秒", paint, 4_000) });
+        assert_eq!(UPDATED.load(Ordering::Relaxed), updates_after_wide);
+
+        // Shutdown release destroys all remaining live dynamic canvases (zero leaks).
+        // SAFETY: mock destroy callback matches VISE ABI and never dereferences `ctx`.
+        unsafe { release_all(ctx, Some(mock_destroy)) };
+        assert_eq!(
+            DESTROYED.load(Ordering::Relaxed),
+            CREATED.load(Ordering::Relaxed)
+        );
+        reset();
+        assert!(DYNAMIC_CACHE
+            .lock()
+            .unwrap()
+            .slots
+            .iter()
+            .all(|s| s.canvas_id == 0 && s.key.is_none()));
+    }
+
+    #[test]
+    fn dynamic_cache_lru_selection_prefers_empty_then_oldest_slot() {
+        let make_key = |text: &str| CacheKey {
+            text: text.to_owned(),
+            size_px: 15,
+            weight: 0,
+            lang: Lang::Zh.index(),
+        };
+
+        let mut cache = DynamicCache::new();
+        cache.sync_ctx(0x1111);
+        assert_eq!(cache.select_victim_slot(), 0);
+
+        // Fill slot 0 -> empty slot 1 must be chosen next.
+        assert_eq!(cache.store(0, make_key("14秒"), 10, 40, 20), 0);
+        assert_eq!(cache.select_victim_slot(), 1);
+
+        // Fill slot 1 -> oldest slot 0 (clock 1 < 2) must be chosen next.
+        assert_eq!(cache.store(1, make_key("12秒"), 11, 40, 20), 0);
+        assert_eq!(cache.select_victim_slot(), 0);
+
+        // Touch slot 0 via lookup -> slot 1 becomes LRU (clock 2 < 3).
+        assert_eq!(
+            cache.lookup("14秒", 15, 0, Lang::Zh.index()),
+            Some((10, 40, 20))
+        );
+        assert_eq!(cache.select_victim_slot(), 1);
+
+        // Clear slot 0 -> empty slot 0 must be preferred over live slot 1.
+        cache.clear_canvas(0x1111, 10);
+        assert_eq!(cache.select_victim_slot(), 0);
+
+        // Drain collects only remaining live canvas IDs and clears all slots.
+        let mut drained = Vec::new();
+        cache.drain_ids(&mut drained);
+        assert_eq!(drained, vec![11]);
+        assert!(cache.slots.iter().all(|s| s.canvas_id == 0));
+
+        // Context switch clears stale handles from prior context.
+        assert_eq!(cache.store(0, make_key("5秒"), 20, 32, 20), 0);
+        cache.sync_ctx(0x2222);
+        assert!(cache.slots.iter().all(|s| s.canvas_id == 0));
+    }
+
+    #[test]
+    fn dynamic_cache_update_failure_destroys_failed_slot_without_leaks() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        static DESTROYED: AtomicU32 = AtomicU32::new(0);
+        static FAIL_UPDATE: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn mock_create(_: *mut c_void, _: u32, _: u32) -> u32 {
+            CREATED.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "C" fn mock_update(
+            _: *mut c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: u32,
+        ) -> i32 {
+            i32::from(!FAIL_UPDATE.load(Ordering::Relaxed))
+        }
+        unsafe extern "C" fn mock_destroy(_: *mut c_void, id: u32) {
+            if id != 0 {
+                DESTROYED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let _test_guard = CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reset();
+        CREATED.store(0, Ordering::Relaxed);
+        DESTROYED.store(0, Ordering::Relaxed);
+        FAIL_UPDATE.store(false, Ordering::Relaxed);
+
+        let ctx = 0xC0DEusize as *mut c_void;
+        let api = CanvasApi {
+            ctx,
+            create_canvas: mock_create,
+            update_canvas: mock_update,
+            draw_canvas: mock_draw_ok,
+            destroy_canvas: Some(mock_destroy),
+        };
+        let paint = test_paint(15.0, 2);
+
+        // Populate both dynamic slots.
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "14秒", paint, 10_000) });
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(unsafe { draw_dynamic_text(api, "12秒", paint, 10_000) });
+        assert_eq!(CREATED.load(Ordering::Relaxed), 2);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 0);
+
+        // Next tick fails `update_canvas`: the victim slot handle must be destroyed immediately.
+        FAIL_UPDATE.store(true, Ordering::Relaxed);
+        // SAFETY: mock callbacks never dereference `ctx` and match the VISE ABI signatures.
+        assert!(!unsafe { draw_dynamic_text(api, "13秒", paint, 11_000) });
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 1);
+
+        // Releasing all destroys the surviving slot so total destroyed == total created.
+        // SAFETY: mock destroy callback matches VISE ABI and never dereferences `ctx`.
+        unsafe { release_all(ctx, Some(mock_destroy)) };
+        assert_eq!(
+            DESTROYED.load(Ordering::Relaxed),
+            CREATED.load(Ordering::Relaxed)
+        );
         reset();
     }
 }

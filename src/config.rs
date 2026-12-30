@@ -405,7 +405,109 @@ fn load_file(path: &Path) -> bool {
     true
 }
 
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn read_json_string(bytes: &[u8], i: &mut usize) -> Option<String> {
+    if bytes.get(*i).copied() != Some(b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = Vec::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        *i += 1;
+        if b == b'\\' {
+            let esc = *bytes.get(*i)?;
+            *i += 1;
+            match esc {
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                other => out.push(other),
+            }
+        } else if b == b'"' {
+            return String::from_utf8(out).ok();
+        } else {
+            out.push(b);
+        }
+    }
+    None
+}
+
+/// Brace-depth-aware extractor for `"ui": { "language": "..." }` or top-level `"language"` in
+/// `vise-menu-settings.json`, handling multiline and minified JSON without extra crates.
+fn parse_vise_menu_language(json: &str) -> Option<Lang> {
+    let bytes = json.trim_start_matches('\u{FEFF}').as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut expect_ui_object = false;
+    let mut in_ui_object = false;
+    let mut ui_lang: Option<String> = None;
+    let mut top_lang: Option<String> = None;
+
+    while i < bytes.len() {
+        skip_json_ws(bytes, &mut i);
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        match b {
+            b'{' => {
+                depth += 1;
+                if depth == 2 && expect_ui_object {
+                    in_ui_object = true;
+                }
+                expect_ui_object = false;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 2 {
+                    in_ui_object = false;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let s = read_json_string(bytes, &mut i)?;
+                skip_json_ws(bytes, &mut i);
+                if bytes.get(i).copied() == Some(b':') {
+                    i += 1;
+                    skip_json_ws(bytes, &mut i);
+                    if depth == 1 && s == "ui" && bytes.get(i).copied() == Some(b'{') {
+                        expect_ui_object = true;
+                    } else if depth == 1 && s == "language" && bytes.get(i).copied() == Some(b'"') {
+                        top_lang = read_json_string(bytes, &mut i);
+                    } else if depth == 2
+                        && in_ui_object
+                        && s == "language"
+                        && bytes.get(i).copied() == Some(b'"')
+                    {
+                        ui_lang = read_json_string(bytes, &mut i);
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    ui_lang.or(top_lang).and_then(|raw| Lang::parse(&raw))
+}
+
+fn read_vise_menu_language(ini_path: &Path) -> Option<Lang> {
+    let settings_path = ini_path.parent()?.join("vise-menu-settings.json");
+    let json = crate::read_bounded_utf8(&settings_path, crate::MAX_CONFIG_FILE_BYTES).ok()?;
+    parse_vise_menu_language(&json)
+}
+
 pub fn init(path: PathBuf) {
+    crate::lang::set_host_fallback(read_vise_menu_language(&path));
     if !path.exists() {
         let _ = write_text_file_atomic(&path, &default_ini());
     } else if let Ok(existing) = crate::read_bounded_utf8(&path, crate::MAX_CONFIG_FILE_BYTES) {
@@ -928,6 +1030,59 @@ language = en
             assert_ne!(next, prev, "consecutive opens must not repeat background");
             prev = next;
         }
+    }
+
+    #[test]
+    fn parses_vise_menu_settings_language_fallback() {
+        use super::parse_vise_menu_language;
+
+        // Standard multiline VISE menu settings file with nested "ui" object.
+        assert_eq!(
+            parse_vise_menu_language("{\n  \"ui\": {\n    \"language\": \"zh-CN\"\n  }\n}\n"),
+            Some(Lang::Zh)
+        );
+        // Minified single-line JSON with Traditional Chinese.
+        assert_eq!(
+            parse_vise_menu_language(r#"{"version":1,"ui":{"theme":"dark","language":"zh-TW"}}"#),
+            Some(Lang::ZhTw)
+        );
+        // Top-level "language" fallback and UTF-8 BOM tolerance.
+        assert_eq!(
+            parse_vise_menu_language("\u{FEFF}{\"language\":\"ja\"}"),
+            Some(Lang::Ja)
+        );
+        // Escaped braces/quotes inside string values and nested objects inside "ui" do not
+        // confuse depth tracking.
+        assert_eq!(
+            parse_vise_menu_language(
+                r#"{"note":"{\"language\":\"fr\"}","other":{"language":"es"},"ui":{"items":[{"language":"pl"}],"language":"de"}}"#
+            ),
+            Some(Lang::De)
+        );
+        // Unrelated nested object's "language" is ignored.
+        assert_eq!(
+            parse_vise_menu_language(r#"{"other":{"language":"fr"}}"#),
+            None
+        );
+        // "ui"."language" takes precedence over top-level "language", including "auto".
+        assert_eq!(
+            parse_vise_menu_language(r#"{"language":"fr","ui":{"language":"auto"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_vise_menu_language(r#"{"ui":{"language":"en"}}"#),
+            Some(Lang::En)
+        );
+        assert_eq!(
+            parse_vise_menu_language(r#"{"ui":{"language":"auto"}}"#),
+            None
+        );
+        assert_eq!(
+            parse_vise_menu_language(r#"{"ui":{"language":"klingon"}}"#),
+            None
+        );
+        assert_eq!(parse_vise_menu_language(r#"{"ui":{"language":123}}"#), None);
+        assert_eq!(parse_vise_menu_language(r#"{"ui":{"language":"zh"#), None);
     }
 
     #[test]

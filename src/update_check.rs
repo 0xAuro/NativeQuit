@@ -123,8 +123,8 @@ impl UpdateNotice {
         }
     }
 
-    pub fn hint_body(&self) -> String {
-        let texts = crate::lang::strings();
+    fn hint_body_for(&self, lang: crate::lang::Lang) -> String {
+        let texts = crate::lang::table(lang);
         let body = match self {
             UpdateNotice::ModUpdate { current, latest } => crate::lang::fill(
                 texts.mod_hint,
@@ -146,9 +146,13 @@ impl UpdateNotice {
                 texts.vise_rec_hint,
                 &[("{installed}", installed), ("{target}", target)],
             ),
-            UpdateNotice::FeatureAlert { line1, line2, .. } => format!("{line1}. {line2}."),
+            UpdateNotice::FeatureAlert { line1, line2, .. } => lang.join_sentences(line1, line2),
         };
         crate::lang::clamp_bytes(&body, 255)
+    }
+
+    pub fn hint_body(&self) -> String {
+        self.hint_body_for(crate::lang::current())
     }
 }
 
@@ -594,11 +598,7 @@ pub fn vise_requesters_line() -> String {
     if names.is_empty() {
         names.push("NativeQuit");
     }
-    format!(
-        "{}: {}",
-        crate::lang::strings().requested_by,
-        names.join(", ")
-    )
+    crate::lang::current().format_requesters(&names)
 }
 
 fn claim_vise_warning_once() -> bool {
@@ -1059,6 +1059,53 @@ mod tests {
             })
         );
         assert_eq!(evaluate_vise_compat("0.9.2", "0.9.1", "0.9.2"), None);
+    }
+
+    #[test]
+    fn feature_alert_hint_body_avoids_double_periods_and_uses_locale_punctuation() {
+        use crate::lang::Lang;
+
+        let en = UpdateNotice::FeatureAlert {
+            title: "New in NativeQuit".into(),
+            line1: "Randomized exit backgrounds are now live.".into(),
+            line2: "You can disable it at any time in VISE Plugins -> Native Quit.".into(),
+        };
+        assert_eq!(
+            en.hint_body_for(Lang::En),
+            "Randomized exit backgrounds are now live. You can disable it at any time in VISE Plugins -> Native Quit."
+        );
+
+        let zh = UpdateNotice::FeatureAlert {
+            title: "NativeQuit 新功能".into(),
+            line1: "退出界面随机背景现已启用。".into(),
+            line2: "可随时在 VISE Plugins -> Native Quit 中关闭。".into(),
+        };
+        assert_eq!(
+            zh.hint_body_for(Lang::Zh),
+            "退出界面随机背景现已启用。可随时在 VISE Plugins -> Native Quit 中关闭。"
+        );
+
+        let zh_tw = UpdateNotice::FeatureAlert {
+            title: "NativeQuit 新功能".into(),
+            line1: "「儲存並結束」現已預設開啟".into(),
+            line2: "可隨時在 VISE Plugins -> Native Quit 中關閉。".into(),
+        };
+        assert_eq!(
+            zh_tw.hint_body_for(Lang::ZhTw),
+            "「儲存並結束」現已預設開啟。可隨時在 VISE Plugins -> Native Quit 中關閉。"
+        );
+
+        let ja = UpdateNotice::FeatureAlert {
+            title: "NativeQuit の新機能".into(),
+            line1: "終了画面のランダム背景が利用可能になりました。".into(),
+            line2: "VISE Plugins -> Native Quit からいつでもオフにできます。".into(),
+        };
+        assert_eq!(
+            ja.hint_body_for(Lang::Ja),
+            "終了画面のランダム背景が利用可能になりました。VISE Plugins -> Native Quit からいつでもオフにできます。"
+        );
+
+        assert!(super::vise_requesters_line().contains("NativeQuit"));
     }
 
     #[test]

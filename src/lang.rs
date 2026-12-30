@@ -90,6 +90,33 @@ impl Lang {
             .iter()
             .find_map(|(lang, codes)| codes.iter().any(|code| *code == token).then_some(*lang))
     }
+
+    /// Joins two standalone sentences with locale-appropriate sentence punctuation,
+    /// avoiding duplicate periods when either input already ends with `.` or `。`.
+    pub fn join_sentences(self, first: &str, second: &str) -> String {
+        let a = first.trim().trim_end_matches(['.', '。']);
+        let b = second.trim().trim_end_matches(['.', '。']);
+        let (sep, end) = match self {
+            Lang::Zh | Lang::ZhTw | Lang::Ja => ("。", "。"),
+            _ => (". ", "."),
+        };
+        match (a.is_empty(), b.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("{a}{end}"),
+            (true, false) => format!("{b}{end}"),
+            (false, false) => format!("{a}{sep}{b}{end}"),
+        }
+    }
+
+    /// Formats the "Requested by" attribution line with locale-appropriate punctuation.
+    pub fn format_requesters(self, names: &[&str]) -> String {
+        let prefix = table(self).requested_by;
+        let (colon, sep) = match self {
+            Lang::Zh | Lang::ZhTw | Lang::Ja => ("：", "、"),
+            _ => (": ", ", "),
+        };
+        format!("{prefix}{colon}{}", names.join(sep))
+    }
 }
 
 /// RAGE `joaat32` over the lowercased bytes of `text`. This is the form the game
@@ -641,40 +668,40 @@ const JA: Strings = Strings {
 const ZH: Strings = Strings {
     pause_label: "退出游戏",
     modal_title: "要退出游戏吗？",
-    confirm_unsaved_title: "不保存就退出吗？",
+    confirm_unsaved_title: "不保存直接退出吗？",
     modal_body: "未保存的进度将会丢失。",
     yes: "是",
     no: "否",
-    save_body: "退出前游戏将先触发一次自动保存。",
-    save_alert_body: "退出前可先保存进度，或直接不保存退出。",
+    save_body: "退出前游戏将先自动保存进度。",
+    save_alert_body: "退出前可先保存进度，或不保存直接退出。",
     save_and_quit: "保存并退出",
     quit_without_saving: "不保存直接退出",
     cancel: "取消",
     exiting_title: "正在退出游戏",
     saving: "正在保存游戏并退出...",
     save_failed_title: "无法保存",
-    save_failed_body: "当前无法进行自动保存。如需退出，请再次选择“退出游戏”，然后选择“不保存直接退出”。",
+    save_failed_body: "当前无法自动保存。如需退出，请再次选择“退出游戏”，然后选择“不保存直接退出”。",
     mod_update_title: "NativeQuit 更新",
     feature_alert_title: "NativeQuit 新功能",
     feature_save_line1: "“保存并退出”现已默认开启",
     feature_save_line2: "可随时在 VISE Plugins -> Native Quit 中关闭。",
     feature_save_ini_line2: "在 NativeQuit.ini 中设置 save_before_quit = false 可切回经典退出",
-    feature_random_bg_line1: "退出界面随机背景现已上线。",
+    feature_random_bg_line1: "退出界面随机背景现已启用。",
     feature_random_bg_line2: "可随时在 VISE Plugins -> Native Quit 中关闭。",
-    feature_random_bg_ini_line2: "在 NativeQuit.ini 中设置 alert_background_random = false 可固定背景(1-6)。",
+    feature_random_bg_ini_line2: "在 NativeQuit.ini 中设置 alert_background_random = false 可固定背景（1-6）。",
     vise_required_title: "需要更新 VISE",
     vise_recommended_title: "建议更新 VISE",
-    mod_line1: "已有 v{latest}（当前安装：v{current}）",
-    mod_line2: "请在 GitHub 下载最新版本",
-    mod_hint: "v{latest} 已发布（当前为 v{current}）。请到 github.com/0xAuro/NativeQuit/releases 下载",
-    vise_min_line1: "已安装的 VISE v{installed} 低于最低要求 v{target}",
-    vise_min_line2: "请更新 VISE 以避免错误（warn_outdated_vise = false 可隐藏）",
-    vise_min_hint: "已安装的 VISE v{installed} 低于最低要求 v{target}。请更新 VISE 以避免错误。如需隐藏提示，请在 NativeQuit.ini 中设置 warn_outdated_vise = false。",
-    vise_rec_line1: "已安装的 VISE v{installed}（建议：v{target}）",
-    vise_rec_line2: "更新 VISE 可获得新功能与修复（warn_outdated_vise = false 可隐藏）",
-    vise_rec_hint: "已安装的 VISE v{installed} 低于建议版本 v{target}。更新 VISE 可获得新功能与修复。如需隐藏提示，请在 NativeQuit.ini 中设置 warn_outdated_vise = false。",
+    mod_line1: "发现新版本 v{latest}（当前版本：v{current}）",
+    mod_line2: "请前往 GitHub 下载最新版本",
+    mod_hint: "v{latest} 已发布（当前为 v{current}）。请前往 github.com/0xAuro/NativeQuit/releases 下载",
+    vise_min_line1: "当前 VISE v{installed} 低于最低要求 v{target}",
+    vise_min_line2: "请更新 VISE 以避免故障（warn_outdated_vise = false 可隐藏）",
+    vise_min_hint: "当前 VISE v{installed} 低于最低要求 v{target}。请更新 VISE 以避免故障。在 NativeQuit.ini 中设置 warn_outdated_vise = false 可隐藏提示。",
+    vise_rec_line1: "当前 VISE v{installed}（建议版本：v{target}）",
+    vise_rec_line2: "更新 VISE 可获取新功能与修复（warn_outdated_vise = false 可隐藏）",
+    vise_rec_hint: "当前 VISE v{installed} 低于建议版本 v{target}。更新 VISE 可获取新功能与修复。在 NativeQuit.ini 中设置 warn_outdated_vise = false 可隐藏提示。",
     toast_timer: "（{seconds} 秒后隐藏）",
-    requested_by: "请求者",
+    requested_by: "请求插件",
 };
 
 const ZH_TW: Strings = Strings {
@@ -755,7 +782,7 @@ const TR: Strings = Strings {
     requested_by: "Talep eden",
 };
 
-fn table(lang: Lang) -> &'static Strings {
+pub(crate) fn table(lang: Lang) -> &'static Strings {
     match lang {
         Lang::En => &EN,
         Lang::Fr => &FR,
@@ -774,11 +801,23 @@ fn table(lang: Lang) -> &'static Strings {
 }
 
 static DETECTED: AtomicU8 = AtomicU8::new(UNKNOWN);
+static HOST_FALLBACK: AtomicU8 = AtomicU8::new(UNKNOWN);
 static PINNED: AtomicU8 = AtomicU8::new(UNKNOWN);
 
 /// Remembers the language reported by the game (cheap, lock-free, idempotent).
 pub fn set_detected(lang: Lang) {
     DETECTED.store(lang.index(), Ordering::Release);
+}
+
+/// Remembers the language configured in VISE's own menu settings as a fallback
+/// when the game has not reported its language yet.
+pub fn set_host_fallback(lang: Option<Lang>) {
+    HOST_FALLBACK.store(lang.map_or(UNKNOWN, Lang::index), Ordering::Release);
+}
+
+/// Language read from VISE's menu settings, if available.
+pub fn host_fallback() -> Option<Lang> {
+    Lang::from_index(HOST_FALLBACK.load(Ordering::Acquire))
 }
 
 /// `language =` from `NativeQuit.ini`; `None` clears the pin and follows the game.
@@ -797,14 +836,15 @@ pub fn detected() -> Option<Lang> {
 }
 
 /// Picks the language to use: a pinned config value wins, then the language the
-/// game reports, then English. Kept free of process state so it is testable.
-pub fn resolve(pinned: Option<Lang>, detected: Option<Lang>) -> Lang {
-    pinned.or(detected).unwrap_or(Lang::En)
+/// game reports, then the VISE menu fallback, then English. Kept free of process
+/// state so it is testable.
+pub fn resolve(pinned: Option<Lang>, detected: Option<Lang>, host_fallback: Option<Lang>) -> Lang {
+    pinned.or(detected).or(host_fallback).unwrap_or(Lang::En)
 }
 
 /// Language the UI should use right now.
 pub fn current() -> Lang {
-    resolve(pinned(), detected())
+    resolve(pinned(), detected(), host_fallback())
 }
 
 /// Static strings for the current language.
@@ -870,24 +910,104 @@ mod tests {
             .collect()
     }
 
+    impl Strings {
+        fn all_fields(&self) -> [(&'static str, &'static str); 36] {
+            let Self {
+                pause_label,
+                modal_title,
+                confirm_unsaved_title,
+                modal_body,
+                yes,
+                no,
+                save_body,
+                save_alert_body,
+                save_and_quit,
+                quit_without_saving,
+                cancel,
+                exiting_title,
+                saving,
+                save_failed_title,
+                save_failed_body,
+                mod_update_title,
+                feature_alert_title,
+                feature_save_line1,
+                feature_save_line2,
+                feature_save_ini_line2,
+                feature_random_bg_line1,
+                feature_random_bg_line2,
+                feature_random_bg_ini_line2,
+                vise_required_title,
+                vise_recommended_title,
+                mod_line1,
+                mod_line2,
+                mod_hint,
+                vise_min_line1,
+                vise_min_line2,
+                vise_min_hint,
+                vise_rec_line1,
+                vise_rec_line2,
+                vise_rec_hint,
+                toast_timer,
+                requested_by,
+            } = *self;
+            [
+                ("pause_label", pause_label),
+                ("modal_title", modal_title),
+                ("confirm_unsaved_title", confirm_unsaved_title),
+                ("modal_body", modal_body),
+                ("yes", yes),
+                ("no", no),
+                ("save_body", save_body),
+                ("save_alert_body", save_alert_body),
+                ("save_and_quit", save_and_quit),
+                ("quit_without_saving", quit_without_saving),
+                ("cancel", cancel),
+                ("exiting_title", exiting_title),
+                ("saving", saving),
+                ("save_failed_title", save_failed_title),
+                ("save_failed_body", save_failed_body),
+                ("mod_update_title", mod_update_title),
+                ("feature_alert_title", feature_alert_title),
+                ("feature_save_line1", feature_save_line1),
+                ("feature_save_line2", feature_save_line2),
+                ("feature_save_ini_line2", feature_save_ini_line2),
+                ("feature_random_bg_line1", feature_random_bg_line1),
+                ("feature_random_bg_line2", feature_random_bg_line2),
+                ("feature_random_bg_ini_line2", feature_random_bg_ini_line2),
+                ("vise_required_title", vise_required_title),
+                ("vise_recommended_title", vise_recommended_title),
+                ("mod_line1", mod_line1),
+                ("mod_line2", mod_line2),
+                ("mod_hint", mod_hint),
+                ("vise_min_line1", vise_min_line1),
+                ("vise_min_line2", vise_min_line2),
+                ("vise_min_hint", vise_min_hint),
+                ("vise_rec_line1", vise_rec_line1),
+                ("vise_rec_line2", vise_rec_line2),
+                ("vise_rec_hint", vise_rec_hint),
+                ("toast_timer", toast_timer),
+                ("requested_by", requested_by),
+            ]
+        }
+    }
+
     #[test]
     fn every_table_matches_the_english_placeholder_set() {
-        type Field = fn(&Strings) -> &'static str;
-        let fields: [Field; 7] = [
-            |s| s.mod_line1,
-            |s| s.mod_hint,
-            |s| s.vise_min_line1,
-            |s| s.vise_min_hint,
-            |s| s.vise_rec_line1,
-            |s| s.vise_rec_hint,
-            |s| s.toast_timer,
-        ];
+        let english_fields = table(Lang::En).all_fields();
         for lang in ALL_LANGS {
-            for field in fields {
+            for ((name, value), (en_name, en_value)) in
+                table(lang).all_fields().into_iter().zip(english_fields)
+            {
+                assert_eq!(name, en_name);
+                assert!(!value.is_empty(), "{lang:?}.{name} must not be empty");
+                assert!(
+                    !value.contains('\0') && !value.chars().any(char::is_control),
+                    "{lang:?}.{name} contains control or NUL char"
+                );
                 assert_eq!(
-                    placeholders_of(field(table(lang))),
-                    placeholders_of(field(table(Lang::En))),
-                    "{lang:?} placeholder drift"
+                    placeholders_of(value),
+                    placeholders_of(en_value),
+                    "{lang:?}.{name} placeholder drift"
                 );
             }
         }
@@ -918,9 +1038,17 @@ mod tests {
             ("{installed}", "0.10.0-beta"),
             ("{target}", "0.10.0-beta"),
         ];
+        // Keep in sync with `crate::feature_alert::FEATURES` so new feature alerts are covered.
+        assert_eq!(crate::feature_alert::FEATURES.len(), 2);
         for lang in ALL_LANGS {
             let texts = table(lang);
-            for field in [texts.mod_hint, texts.vise_min_hint, texts.vise_rec_hint] {
+            for field in [
+                texts.mod_hint,
+                texts.vise_min_hint,
+                texts.vise_rec_hint,
+                texts.save_failed_title,
+                texts.save_failed_body,
+            ] {
                 let filled = fill(field, &values);
                 assert!(
                     filled.len() <= 255,
@@ -928,6 +1056,34 @@ mod tests {
                     filled.len()
                 );
                 assert_eq!(clamp_bytes(&filled, 255), filled, "{lang:?} hint clamped");
+            }
+            for (line1, line2) in [
+                (texts.feature_save_line1, texts.feature_save_line2),
+                (texts.feature_save_line1, texts.feature_save_ini_line2),
+                (texts.feature_random_bg_line1, texts.feature_random_bg_line2),
+                (
+                    texts.feature_random_bg_line1,
+                    texts.feature_random_bg_ini_line2,
+                ),
+            ] {
+                let joined = lang.join_sentences(line1, line2);
+                assert!(
+                    joined.len() <= 255,
+                    "{lang:?} feature hint is {} bytes, over the 255 byte VISE budget: {joined}",
+                    joined.len()
+                );
+                assert!(
+                    !joined.contains("..")
+                        && !joined.contains("。。")
+                        && !joined.contains("。.")
+                        && !joined.contains(".。"),
+                    "{lang:?} feature hint has duplicate punctuation: {joined}"
+                );
+                assert_eq!(
+                    clamp_bytes(&joined, 255),
+                    joined,
+                    "{lang:?} feature hint clamped"
+                );
             }
         }
     }
@@ -966,12 +1122,76 @@ mod tests {
     }
 
     #[test]
-    fn pinned_language_wins_over_detection() {
-        assert_eq!(resolve(None, Some(Lang::De)), Lang::De);
-        assert_eq!(resolve(Some(Lang::Ru), Some(Lang::De)), Lang::Ru);
-        assert_eq!(resolve(Some(Lang::Ru), None), Lang::Ru);
-        assert_eq!(resolve(None, None), Lang::En);
-        assert_eq!(table(resolve(Some(Lang::Ru), None)).yes, RU.yes);
+    fn pinned_language_wins_over_detection_and_host_fallback() {
+        assert_eq!(resolve(None, Some(Lang::De), Some(Lang::Zh)), Lang::De);
+        assert_eq!(
+            resolve(Some(Lang::Ru), Some(Lang::De), Some(Lang::Zh)),
+            Lang::Ru
+        );
+        assert_eq!(resolve(Some(Lang::Ru), None, Some(Lang::Zh)), Lang::Ru);
+        assert_eq!(resolve(None, None, Some(Lang::Zh)), Lang::Zh);
+        assert_eq!(resolve(None, None, Some(Lang::ZhTw)), Lang::ZhTw);
+        assert_eq!(resolve(None, None, None), Lang::En);
+        assert_eq!(table(resolve(Some(Lang::Ru), None, None)).yes, RU.yes);
+    }
+
+    #[test]
+    fn join_sentences_formats_locale_punctuation_without_double_periods() {
+        assert_eq!(
+            Lang::En.join_sentences("First sentence.", "Second sentence."),
+            "First sentence. Second sentence."
+        );
+        assert_eq!(
+            Lang::En.join_sentences("First sentence", "Second sentence"),
+            "First sentence. Second sentence."
+        );
+        assert_eq!(
+            Lang::Zh.join_sentences("第一句。", "第二句。"),
+            "第一句。第二句。"
+        );
+        assert_eq!(
+            Lang::Zh.join_sentences("第一句", "第二句"),
+            "第一句。第二句。"
+        );
+        assert_eq!(
+            Lang::ZhTw.join_sentences("第一句。", "第二句"),
+            "第一句。第二句。"
+        );
+        assert_eq!(
+            Lang::Ja.join_sentences("最初の文。", "次の文。"),
+            "最初の文。次の文。"
+        );
+        assert_eq!(
+            Lang::Ko.join_sentences("첫 문장.", "둘째 문장."),
+            "첫 문장. 둘째 문장."
+        );
+        assert_eq!(Lang::En.join_sentences("", ""), "");
+        assert_eq!(Lang::Zh.join_sentences("只有一句。", ""), "只有一句。");
+        assert_eq!(Lang::En.join_sentences("", "Only second."), "Only second.");
+    }
+
+    #[test]
+    fn format_requesters_uses_locale_separators() {
+        assert_eq!(
+            Lang::En.format_requesters(&["NativeFirstPerson", "NativeQuit"]),
+            "Requested by: NativeFirstPerson, NativeQuit"
+        );
+        assert_eq!(
+            Lang::Zh.format_requesters(&["NativeFirstPerson", "NativeQuit"]),
+            "请求插件：NativeFirstPerson、NativeQuit"
+        );
+        assert_eq!(
+            Lang::ZhTw.format_requesters(&["NativeFirstPerson", "NativeQuit"]),
+            "請求者：NativeFirstPerson、NativeQuit"
+        );
+        assert_eq!(
+            Lang::Ja.format_requesters(&["NativeFirstPerson", "NativeQuit"]),
+            "要求元：NativeFirstPerson、NativeQuit"
+        );
+        assert_eq!(
+            Lang::Zh.format_requesters(&["NativeQuit"]),
+            "请求插件：NativeQuit"
+        );
     }
 
     #[test]
