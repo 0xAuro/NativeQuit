@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::config::{self, LiveConfigSnapshot};
-use crate::lang::Lang;
+use crate::lang::{self, Lang};
+use crate::settings_lang::{self, SettingsStrings};
 
 const VISE_OK: i32 = 0;
 
@@ -34,32 +35,6 @@ const GAMEUI_OFF_PAGE_IS_OPEN: usize = 872;
 const GAMEUI_MIN_SIZE_SETTINGS_PAGES: usize = GAMEUI_OFF_PAGE_IS_OPEN + size_of::<usize>();
 
 const OPEN_GRACE: Duration = Duration::from_millis(1500);
-
-const BACKGROUND_OPTIONS: [*const c_char; 6] = [
-    c"Picture 1".as_ptr(),
-    c"Picture 2".as_ptr(),
-    c"Picture 3".as_ptr(),
-    c"Picture 4".as_ptr(),
-    c"Picture 5".as_ptr(),
-    c"Picture 6".as_ptr(),
-];
-
-const LANGUAGE_OPTIONS: [*const c_char; 14] = [
-    c"Auto (Follow Game)".as_ptr(),
-    c"English".as_ptr(),
-    c"French".as_ptr(),
-    c"German".as_ptr(),
-    c"Italian".as_ptr(),
-    c"Spanish".as_ptr(),
-    c"Portuguese".as_ptr(),
-    c"Polish".as_ptr(),
-    c"Russian".as_ptr(),
-    c"Korean".as_ptr(),
-    c"Japanese".as_ptr(),
-    c"Chinese (Simplified)".as_ptr(),
-    c"Chinese (Traditional)".as_ptr(),
-    c"Turkish".as_ptr(),
-];
 
 #[repr(C)]
 struct ViseGameUiSettingsRowDesc {
@@ -307,14 +282,34 @@ impl NativePageHandles {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageAction {
+    Reuse,
+    BuildFresh,
+    Rebuild,
+}
+
+fn plan_page_action(has_handles: bool, built_lang: Option<Lang>, target_lang: Lang) -> PageAction {
+    if !has_handles {
+        return PageAction::BuildFresh;
+    }
+    if built_lang == Some(target_lang) {
+        PageAction::Reuse
+    } else {
+        PageAction::Rebuild
+    }
+}
+
 struct ControllerState {
     handles: Option<NativePageHandles>,
+    built_lang: Option<Lang>,
     opened_at: Option<Instant>,
     seen_open: bool,
 }
 
 static CONTROLLER: Mutex<ControllerState> = Mutex::new(ControllerState {
     handles: None,
+    built_lang: None,
     opened_at: None,
     seen_open: false,
 });
@@ -390,6 +385,8 @@ fn build_quit_tab(
     api: &SettingsPagesApi,
     page_id: u32,
     snap: LiveConfigSnapshot,
+    strings: &'static SettingsStrings,
+    bg_options: &'static [*const c_char; 6],
 ) -> Option<(u32, u32, u32, u32, u32)> {
     let mut tab_quit = 0u32;
     let mut sec_behavior = 0u32;
@@ -399,7 +396,7 @@ fn build_quit_tab(
         if (api.tab_add)(
             api.ctx,
             page_id,
-            c"Quit & Alert".as_ptr(),
+            strings.tab_quit.as_ptr(),
             &raw mut tab_quit,
         ) != VISE_OK
             || tab_quit == 0
@@ -409,7 +406,7 @@ fn build_quit_tab(
         if (api.section_add)(
             api.ctx,
             tab_quit,
-            c"Quit Behavior".as_ptr(),
+            strings.section_quit_behavior.as_ptr(),
             &raw mut sec_behavior,
         ) != VISE_OK
             || sec_behavior == 0
@@ -420,8 +417,8 @@ fn build_quit_tab(
             api,
             sec_behavior,
             &make_bool_desc(
-                c"Save Before Quit",
-                c"Offer Save and Quit alongside Quit Without Saving in the confirmation screen. Off uses the classic YES / NO prompt.",
+                strings.save_before_quit_label,
+                strings.save_before_quit_help,
                 i32::from(snap.save_before_quit),
                 1,
             ),
@@ -430,8 +427,8 @@ fn build_quit_tab(
             api,
             sec_behavior,
             &make_bool_desc(
-                c"Skip Confirmation",
-                c"Exit immediately when selecting Quit Game in the Pause Menu without showing the confirmation screen.",
+                strings.skip_confirmation_label,
+                strings.skip_confirmation_help,
                 i32::from(snap.skip_confirmation),
                 0,
             ),
@@ -440,8 +437,8 @@ fn build_quit_tab(
             api,
             sec_behavior,
             &make_bool_desc(
-                c"Native Full-Screen Alert",
-                c"Use the game's full-screen alert backdrop instead of the compact overlay panel whenever supported.",
+                strings.native_alert_label,
+                strings.native_alert_help,
                 i32::from(snap.native_alert),
                 1,
             ),
@@ -450,7 +447,7 @@ fn build_quit_tab(
         if (api.section_add)(
             api.ctx,
             tab_quit,
-            c"Alert Background".as_ptr(),
+            strings.section_alert_background.as_ptr(),
             &raw mut sec_background,
         ) != VISE_OK
             || sec_background == 0
@@ -461,8 +458,8 @@ fn build_quit_tab(
             api,
             sec_background,
             &make_bool_desc(
-                c"Randomize Alert Background",
-                c"Show a different random background picture (1-6) every time the quit alert opens, never repeating the last one.",
+                strings.alert_bg_random_label,
+                strings.alert_bg_random_help,
                 i32::from(snap.alert_background_random),
                 1,
             ),
@@ -471,9 +468,9 @@ fn build_quit_tab(
             api,
             sec_background,
             &make_list_desc(
-                c"Alert Background",
-                c"Static picture behind the full-screen quit alert (Picture 1-6). Changing this turns off Randomize Alert Background.",
-                &BACKGROUND_OPTIONS,
+                strings.alert_bg_label,
+                strings.alert_bg_help,
+                bg_options,
                 bg_to_list_index(snap.alert_background),
                 1,
             ),
@@ -492,13 +489,20 @@ fn build_options_tab(
     api: &SettingsPagesApi,
     page_id: u32,
     snap: LiveConfigSnapshot,
+    strings: &'static SettingsStrings,
+    lang_options: &'static [*const c_char; 14],
 ) -> Option<(u32, u32, u32)> {
     let mut tab_options = 0u32;
     let mut sec_general = 0u32;
     let mut sec_updates = 0u32;
     // SAFETY: `api` and `page_id` are valid; all labels/help/option pointers are `'static`.
     unsafe {
-        if (api.tab_add)(api.ctx, page_id, c"Options".as_ptr(), &raw mut tab_options) != VISE_OK
+        if (api.tab_add)(
+            api.ctx,
+            page_id,
+            strings.tab_options.as_ptr(),
+            &raw mut tab_options,
+        ) != VISE_OK
             || tab_options == 0
         {
             return None;
@@ -506,7 +510,7 @@ fn build_options_tab(
         if (api.section_add)(
             api.ctx,
             tab_options,
-            c"Language".as_ptr(),
+            strings.section_language.as_ptr(),
             &raw mut sec_general,
         ) != VISE_OK
             || sec_general == 0
@@ -517,9 +521,9 @@ fn build_options_tab(
             api,
             sec_general,
             &make_list_desc(
-                c"Language",
-                c"Language for the Pause Menu entry, quit confirmation screen, and alerts. Auto follows the game's own language.",
-                &LANGUAGE_OPTIONS,
+                strings.language_label,
+                strings.language_help,
+                lang_options,
                 lang_to_list_index(snap.language),
                 0,
             ),
@@ -527,7 +531,7 @@ fn build_options_tab(
         if (api.section_add)(
             api.ctx,
             tab_options,
-            c"Updates".as_ptr(),
+            strings.section_updates.as_ptr(),
             &raw mut sec_updates,
         ) != VISE_OK
             || sec_updates == 0
@@ -538,8 +542,8 @@ fn build_options_tab(
             api,
             sec_updates,
             &make_bool_desc(
-                c"Check for Updates",
-                c"Check GitHub Releases once on startup and show a brief in-game toast when a newer NativeQuit version is out.",
+                strings.check_updates_label,
+                strings.check_updates_help,
                 i32::from(snap.check_updates),
                 1,
             ),
@@ -548,8 +552,8 @@ fn build_options_tab(
             api,
             sec_updates,
             &make_bool_desc(
-                c"Warn Outdated VISE",
-                c"Show a startup warning if the installed VISE version is below this release's minimum or recommended version.",
+                strings.warn_outdated_vise_label,
+                strings.warn_outdated_vise_help,
                 i32::from(snap.warn_outdated_vise),
                 1,
             ),
@@ -558,17 +562,28 @@ fn build_options_tab(
     }
 }
 
-fn build_page(api: SettingsPagesApi, snap: LiveConfigSnapshot) -> Option<NativePageHandles> {
+fn build_page(
+    api: SettingsPagesApi,
+    snap: LiveConfigSnapshot,
+    lang: Lang,
+) -> Option<NativePageHandles> {
+    let strings = settings_lang::table(lang);
+    let bg_options = settings_lang::background_option_ptrs(lang);
+    let lang_options = settings_lang::language_option_ptrs(lang);
     let mut page_id = 0u32;
     // SAFETY: `api` was validated from `vise_core_get_gameui_api` and labels are static CStrs.
     unsafe {
-        if (api.page_create)(api.ctx, c"Native Quit".as_ptr(), &raw mut page_id) != VISE_OK
+        if (api.page_create)(
+            api.ctx,
+            settings_lang::PAGE_TITLE.as_ptr(),
+            &raw mut page_id,
+        ) != VISE_OK
             || page_id == 0
         {
             return None;
         }
     }
-    let built = build_quit_tab(&api, page_id, snap).and_then(
+    let built = build_quit_tab(&api, page_id, snap, strings, bg_options).and_then(
         |(
             save_before_quit_id,
             skip_confirmation_id,
@@ -576,7 +591,7 @@ fn build_page(api: SettingsPagesApi, snap: LiveConfigSnapshot) -> Option<NativeP
             alert_bg_random_id,
             alert_bg_id,
         )| {
-            build_options_tab(&api, page_id, snap).map(
+            build_options_tab(&api, page_id, snap, strings, lang_options).map(
                 |(language_id, check_updates_id, warn_outdated_vise_id)| NativePageHandles {
                     api,
                     page_id,
@@ -702,6 +717,36 @@ fn poll_rows_and_apply(h: &NativePageHandles) {
     }
 }
 
+fn destroy_existing_page(guard: &mut ControllerState) -> Option<SettingsPagesApi> {
+    guard.built_lang = None;
+    guard.opened_at = None;
+    guard.seen_open = false;
+    NATIVE_ACTIVE.store(false, Ordering::Release);
+    let old = guard.handles.take()?;
+    // SAFETY: `old.api` and `old.page_id` belong to our live native settings page.
+    unsafe {
+        let _ = (old.api.page_destroy)(old.api.ctx, old.page_id);
+    }
+    Some(old.api)
+}
+
+fn ensure_page_for_lang(
+    guard: &mut ControllerState,
+    snap: LiveConfigSnapshot,
+    target_lang: Lang,
+    resolve_api: impl FnOnce() -> Option<SettingsPagesApi>,
+) -> Option<NativePageHandles> {
+    let api = match plan_page_action(guard.handles.is_some(), guard.built_lang, target_lang) {
+        PageAction::Reuse => return guard.handles,
+        PageAction::Rebuild => destroy_existing_page(guard).or_else(resolve_api)?,
+        PageAction::BuildFresh => resolve_api()?,
+    };
+    let handles = build_page(api, snap, target_lang)?;
+    guard.handles = Some(handles);
+    guard.built_lang = Some(target_lang);
+    Some(handles)
+}
+
 /// Returns `true` when the active VISE runtime exposes the Native Settings Pages API.
 pub(crate) fn is_available() -> bool {
     SettingsPagesApi::resolve().is_some()
@@ -712,16 +757,9 @@ pub(crate) fn try_open_from_live_config() -> bool {
     config::reload_if_changed();
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
     let snap = config::snapshot();
-    if guard.handles.is_none() {
-        let Some(api) = SettingsPagesApi::resolve() else {
-            return false;
-        };
-        let Some(handles) = build_page(api, snap) else {
-            return false;
-        };
-        guard.handles = Some(handles);
-    }
-    let Some(h) = guard.handles else {
+    let Some(h) =
+        ensure_page_for_lang(&mut guard, snap, lang::current(), SettingsPagesApi::resolve)
+    else {
         return false;
     };
     sync_handles_from_snapshot(&h, snap);
@@ -789,16 +827,8 @@ pub(crate) fn on_tick_resumed() {
 
 /// Destroys the registered native Settings page on plugin shutdown / hot-reload.
 pub(crate) fn shutdown() {
-    NATIVE_ACTIVE.store(false, Ordering::Release);
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.opened_at = None;
-    guard.seen_open = false;
-    if let Some(h) = guard.handles.take() {
-        // SAFETY: `h.api` and `h.page_id` belong to our live native settings page.
-        unsafe {
-            let _ = (h.api.page_destroy)(h.api.ctx, h.page_id);
-        }
-    }
+    let _ = destroy_existing_page(&mut guard);
 }
 
 #[cfg(test)]
@@ -845,7 +875,10 @@ mod tests {
             Some(Lang::ZhTw),
             Some(Lang::Tr),
         ];
-        assert_eq!(all.len(), LANGUAGE_OPTIONS.len());
+        assert_eq!(
+            all.len(),
+            settings_lang::table(Lang::En).language_options.len()
+        );
         for (expected_idx, lang) in all.iter().enumerate() {
             let idx = lang_to_list_index(*lang);
             assert_eq!(idx, expected_idx as i32);
@@ -853,6 +886,259 @@ mod tests {
         }
         assert_eq!(list_index_to_lang(-1), None);
         assert_eq!(list_index_to_lang(99), None);
+    }
+
+    #[test]
+    fn page_action_plans_build_reuse_and_rebuild_on_language_change() {
+        assert_eq!(
+            plan_page_action(false, None, Lang::En),
+            PageAction::BuildFresh
+        );
+        assert_eq!(
+            plan_page_action(false, Some(Lang::En), Lang::En),
+            PageAction::BuildFresh
+        );
+        assert_eq!(
+            plan_page_action(true, Some(Lang::En), Lang::En),
+            PageAction::Reuse
+        );
+        assert_eq!(
+            plan_page_action(true, Some(Lang::En), Lang::Zh),
+            PageAction::Rebuild
+        );
+        assert_eq!(plan_page_action(true, None, Lang::En), PageAction::Rebuild);
+    }
+
+    #[derive(Default)]
+    struct MockSettingsRuntime {
+        next_id: u32,
+        fail_row_after: Option<usize>,
+        created_titles: Vec<String>,
+        destroyed_pages: Vec<u32>,
+        tab_labels: Vec<String>,
+        section_labels: Vec<String>,
+        row_labels: Vec<String>,
+        list_options: Vec<Vec<String>>,
+    }
+
+    impl MockSettingsRuntime {
+        fn alloc(&mut self) -> u32 {
+            self.next_id += 1;
+            self.next_id
+        }
+
+        fn api(&mut self) -> SettingsPagesApi {
+            SettingsPagesApi {
+                ctx: (&raw mut *self).cast::<c_void>(),
+                page_create: mock_page_create,
+                page_destroy: mock_page_destroy,
+                tab_add: mock_tab_add,
+                section_add: mock_section_add,
+                row_add: mock_row_add,
+                row_set_int: mock_row_set_int,
+                row_poll: mock_row_poll,
+                page_open: mock_page_open,
+                page_is_open: mock_page_is_open,
+            }
+        }
+    }
+
+    unsafe extern "C" fn mock_page_create(
+        ctx: *mut c_void,
+        title: *const c_char,
+        out_id: *mut u32,
+    ) -> i32 {
+        // SAFETY: `ctx`, `title`, and `out_id` come from our unit-test `MockSettingsRuntime`.
+        unsafe {
+            let rt = &mut *ctx.cast::<MockSettingsRuntime>();
+            rt.created_titles
+                .push(CStr::from_ptr(title).to_string_lossy().into_owned());
+            *out_id = rt.alloc();
+        }
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_page_destroy(ctx: *mut c_void, page_id: u32) -> i32 {
+        // SAFETY: `ctx` points to the live unit-test `MockSettingsRuntime`.
+        unsafe {
+            let rt = &mut *ctx.cast::<MockSettingsRuntime>();
+            rt.destroyed_pages.push(page_id);
+        }
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_tab_add(
+        ctx: *mut c_void,
+        _page_id: u32,
+        label: *const c_char,
+        out_id: *mut u32,
+    ) -> i32 {
+        // SAFETY: `ctx`, `label`, and `out_id` come from our unit-test `MockSettingsRuntime`.
+        unsafe {
+            let rt = &mut *ctx.cast::<MockSettingsRuntime>();
+            rt.tab_labels
+                .push(CStr::from_ptr(label).to_string_lossy().into_owned());
+            *out_id = rt.alloc();
+        }
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_section_add(
+        ctx: *mut c_void,
+        _tab_id: u32,
+        label: *const c_char,
+        out_id: *mut u32,
+    ) -> i32 {
+        // SAFETY: `ctx`, `label`, and `out_id` come from our unit-test `MockSettingsRuntime`.
+        unsafe {
+            let rt = &mut *ctx.cast::<MockSettingsRuntime>();
+            rt.section_labels
+                .push(CStr::from_ptr(label).to_string_lossy().into_owned());
+            *out_id = rt.alloc();
+        }
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_row_add(
+        ctx: *mut c_void,
+        _section_id: u32,
+        desc: *const ViseGameUiSettingsRowDesc,
+        out_id: *mut u32,
+    ) -> i32 {
+        // SAFETY: `ctx`, `desc`, and `out_id` come from our unit-test `MockSettingsRuntime`.
+        unsafe {
+            let rt = &mut *ctx.cast::<MockSettingsRuntime>();
+            if rt.fail_row_after.is_some_and(|n| rt.row_labels.len() >= n) {
+                return -1;
+            }
+            let d = &*desc;
+            rt.row_labels
+                .push(CStr::from_ptr(d.label).to_string_lossy().into_owned());
+            if d.kind == VISE_SETTINGS_ROW_LIST && !d.options.is_null() {
+                let raw = std::slice::from_raw_parts(d.options, d.option_count as usize);
+                let opts = raw
+                    .iter()
+                    .map(|p| CStr::from_ptr(*p).to_string_lossy().into_owned())
+                    .collect();
+                rt.list_options.push(opts);
+            }
+            *out_id = rt.alloc();
+        }
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_row_set_int(_ctx: *mut c_void, _row_id: u32, _val: i32) -> i32 {
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_row_poll(
+        _ctx: *mut c_void,
+        _row_id: u32,
+        _val: *mut i32,
+        _fval: *mut f32,
+        _changed: *mut i32,
+    ) -> i32 {
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_page_open(_ctx: *mut c_void, _page_id: u32) -> i32 {
+        VISE_OK
+    }
+
+    unsafe extern "C" fn mock_page_is_open(
+        _ctx: *mut c_void,
+        _page_id: u32,
+        out_open: *mut i32,
+    ) -> i32 {
+        // SAFETY: `out_open` is a valid stack pointer in tests.
+        unsafe {
+            *out_open = 0;
+        }
+        VISE_OK
+    }
+
+    fn default_snap() -> LiveConfigSnapshot {
+        LiveConfigSnapshot {
+            save_before_quit: true,
+            skip_confirmation: false,
+            native_alert: true,
+            alert_background_random: true,
+            alert_background: 2,
+            language: None,
+            check_updates: true,
+            warn_outdated_vise: true,
+        }
+    }
+
+    #[test]
+    fn controller_destroys_and_rebuilds_page_when_language_changes() {
+        let mut rt = MockSettingsRuntime::default();
+        let api = rt.api();
+        let mut state = ControllerState {
+            handles: None,
+            built_lang: None,
+            opened_at: None,
+            seen_open: false,
+        };
+        let snap = default_snap();
+
+        let first = ensure_page_for_lang(&mut state, snap, Lang::En, || Some(api)).unwrap();
+        assert_eq!(state.built_lang, Some(Lang::En));
+        assert!(rt.destroyed_pages.is_empty());
+
+        let reused = ensure_page_for_lang(&mut state, snap, Lang::En, || None).unwrap();
+        assert_eq!(reused.page_id, first.page_id);
+        assert!(rt.destroyed_pages.is_empty());
+
+        let rebuilt = ensure_page_for_lang(&mut state, snap, Lang::Zh, || None).unwrap();
+        assert_ne!(rebuilt.page_id, first.page_id);
+        assert_eq!(state.built_lang, Some(Lang::Zh));
+        assert_eq!(rt.destroyed_pages, vec![first.page_id]);
+
+        assert!(destroy_existing_page(&mut state).is_some());
+        assert!(state.handles.is_none());
+        assert_eq!(state.built_lang, None);
+        assert_eq!(rt.destroyed_pages, vec![first.page_id, rebuilt.page_id]);
+    }
+
+    #[test]
+    fn build_page_passes_localized_labels_and_options_to_vise() {
+        let mut rt = MockSettingsRuntime::default();
+        let api = rt.api();
+        let snap = default_snap();
+
+        assert!(build_page(api, snap, Lang::En).is_some());
+        assert!(build_page(api, snap, Lang::Zh).is_some());
+        assert_eq!(rt.created_titles, vec!["Native Quit", "Native Quit"]);
+        assert_eq!(
+            rt.tab_labels,
+            vec!["Quit & Alert", "Options", "退出与提示", "选项"]
+        );
+        assert_eq!(rt.row_labels.len(), 16);
+        assert_eq!(rt.list_options[0][0], "Picture 1");
+        assert_eq!(rt.list_options[1][0], "Auto (Follow Game)");
+        assert_eq!(rt.list_options[2][0], "图片 1");
+        assert_eq!(rt.list_options[3][0], "自动（跟随游戏）");
+    }
+
+    #[test]
+    fn partial_rebuild_failure_destroys_partial_page_and_clears_state() {
+        let mut rt = MockSettingsRuntime {
+            fail_row_after: Some(2),
+            ..Default::default()
+        };
+        let api = rt.api();
+        let mut state = ControllerState {
+            handles: None,
+            built_lang: None,
+            opened_at: None,
+            seen_open: false,
+        };
+        let built = ensure_page_for_lang(&mut state, default_snap(), Lang::Ja, || Some(api));
+        assert!(built.is_none());
+        assert!(state.handles.is_none());
+        assert_eq!(state.built_lang, None);
+        assert_eq!(rt.destroyed_pages.len(), 1);
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod native_alert;
 mod native_settings;
 mod quit_modal;
 mod save_flow;
+mod settings_lang;
 mod sony_hid;
 mod update_check;
 mod vise;

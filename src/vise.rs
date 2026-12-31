@@ -3729,10 +3729,12 @@ unsafe fn show_hud_hint(
     body: &str,
     seconds: f32,
 ) -> bool {
-    let Ok(title_c) = CString::new(title) else {
+    let clamped_title = crate::lang::clamp_bytes(title, 255);
+    let clamped_body = crate::lang::clamp_bytes(body, 255);
+    let Ok(title_c) = CString::new(clamped_title) else {
         return false;
     };
-    let Ok(body_c) = CString::new(body) else {
+    let Ok(body_c) = CString::new(clamped_body) else {
         return false;
     };
     let mut ctx = ViseNativeCtx {
@@ -3951,7 +3953,11 @@ fn register_settings_entry_if_supported(
     host_ptr_raw: *const ViseHostHeader,
     reg_pause: ViseRegisterPauseEntryFn,
 ) {
-    if session.settings_entry.is_some() || !crate::native_settings::is_available() {
+    if session.settings_entry.is_some() {
+        SETTINGS_ENTRY_REGISTERED.store(true, Ordering::Release);
+        return;
+    }
+    if !crate::native_settings::is_available() {
         return;
     }
     let desc = VisePauseEntryDesc {
@@ -3989,6 +3995,16 @@ fn register_settings_entry_if_supported(
             ),
         );
     }
+}
+
+/// Clears the swapped Pause Menu entry handle while preserving whether the separate
+/// VISE Plugins Settings entry is still registered.
+fn clear_pause_entry_for_resync(
+    pause_entry: &mut Option<ViseHandle>,
+    settings_entry: Option<ViseHandle>,
+) -> bool {
+    *pause_entry = None;
+    settings_entry.is_some()
 }
 
 /// Replaces the Pause Menu entry after the language changed while playing. The
@@ -4036,11 +4052,12 @@ fn sync_pause_entry_label() {
             }
             return;
         }
-        session.pause_entry = None;
+        let settings_still_registered =
+            clear_pause_entry_for_resync(&mut session.pause_entry, session.settings_entry);
         // Without clearing this, the registration below would be skipped as
         // "already done" and the entry would simply vanish from the Pause Menu.
         PAUSE_ENTRY_DONE.store(false, Ordering::Release);
-        SETTINGS_ENTRY_REGISTERED.store(false, Ordering::Release);
+        SETTINGS_ENTRY_REGISTERED.store(settings_still_registered, Ordering::Release);
         REGISTERED_LABEL_LANG.store(u8::MAX, Ordering::Release);
         true
     };
@@ -5249,5 +5266,80 @@ mod toast_board_tests {
         assert!(!should_use_unified_backdrop(false, true));
         assert!(!should_use_unified_backdrop(true, false));
         assert!(!should_use_unified_backdrop(false, false));
+    }
+
+    #[test]
+    fn pause_label_resync_preserves_settings_entry_registration() {
+        let mut pause = Some(ViseHandle {
+            id: 1,
+            generation: 1,
+        });
+        let settings = Some(ViseHandle {
+            id: 2,
+            generation: 1,
+        });
+        assert!(clear_pause_entry_for_resync(&mut pause, settings));
+        assert!(pause.is_none());
+
+        let mut pause_only = Some(ViseHandle {
+            id: 3,
+            generation: 1,
+        });
+        assert!(!clear_pause_entry_for_resync(&mut pause_only, None));
+        assert!(pause_only.is_none());
+    }
+
+    #[test]
+    fn show_hud_hint_clamps_title_and_body_to_255_bytes() {
+        struct Captured {
+            title: String,
+            body: String,
+        }
+        unsafe extern "C" fn capture_invoke(
+            ctx: *mut c_void,
+            hash: u64,
+            native_ctx: *mut ViseNativeCtx,
+        ) -> i32 {
+            assert_eq!(hash, VISE_SHOW_HINT_HASH);
+            // SAFETY: test passes valid pointers to `Captured` and `ViseNativeCtx` containing C strings.
+            unsafe {
+                let out = &mut *ctx.cast::<Captured>();
+                let nctx = &mut *native_ctx;
+                let title_c = std::ffi::CStr::from_ptr(nctx.args[0] as *const i8);
+                let body_c = std::ffi::CStr::from_ptr(nctx.args[1] as *const i8);
+                out.title = title_c.to_str().unwrap().to_string();
+                out.body = body_c.to_str().unwrap().to_string();
+                nctx.return_count = 1;
+                nctx.returns[0] = 1;
+            }
+            VISE_OK
+        }
+
+        let mut captured = Captured {
+            title: String::new(),
+            body: String::new(),
+        };
+        let host = ViseHostHeader {
+            size: size_of::<ViseHostHeader>() as u32,
+            abi_major: 1,
+            abi_minor: 10,
+            ctx: (&raw mut captured).cast::<c_void>(),
+        };
+        let long_title = "测".repeat(120); // 360 bytes UTF-8
+        let long_body = "x".repeat(400);
+        // SAFETY: `host` points to valid test state and `capture_invoke` matches `ViseInvokeNativeFn`.
+        let ok = unsafe {
+            show_hud_hint(
+                &raw const host,
+                capture_invoke,
+                &long_title,
+                &long_body,
+                5.0,
+            )
+        };
+        assert!(ok);
+        assert!(captured.title.len() <= 255);
+        assert_eq!(captured.title.len(), 255);
+        assert_eq!(captured.body.len(), 255);
     }
 }
