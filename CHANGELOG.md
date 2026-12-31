@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1](https://github.com/0xAuro/NativeQuit/compare/v0.7.0...v0.7.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* keep the same randomized exit background visible when switching to the Saving screen after choosing Save and Quit ([e80ff86](https://github.com/0xAuro/NativeQuit/commit/e80ff8673027db3c27f5d5448db06c3bfd2850cf))
+
 ## [0.7.0](https://github.com/0xAuro/NativeQuit/compare/v0.6.0...v0.7.0) (2026-12-31)
 
 
