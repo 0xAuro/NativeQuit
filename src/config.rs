@@ -15,8 +15,8 @@ static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
 static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
 static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
 static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(true);
-static LAST_RANDOM_BACKGROUND: AtomicU8 = AtomicU8::new(0);
 static RANDOM_BG_COUNTER: AtomicU64 = AtomicU64::new(0);
+static RANDOM_BG_DECK: Mutex<BackgroundDeck> = Mutex::new(BackgroundDeck::new());
 static INI_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
 /// The picture behind most of the game's own alerts.
 const DEFAULT_ALERT_BACKGROUND: u8 = 2;
@@ -760,50 +760,112 @@ pub fn alert_background_random_enabled() -> bool {
     NATIVE_ALERT.load(Ordering::Relaxed) && ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed)
 }
 
-/// Pure: deterministically maps any `seed` to an alert background picture in `1..=count`,
-/// never repeating `last` when `last` is already a valid picture (`1..=count`).
-/// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all pictures.
-fn mix_seed_to_background(seed: u64, last: u8, count: u8) -> u8 {
-    let total = count.max(2);
-    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+/// `SplitMix64` step used to drive unbiased Fisher-Yates shuffles.
+const fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    if (1..=total).contains(&last) {
-        let pick = 1 + (z % u64::from(total - 1)) as u8;
-        if pick >= last {
-            pick + 1
-        } else {
-            pick
+    z ^ (z >> 31)
+}
+
+const MAX_BG_DECK_LEN: usize = crate::native_alert::MAX_BACKGROUND_COUNT as usize;
+const RECENT_GUARD_LEN: usize = 4;
+
+/// Pure Fisher-Yates shuffle bag for randomized alert backgrounds.
+///
+/// Deals every picture `1..=count` in a uniformly random permutation before reshuffling,
+/// so every picture is guaranteed to appear once per cycle with zero starvation. Across a
+/// reshuffle boundary, none of the last `min(4, count / 2)` shown pictures can appear in
+/// the leading slots of the next deck.
+struct BackgroundDeck {
+    order: [u8; MAX_BG_DECK_LEN],
+    len: usize,
+    pos: usize,
+    recent: [u8; RECENT_GUARD_LEN],
+    recent_len: usize,
+}
+
+impl BackgroundDeck {
+    const fn new() -> Self {
+        Self {
+            order: [0; MAX_BG_DECK_LEN],
+            len: 0,
+            pos: 0,
+            recent: [0; RECENT_GUARD_LEN],
+            recent_len: 0,
         }
-    } else {
-        1 + (z % u64::from(total)) as u8
+    }
+
+    fn is_recent(&self, pic: u8, guard: usize) -> bool {
+        let n = self.recent_len.min(guard);
+        let start = self.recent_len - n;
+        self.recent[start..self.recent_len].contains(&pic)
+    }
+
+    fn push_recent(&mut self, pic: u8) {
+        if self.recent_len < RECENT_GUARD_LEN {
+            self.recent[self.recent_len] = pic;
+            self.recent_len += 1;
+        } else {
+            self.recent.copy_within(1..RECENT_GUARD_LEN, 0);
+            self.recent[RECENT_GUARD_LEN - 1] = pic;
+        }
+    }
+
+    fn reshuffle(&mut self, seed: u64, total: usize) {
+        for (i, slot) in self.order.iter_mut().take(total).enumerate() {
+            *slot = (i + 1) as u8;
+        }
+        let mut rng = seed ^ 0xA076_1D64_78BD_642F;
+        for i in (1..total).rev() {
+            let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+            self.order.swap(i, j);
+        }
+        // Keep the leading slots of a freshly reshuffled deck disjoint from the most recent picks.
+        let guard = self.recent_len.min(total / 2);
+        if guard > 0 {
+            for slot in 0..guard {
+                if self.is_recent(self.order[slot], guard) {
+                    if let Some(cand) =
+                        (guard..total).find(|&k| !self.is_recent(self.order[k], guard))
+                    {
+                        self.order.swap(slot, cand);
+                    }
+                }
+            }
+        }
+        self.len = total;
+        self.pos = 0;
+    }
+
+    fn next(&mut self, seed: u64, count: u8) -> u8 {
+        let total = usize::from(count.clamp(2, crate::native_alert::MAX_BACKGROUND_COUNT));
+        if self.len != total || self.pos >= self.len {
+            self.reshuffle(seed, total);
+        }
+        let pick = self.order[self.pos];
+        self.pos += 1;
+        self.push_recent(pick);
+        pick
     }
 }
 
-/// Picks a uniformly random alert background picture (`1..=20`, or `1..=6` on fallback),
-/// seeded from the current clock and a monotonic counter, guaranteeing consecutive opens never
-/// repeat the same picture.
+/// Picks the next randomized alert background picture (`1..=20`, or `1..=6` on fallback)
+/// from a Fisher-Yates shuffle bag so every picture is shown once per full cycle before
+/// reshuffling, and the last 4 pictures never immediately repeat across a reshuffle boundary.
 pub fn random_alert_background() -> u8 {
     let count = crate::native_alert::active_background_count();
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let step = RANDOM_BG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let seed = clock ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut last = LAST_RANDOM_BACKGROUND.load(Ordering::Relaxed);
-    loop {
-        let next = mix_seed_to_background(seed, last, count);
-        match LAST_RANDOM_BACKGROUND.compare_exchange_weak(
-            last,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return next,
-            Err(observed) => last = observed,
-        }
-    }
+    let pid = u64::from(std::process::id());
+    let seed = clock ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pid.rotate_left(17);
+    let mut deck = RANDOM_BG_DECK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    deck.next(seed, count)
 }
 
 #[cfg(test)]
@@ -1000,50 +1062,48 @@ language = en
 
     #[test]
     fn random_background_covers_every_picture_and_never_repeats_last() {
-        use super::{mix_seed_to_background, random_alert_background};
+        use super::{random_alert_background, BackgroundDeck};
 
         for count in [6u8, 20u8] {
-            for seed in [0, 1, 7, 12_345, u64::MAX] {
-                let bg = mix_seed_to_background(seed, 0, count);
-                assert!(
-                    (1..=count).contains(&bg),
-                    "seed {seed} produced out-of-range {bg} for count={count}"
-                );
-            }
-            assert_eq!(
-                mix_seed_to_background(42, 0, count),
-                mix_seed_to_background(42, 0, count),
-                "same seed maps to the same picture"
-            );
-            let mut seen = vec![false; usize::from(count) + 1];
-            for seed in 0..6_000u64 {
-                seen[usize::from(mix_seed_to_background(seed, 0, count))] = true;
-            }
-            for (picture, selected) in seen.iter().enumerate().skip(1) {
-                assert!(
-                    *selected,
-                    "picture {picture} never selected for count={count}"
-                );
-            }
-            for last in 1..=count {
-                let mut seen_other = vec![false; usize::from(count) + 1];
-                for seed in 0..5_000u64 {
-                    let next = mix_seed_to_background(seed, last, count);
+            let mut deck = BackgroundDeck::new();
+            let guard = usize::from(count / 2).min(4);
+            let mut prev_tail: Vec<u8> = Vec::new();
+            for cycle in 0..8u64 {
+                let mut seen = vec![false; usize::from(count) + 1];
+                let mut cycle_picks = Vec::with_capacity(usize::from(count));
+                for step in 0..u64::from(count) {
+                    let entropy = cycle.wrapping_mul(10_007).wrapping_add(step);
+                    let pic = deck.next(entropy, count);
                     assert!(
-                        (1..=count).contains(&next) && next != last,
-                        "seed {seed} repeated last={last} or went out of range ({next})"
+                        (1..=count).contains(&pic),
+                        "out-of-range pic {pic} for count={count}"
                     );
-                    seen_other[usize::from(next)] = true;
-                }
-                for picture in 1..=count {
-                    assert_eq!(
-                        seen_other[usize::from(picture)],
-                        picture != last,
-                        "picture {picture} coverage wrong for last={last} count={count}"
+                    assert!(
+                        !seen[usize::from(pic)],
+                        "duplicate pic {pic} within single cycle {cycle} (count={count})"
                     );
+                    seen[usize::from(pic)] = true;
+                    cycle_picks.push(pic);
                 }
+                // Every picture 1..=count appeared exactly once in this cycle.
+                for (pic, hit) in seen.iter().enumerate().skip(1) {
+                    assert!(*hit, "pic {pic} missing in cycle {cycle} (count={count})");
+                }
+                // Leading `guard` picks of the new cycle never repeat the trailing `guard` picks
+                // of the previous cycle.
+                if !prev_tail.is_empty() {
+                    for &head in &cycle_picks[..guard] {
+                        assert!(
+                            !prev_tail.contains(&head),
+                            "reshuffle boundary repeated recent pic {head} (prev_tail={prev_tail:?}, head={:?})",
+                            &cycle_picks[..guard]
+                        );
+                    }
+                }
+                prev_tail = cycle_picks[cycle_picks.len() - guard..].to_vec();
             }
         }
+
         let mut prev = random_alert_background();
         assert!((1..=crate::native_alert::MAX_BACKGROUND_COUNT).contains(&prev));
         for _ in 0..50 {
