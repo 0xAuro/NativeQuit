@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0](https://github.com/0xAuro/NativeQuit/compare/v0.6.0...v0.7.0) (2026-12-31)
+
+
+### Features
+
+* expand full-screen quit alert backgrounds from 6 to 20 native silhouettes (yacht, sports car, city skyline, beach umbrellas, seaplane, martini, pistol, palms, and more) in both random and static modes ([ad1d400](https://github.com/0xAuro/NativeQuit/commit/ad1d400a2a13d76e92e38cccb711061b980f860c))
+* **lang:** localize the in-game Native Quit settings page across all 13 languages and refresh it when the language changes ([88d6da1](https://github.com/0xAuro/NativeQuit/commit/88d6da174bd8e88328a667c46d7f317e8aab23a3))
+
+
+### Bug Fixes
+
+* **lang:** improve CJK punctuation, Simplified Chinese wording, early menu language detection, and overlapping CJK toast rendering ([88d6da1](https://github.com/0xAuro/NativeQuit/commit/88d6da174bd8e88328a667c46d7f317e8aab23a3))
+
 ## [0.6.0](https://github.com/0xAuro/NativeQuit/compare/v0.5.1...v0.6.0) (2026-12-29)
 
 
