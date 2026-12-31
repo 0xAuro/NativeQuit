@@ -6,7 +6,7 @@
 //! calls cleanly return `false` so the caller falls back to the drawn panel or buttoned alert.
 
 use std::ffi::{c_char, c_void, CString};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -24,6 +24,122 @@ const STATUS_UNAVAILABLE: i32 = 7;
 const SLOT_A: i32 = 1;
 const SLOT_B: i32 = 2;
 const SLOT_X: i32 = 3;
+
+/// Number of stock alert background pictures exposed directly by VISE `page_show`.
+pub const STOCK_BACKGROUND_COUNT: u8 = 6;
+
+/// Additional native `2048x1024` UI backdrop silhouettes from the game's UI texture pack
+/// (indices `7..=20`), unlocked via a byte-verified VISE `register_hook` on
+/// `AlertManager::push_alert` (automatically falls back to `1..=6` if unavailable).
+pub const EXTRA_BACKGROUND_TEX64: [u64; 14] = [
+    0x2B46_658C_802F_5F81, // 7: Yacht
+    0x67A5_0617_BE78_A3E1, // 8: Sports car
+    0x5632_6549_F92C_574A, // 9: City skyline & beach
+    0x5632_B824_A31C_F17B, // 10: Beach umbrellas & birds
+    0x14F4_5A4B_F987_1EBF, // 11: Overhead beach chairs & umbrellas
+    0x39E0_4DE0_AAA6_245C, // 12: Seaplane
+    0x2F25_AF71_ECA5_0400, // 13: Art-deco building
+    0x9B2E_1E6A_ACAE_71DD, // 14: Sunglasses & martini glass
+    0xC349_9042_AD5E_6178, // 15: Pistol, magazine & bullets
+    0x069C_B2AD_A383_E40D, // 16: Tall marsh grass
+    0x519E_AB54_449A_40F8, // 17: Single palm tree
+    0x7186_C9C8_F9D8_6E69, // 18: Twin palm trees
+    0x0FEC_7BA4_0B8B_26DA, // 19: Palm fronds
+    0x81D6_3CAC_5CB4_3C34, // 20: Pool ladder
+];
+
+/// Total number of selectable alert backgrounds (`1..=20`).
+pub const MAX_BACKGROUND_COUNT: u8 = STOCK_BACKGROUND_COUNT + EXTRA_BACKGROUND_TEX64.len() as u8;
+
+/// Byte-verified entry of `AlertManager::push_alert(mgr, desc)` (build 1.0.2.1).
+pub(crate) const PUSH_ALERT_RVA: u64 = 0x0235_9100;
+pub(crate) const PUSH_ALERT_EXPECTED: [u8; 16] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0xB1, 0x08,
+];
+/// Offset of the 64-bit background texture ID inside the stack-allocated `AlertDesc` passed to
+/// `AlertManager::push_alert`.
+const PUSH_ALERT_TEX64_OFFSET: usize = 0x18;
+
+type PushAlertFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+static ORIG_PUSH_ALERT: AtomicUsize = AtomicUsize::new(0);
+static PUSH_ALERT_HOOKED: AtomicBool = AtomicBool::new(false);
+static PENDING_BG_TEX64: AtomicU64 = AtomicU64::new(0);
+
+/// Detour registered via VISE `register_hook` on `AlertManager::push_alert`.
+///
+/// Only touches `desc + 0x18` when `NativeQuit` itself armed `PENDING_BG_TEX64` immediately
+/// before calling `page_show` or `page_update_buttons`; all game-owned alerts pass straight
+/// through unmodified.
+pub(crate) unsafe extern "C" fn push_alert_detour(mgr: *mut c_void, desc: *mut c_void) {
+    let tex64 = PENDING_BG_TEX64.swap(0, Ordering::AcqRel);
+    if tex64 != 0 && !desc.is_null() {
+        // SAFETY: `AlertManager::push_alert` always receives a valid stack `AlertDesc` whose
+        // 64-bit background texture ID lives at byte offset `0x18` (`mov [rdx+0x18], rbx`).
+        unsafe {
+            desc.cast::<u8>()
+                .add(PUSH_ALERT_TEX64_OFFSET)
+                .cast::<u64>()
+                .write_unaligned(tex64);
+        }
+    }
+    let orig = ORIG_PUSH_ALERT.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: VISE populates `ORIG_PUSH_ALERT` with a valid trampoline matching `PushAlertFn`
+        // before enabling the detour and keeps it callable for the lifetime of the process.
+        unsafe {
+            let f: PushAlertFn = std::mem::transmute(orig);
+            f(mgr, desc);
+        }
+    }
+}
+
+/// Records the trampoline returned by VISE `register_hook` and enables extra backgrounds (`7..=20`).
+pub(crate) fn set_push_alert_hook(orig: *mut c_void) {
+    if !orig.is_null() {
+        ORIG_PUSH_ALERT.store(orig as usize, Ordering::Release);
+        PUSH_ALERT_HOOKED.store(true, Ordering::Release);
+    }
+}
+
+/// Disables extra background overrides when the VISE hook is unregistered during shutdown.
+pub(crate) fn clear_push_alert_hook() {
+    PUSH_ALERT_HOOKED.store(false, Ordering::Release);
+    PENDING_BG_TEX64.store(0, Ordering::Release);
+}
+
+/// Returns the active background count (`20` when the extra-background hook is live, `6` otherwise).
+pub fn active_background_count() -> u8 {
+    if PUSH_ALERT_HOOKED.load(Ordering::Acquire) {
+        MAX_BACKGROUND_COUNT
+    } else {
+        STOCK_BACKGROUND_COUNT
+    }
+}
+
+/// Pure: resolves a user-chosen background index (`1..=20`) into `(vise_bg_slot, override_tex64)`.
+///
+/// Stock pictures (`1..=6`) pass straight through with `override_tex64 == 0`.
+/// Extra pictures (`7..=20`) pass stock slot `6` to VISE `page_show` and return their 64-bit
+/// silhouette texture hash when `extra_hook_active` is true, or wrap cleanly into `1..=6` when
+/// the hook is unavailable.
+pub(crate) const fn resolve_background(background: u8, extra_hook_active: bool) -> (u8, u64) {
+    let clamped = if background < 1 {
+        1
+    } else if background > MAX_BACKGROUND_COUNT {
+        MAX_BACKGROUND_COUNT
+    } else {
+        background
+    };
+    if clamped <= STOCK_BACKGROUND_COUNT {
+        (clamped, 0)
+    } else if extra_hook_active {
+        let idx = (clamped - STOCK_BACKGROUND_COUNT - 1) as usize;
+        (STOCK_BACKGROUND_COUNT, EXTRA_BACKGROUND_TEX64[idx])
+    } else {
+        (((clamped - 1) % STOCK_BACKGROUND_COUNT) + 1, 0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertChoice {
@@ -270,6 +386,9 @@ fn page_show_raw(heading: &str, body: &str, buttons: &[&str], background: u8) ->
     } else {
         btn_ptrs.as_ptr()
     };
+    let (vise_bg, tex64) =
+        resolve_background(background, PUSH_ALERT_HOOKED.load(Ordering::Acquire));
+    PENDING_BG_TEX64.store(tex64, Ordering::Release);
     let mut handle = 0u64;
     // SAFETY: validated `vise_gameui_api_v1::page_show` slot, non-null host ctx, and live C strings.
     let status = unsafe {
@@ -281,10 +400,11 @@ fn page_show_raw(heading: &str, body: &str, buttons: &[&str], background: u8) ->
             btn_ptr,
             btn_ptrs.len() as u32,
             0,
-            u32::from(background.min(6)),
+            u32::from(vise_bg),
             &raw mut handle,
         )
     };
+    PENDING_BG_TEX64.store(0, Ordering::Release);
     if status == STATUS_OK && handle != 0 {
         Ok(handle)
     } else {
@@ -294,6 +414,7 @@ fn page_show_raw(heading: &str, body: &str, buttons: &[&str], background: u8) ->
 
 fn page_update_buttons_raw(
     handle: u64,
+    background: u8,
     heading: &str,
     body: &str,
     buttons: &[&str],
@@ -320,6 +441,8 @@ fn page_update_buttons_raw(
     } else {
         btn_ptrs.as_ptr()
     };
+    let (_, tex64) = resolve_background(background, PUSH_ALERT_HOOKED.load(Ordering::Acquire));
+    PENDING_BG_TEX64.store(tex64, Ordering::Release);
     // SAFETY: validated `vise_gameui_api_v1::page_update_buttons` slot, non-null ctx, live C strings.
     let status = unsafe {
         let update_fn: PageUpdateButtonsFn = std::mem::transmute(function);
@@ -332,6 +455,7 @@ fn page_update_buttons_raw(
             btn_ptrs.len() as u32,
         )
     };
+    PENDING_BG_TEX64.store(0, Ordering::Release);
     if status == STATUS_OK {
         Ok(())
     } else {
@@ -467,7 +591,8 @@ fn update_or_show(
 ) -> bool {
     CLOSE_REQUESTED_MS.store(0, Ordering::Release);
     let current = ALERT.load(Ordering::Acquire);
-    if current != 0 && page_update_buttons_raw(current, heading, body, buttons).is_ok() {
+    if current != 0 && page_update_buttons_raw(current, background, heading, body, buttons).is_ok()
+    {
         ALERT_PHASE.store(phase as u8, Ordering::Release);
         return true;
     }
@@ -889,5 +1014,37 @@ mod tests {
         table[GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET..GAMEUI_PAGE_UPDATE_BUTTONS_OFFSET + 8]
             .copy_from_slice(&0usize.to_ne_bytes());
         assert_eq!(current_thread_can_manage_pages(&table), Some(false));
+    }
+
+    #[test]
+    fn resolve_background_maps_stock_extra_and_fallback_cleanly() {
+        use super::{
+            resolve_background, EXTRA_BACKGROUND_TEX64, MAX_BACKGROUND_COUNT,
+            STOCK_BACKGROUND_COUNT,
+        };
+        // Stock backgrounds (1..=6) pass through untouched whether hooked or not.
+        for bg in 1..=STOCK_BACKGROUND_COUNT {
+            assert_eq!(resolve_background(bg, true), (bg, 0));
+            assert_eq!(resolve_background(bg, false), (bg, 0));
+        }
+        // Extra backgrounds (7..=20) use stock slot 6 + their 64-bit texture hash when hooked.
+        for bg in (STOCK_BACKGROUND_COUNT + 1)..=MAX_BACKGROUND_COUNT {
+            let (slot, tex) = resolve_background(bg, true);
+            assert_eq!(slot, STOCK_BACKGROUND_COUNT);
+            assert_eq!(
+                tex,
+                EXTRA_BACKGROUND_TEX64[(bg - STOCK_BACKGROUND_COUNT - 1) as usize]
+            );
+            assert_ne!(tex, 0);
+        }
+        // When the hook is unavailable, extra indices wrap safely into 1..=6 with zero override.
+        assert_eq!(resolve_background(7, false), (1, 0));
+        assert_eq!(resolve_background(20, false), (2, 0));
+        // Out-of-range inputs clamp safely.
+        assert_eq!(resolve_background(0, true), (1, 0));
+        assert_eq!(
+            resolve_background(99, true),
+            (STOCK_BACKGROUND_COUNT, EXTRA_BACKGROUND_TEX64[13])
+        );
     }
 }

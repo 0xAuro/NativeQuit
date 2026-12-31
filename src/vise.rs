@@ -292,6 +292,25 @@ const TARGET_IMAGE_OFF: usize = 96;
 const REGISTER_SCRIPT_OFF: usize = 128;
 const UNREGISTER_SCRIPT_OFF: usize = 136;
 const SCRIPT_WAIT_OFF: usize = 144;
+/// Host API slots of the ABI 1.6 hook entries inside `vise_host_api_v1`.
+const REGISTER_HOOK_OFF: usize = 216;
+const UNREGISTER_HOOK_OFF: usize = 224;
+
+#[repr(C)]
+struct ViseHookDesc {
+    size: u32,
+    flags: u32,
+    target_rva: u64,
+    detour: *mut c_void,
+    original: *mut *mut c_void,
+    expected: *const u8,
+    expected_len: u32,
+    reserved: u32,
+}
+
+type ViseRegisterHookFn =
+    unsafe extern "C" fn(*mut c_void, *const ViseHookDesc, *mut ViseHandle) -> i32;
+type ViseUnregisterHookFn = unsafe extern "C" fn(*mut c_void, ViseHandle) -> i32;
 
 #[repr(C)]
 pub struct ViseStrView {
@@ -790,6 +809,7 @@ struct HostSession {
     pause_entry: Option<ViseHandle>,
     settings_entry: Option<ViseHandle>,
     script: Option<ViseHandle>,
+    push_alert_hook: Option<ViseHandle>,
 }
 
 struct UpdateHintState {
@@ -4544,6 +4564,9 @@ pub unsafe extern "C" fn vise_plugin_init(
         }
     }
 
+    // SAFETY: `host` remains valid for the duration of `vise_plugin_init`.
+    let push_alert_hook = unsafe { register_push_alert_hook(host) };
+
     *SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -4559,6 +4582,7 @@ pub unsafe extern "C" fn vise_plugin_init(
         pause_entry: None,
         settings_entry: None,
         script: None,
+        push_alert_hook,
     });
 
     // The fiber reads the session, so it is only started once the session is in place.
@@ -4569,15 +4593,48 @@ pub unsafe extern "C" fn vise_plugin_init(
     VISE_OK
 }
 
+unsafe fn register_push_alert_hook(host: *const ViseHostHeader) -> Option<ViseHandle> {
+    let reg_hook = host_ptr::<ViseRegisterHookFn>(host, REGISTER_HOOK_OFF)?;
+    let mut orig_fn: *mut c_void = std::ptr::null_mut();
+    let desc = ViseHookDesc {
+        size: size_of::<ViseHookDesc>() as u32,
+        flags: 0,
+        target_rva: native_alert::PUSH_ALERT_RVA,
+        detour: native_alert::push_alert_detour as *const () as *mut c_void,
+        original: &raw mut orig_fn,
+        expected: native_alert::PUSH_ALERT_EXPECTED.as_ptr(),
+        expected_len: native_alert::PUSH_ALERT_EXPECTED.len() as u32,
+        reserved: 0,
+    };
+    let mut hh = ViseHandle {
+        id: 0,
+        generation: 0,
+    };
+    // SAFETY: `host` is valid for registration, `desc` matches `vise_hook_desc_v1`, and
+    // `orig_fn` is populated before the detour goes live.
+    if unsafe { reg_hook((*host).ctx, &raw const desc, &raw mut hh) } == VISE_OK {
+        native_alert::set_push_alert_hook(orig_fn);
+        Some(hh)
+    } else {
+        None
+    }
+}
+
 /// Removes every callback of the session from the host.
 fn unregister_session(s: &HostSession) {
     let host = s.host as *const ViseHostHeader;
     crate::native_settings::shutdown();
     config::flush_pending_save();
     native_alert::shutdown();
+    native_alert::clear_push_alert_hook();
     // SAFETY: `host` and all stored handles come from the session registered in
     // `vise_plugin_init` and are still valid during `vise_plugin_shutdown`.
     unsafe {
+        if let Some(hook) = s.push_alert_hook {
+            if let Some(unreg) = host_ptr::<ViseUnregisterHookFn>(host, UNREGISTER_HOOK_OFF) {
+                let _ = unreg((*host).ctx, hook);
+            }
+        }
         if let Some(script) = s.script {
             if let Some(unreg) = host_ptr::<ViseUnregisterScriptFn>(host, UNREGISTER_SCRIPT_OFF) {
                 let _ = unreg((*host).ctx, script);
