@@ -211,14 +211,14 @@ pub(crate) const fn list_index_to_lang(idx: i32) -> Option<Lang> {
     }
 }
 
-/// Pure: maps a stored alert background (`1..=6`) to its `BACKGROUND_OPTIONS` index (`0..=5`).
+/// Pure: maps a stored alert background (`1..=20`) to its `BACKGROUND_OPTIONS` index (`0..=19`).
 pub(crate) fn bg_to_list_index(bg: u8) -> i32 {
-    i32::from(bg.clamp(1, 6) - 1)
+    i32::from(bg.clamp(1, crate::native_alert::MAX_BACKGROUND_COUNT) - 1)
 }
 
-/// Pure: maps a `BACKGROUND_OPTIONS` index (`0..=5`) to a stored alert background (`1..=6`).
+/// Pure: maps a `BACKGROUND_OPTIONS` index (`0..=19`) to a stored alert background (`1..=20`).
 pub(crate) fn list_index_to_bg(idx: i32) -> u8 {
-    (idx.clamp(0, 5) + 1) as u8
+    (idx.clamp(0, i32::from(crate::native_alert::MAX_BACKGROUND_COUNT - 1)) + 1) as u8
 }
 
 /// Pure: reconciles `(alert_background_random, alert_background)` after polling both rows.
@@ -386,7 +386,7 @@ fn build_quit_tab(
     page_id: u32,
     snap: LiveConfigSnapshot,
     strings: &'static SettingsStrings,
-    bg_options: &'static [*const c_char; 6],
+    bg_options: &'static [*const c_char; 20],
 ) -> Option<(u32, u32, u32, u32, u32)> {
     let mut tab_quit = 0u32;
     let mut sec_behavior = 0u32;
@@ -1164,10 +1164,10 @@ mod tests {
             reconcile_background_pair(false, 5, 1, true, 1, true),
             (true, 2, None)
         );
-        // Out-of-range indices clamp cleanly to 1..=6.
+        // Out-of-range indices clamp cleanly to 1..=20.
         assert_eq!(
             reconcile_background_pair(false, 2, 0, false, 99, true),
-            (false, 6, None)
+            (false, 20, None)
         );
         assert_eq!(
             reconcile_background_pair(false, 2, 0, false, -5, true),

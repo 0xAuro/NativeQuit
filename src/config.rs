@@ -60,12 +60,12 @@ native_alert = true",
     ),
     (
         "alert_background",
-        "; Picture behind the full-screen alert: 1 to 6.\n\
+        "; Picture behind the full-screen alert: 1 to 20 (1 to 6 stock, 7 to 20 extra game silhouettes).\n\
 alert_background = 2",
     ),
     (
         "alert_background_random",
-        "; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,\n\
+        "; Pick a random picture (1 to 20) behind the full-screen alert each time it opens,\n\
 ; ignoring alert_background. Set to false to pin a static alert_background instead.\n\
 alert_background_random = true",
     ),
@@ -352,7 +352,12 @@ fn parse_config(text: &str) -> ParsedConfig {
                 cfg.native_alert = b;
             }
         } else if key.eq_ignore_ascii_case("alert_background") {
-            if let Some(n) = v.trim().parse().ok().filter(|n| (1..=6).contains(n)) {
+            if let Some(n) = v
+                .trim()
+                .parse()
+                .ok()
+                .filter(|n| (1..=crate::native_alert::MAX_BACKGROUND_COUNT).contains(n))
+            {
                 cfg.alert_background = n;
             }
         } else if key.eq_ignore_ascii_case("alert_background_random") {
@@ -642,7 +647,11 @@ pub(crate) fn apply_live_in_memory(next: LiveConfigSnapshot) {
     SKIP_CONFIRMATION.store(next.skip_confirmation, Ordering::Relaxed);
     SAVE_BEFORE_QUIT.store(next.save_before_quit, Ordering::Relaxed);
     NATIVE_ALERT.store(next.native_alert, Ordering::Relaxed);
-    ALERT_BACKGROUND.store(next.alert_background.clamp(1, 6), Ordering::Relaxed);
+    ALERT_BACKGROUND.store(
+        next.alert_background
+            .clamp(1, crate::native_alert::MAX_BACKGROUND_COUNT),
+        Ordering::Relaxed,
+    );
     ALERT_BACKGROUND_RANDOM.store(next.alert_background_random, Ordering::Relaxed);
     crate::lang::set_pinned(next.language);
     INI_SAVE_DIRTY.store(true, Ordering::Release);
@@ -664,7 +673,10 @@ pub(crate) fn update_ini_values(existing: &str, cfg: LiveConfigSnapshot) -> Stri
     let has_bom = base.starts_with('\u{FEFF}');
     let body = base.trim_start_matches('\u{FEFF}');
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let bg_str = cfg.alert_background.clamp(1, 6).to_string();
+    let bg_str = cfg
+        .alert_background
+        .clamp(1, crate::native_alert::MAX_BACKGROUND_COUNT)
+        .to_string();
     let lang_str = cfg.language.map_or("auto", Lang::code);
 
     let mut out = String::with_capacity(base.len() + 64);
@@ -748,29 +760,32 @@ pub fn alert_background_random_enabled() -> bool {
     NATIVE_ALERT.load(Ordering::Relaxed) && ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed)
 }
 
-/// Pure: deterministically maps any `seed` to an alert background picture in `1..=6`,
-/// never repeating `last` when `last` is already a valid picture (`1..=6`).
+/// Pure: deterministically maps any `seed` to an alert background picture in `1..=count`,
+/// never repeating `last` when `last` is already a valid picture (`1..=count`).
 /// Runs the splitmix64 finalizer first so consecutive clock seeds spread across all pictures.
-fn mix_seed_to_background(seed: u64, last: u8) -> u8 {
+fn mix_seed_to_background(seed: u64, last: u8, count: u8) -> u8 {
+    let total = count.max(2);
     let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
-    if (1..=6).contains(&last) {
-        let pick = 1 + (z % 5) as u8;
+    if (1..=total).contains(&last) {
+        let pick = 1 + (z % u64::from(total - 1)) as u8;
         if pick >= last {
             pick + 1
         } else {
             pick
         }
     } else {
-        1 + (z % 6) as u8
+        1 + (z % u64::from(total)) as u8
     }
 }
 
-/// Picks a uniformly random alert background picture (`1..=6`), seeded from the current clock
-/// and a monotonic counter, guaranteeing consecutive opens never repeat the same picture.
+/// Picks a uniformly random alert background picture (`1..=20`, or `1..=6` on fallback),
+/// seeded from the current clock and a monotonic counter, guaranteeing consecutive opens never
+/// repeat the same picture.
 pub fn random_alert_background() -> u8 {
+    let count = crate::native_alert::active_background_count();
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
@@ -778,7 +793,7 @@ pub fn random_alert_background() -> u8 {
     let seed = clock ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut last = LAST_RANDOM_BACKGROUND.load(Ordering::Relaxed);
     loop {
-        let next = mix_seed_to_background(seed, last);
+        let next = mix_seed_to_background(seed, last, count);
         match LAST_RANDOM_BACKGROUND.compare_exchange_weak(
             last,
             next,
@@ -812,8 +827,10 @@ mod tests {
         let cfg = parse_config("native_alert = false\nalert_background = 4 ; custom\n");
         assert!(!cfg.native_alert);
         assert_eq!(cfg.alert_background, 4);
+        assert_eq!(parse_config("alert_background = 7").alert_background, 7);
+        assert_eq!(parse_config("alert_background = 20").alert_background, 20);
         assert_eq!(parse_config("alert_background = 0").alert_background, 2);
-        assert_eq!(parse_config("alert_background = 7").alert_background, 2);
+        assert_eq!(parse_config("alert_background = 21").alert_background, 2);
         assert_eq!(parse_config("alert_background = -1").alert_background, 2);
         assert_eq!(parse_config("alert_background = blue").alert_background, 2);
         assert!(!parse_config("alert_background_random = false").alert_background_random);
@@ -925,10 +942,10 @@ save_before_quit = false
 ; The panel is used whenever the alert is not available. Set to false to always use the panel.
 native_alert = true
 
-; Picture behind the full-screen alert: 1 to 6.
+; Picture behind the full-screen alert: 1 to 20 (1 to 6 stock, 7 to 20 extra game silhouettes).
 alert_background = 2
 
-; Pick a random picture (1 to 6) behind the full-screen alert each time it opens,
+; Pick a random picture (1 to 20) behind the full-screen alert each time it opens,
 ; ignoring alert_background. Set to false to pin a static alert_background instead.
 alert_background_random = true
 
@@ -985,45 +1002,50 @@ language = en
     fn random_background_covers_every_picture_and_never_repeats_last() {
         use super::{mix_seed_to_background, random_alert_background};
 
-        for seed in [0, 1, 7, 12_345, u64::MAX] {
-            let bg = mix_seed_to_background(seed, 0);
-            assert!(
-                (1..=6).contains(&bg),
-                "seed {seed} produced out-of-range {bg}"
-            );
-        }
-        assert_eq!(
-            mix_seed_to_background(42, 0),
-            mix_seed_to_background(42, 0),
-            "same seed maps to the same picture"
-        );
-        let mut seen = [false; 7];
-        for seed in 0..6_000u64 {
-            seen[mix_seed_to_background(seed, 0) as usize] = true;
-        }
-        for (picture, selected) in seen.iter().enumerate().skip(1) {
-            assert!(*selected, "picture {picture} never selected");
-        }
-        for last in 1..=6u8 {
-            let mut seen_other = [false; 7];
-            for seed in 0..5_000u64 {
-                let next = mix_seed_to_background(seed, last);
+        for count in [6u8, 20u8] {
+            for seed in [0, 1, 7, 12_345, u64::MAX] {
+                let bg = mix_seed_to_background(seed, 0, count);
                 assert!(
-                    (1..=6).contains(&next) && next != last,
-                    "seed {seed} repeated last={last} or went out of range ({next})"
+                    (1..=count).contains(&bg),
+                    "seed {seed} produced out-of-range {bg} for count={count}"
                 );
-                seen_other[next as usize] = true;
             }
-            for picture in 1..=6u8 {
-                assert_eq!(
-                    seen_other[picture as usize],
-                    picture != last,
-                    "picture {picture} coverage wrong for last={last}"
+            assert_eq!(
+                mix_seed_to_background(42, 0, count),
+                mix_seed_to_background(42, 0, count),
+                "same seed maps to the same picture"
+            );
+            let mut seen = vec![false; usize::from(count) + 1];
+            for seed in 0..6_000u64 {
+                seen[usize::from(mix_seed_to_background(seed, 0, count))] = true;
+            }
+            for (picture, selected) in seen.iter().enumerate().skip(1) {
+                assert!(
+                    *selected,
+                    "picture {picture} never selected for count={count}"
                 );
+            }
+            for last in 1..=count {
+                let mut seen_other = vec![false; usize::from(count) + 1];
+                for seed in 0..5_000u64 {
+                    let next = mix_seed_to_background(seed, last, count);
+                    assert!(
+                        (1..=count).contains(&next) && next != last,
+                        "seed {seed} repeated last={last} or went out of range ({next})"
+                    );
+                    seen_other[usize::from(next)] = true;
+                }
+                for picture in 1..=count {
+                    assert_eq!(
+                        seen_other[usize::from(picture)],
+                        picture != last,
+                        "picture {picture} coverage wrong for last={last} count={count}"
+                    );
+                }
             }
         }
         let mut prev = random_alert_background();
-        assert!((1..=6).contains(&prev));
+        assert!((1..=crate::native_alert::MAX_BACKGROUND_COUNT).contains(&prev));
         for _ in 0..50 {
             let next = random_alert_background();
             assert!((1..=6).contains(&next));
