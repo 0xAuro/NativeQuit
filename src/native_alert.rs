@@ -7,6 +7,8 @@
 
 use std::ffi::{c_char, c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -65,6 +67,43 @@ type PushAlertFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 static ORIG_PUSH_ALERT: AtomicUsize = AtomicUsize::new(0);
 static PUSH_ALERT_HOOKED: AtomicBool = AtomicBool::new(false);
 static PENDING_BG_TEX64: AtomicU64 = AtomicU64::new(0);
+static PENDING_BG_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum window (ms) an armed `PENDING_BG_TEX64` stays valid when VISE defers
+/// `AlertManager::push_alert` to the next title tick (e.g. `page_update_buttons` from HUD).
+const PENDING_BG_TTL_MS: u64 = 1500;
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let origin = START.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn arm_pending_bg(tex64: u64) {
+    if tex64 == 0 {
+        clear_pending_bg();
+        return;
+    }
+    PENDING_BG_DEADLINE_MS.store(
+        now_ms().saturating_add(PENDING_BG_TTL_MS),
+        Ordering::Release,
+    );
+    PENDING_BG_TEX64.store(tex64, Ordering::Release);
+}
+
+fn clear_pending_bg() {
+    PENDING_BG_TEX64.store(0, Ordering::Release);
+    PENDING_BG_DEADLINE_MS.store(0, Ordering::Release);
+}
+
+/// Pure: decides whether an armed override texture should be applied at `now` given `deadline`.
+pub(crate) const fn consume_override_if_fresh(tex64: u64, now: u64, deadline: u64) -> u64 {
+    if tex64 != 0 && now <= deadline {
+        tex64
+    } else {
+        0
+    }
+}
 
 /// Detour registered via VISE `register_hook` on `AlertManager::push_alert`.
 ///
@@ -72,7 +111,9 @@ static PENDING_BG_TEX64: AtomicU64 = AtomicU64::new(0);
 /// before calling `page_show` or `page_update_buttons`; all game-owned alerts pass straight
 /// through unmodified.
 pub(crate) unsafe extern "C" fn push_alert_detour(mgr: *mut c_void, desc: *mut c_void) {
-    let tex64 = PENDING_BG_TEX64.swap(0, Ordering::AcqRel);
+    let raw_tex64 = PENDING_BG_TEX64.swap(0, Ordering::AcqRel);
+    let deadline = PENDING_BG_DEADLINE_MS.swap(0, Ordering::AcqRel);
+    let tex64 = consume_override_if_fresh(raw_tex64, now_ms(), deadline);
     if tex64 != 0 && !desc.is_null() {
         // SAFETY: `AlertManager::push_alert` always receives a valid stack `AlertDesc` whose
         // 64-bit background texture ID lives at byte offset `0x18` (`mov [rdx+0x18], rbx`).
@@ -105,7 +146,7 @@ pub(crate) fn set_push_alert_hook(orig: *mut c_void) {
 /// Disables extra background overrides when the VISE hook is unregistered during shutdown.
 pub(crate) fn clear_push_alert_hook() {
     PUSH_ALERT_HOOKED.store(false, Ordering::Release);
-    PENDING_BG_TEX64.store(0, Ordering::Release);
+    clear_pending_bg();
 }
 
 /// Returns the active background count (`20` when the extra-background hook is live, `6` otherwise).
@@ -388,7 +429,7 @@ fn page_show_raw(heading: &str, body: &str, buttons: &[&str], background: u8) ->
     };
     let (vise_bg, tex64) =
         resolve_background(background, PUSH_ALERT_HOOKED.load(Ordering::Acquire));
-    PENDING_BG_TEX64.store(tex64, Ordering::Release);
+    arm_pending_bg(tex64);
     let mut handle = 0u64;
     // SAFETY: validated `vise_gameui_api_v1::page_show` slot, non-null host ctx, and live C strings.
     let status = unsafe {
@@ -404,10 +445,10 @@ fn page_show_raw(heading: &str, body: &str, buttons: &[&str], background: u8) ->
             &raw mut handle,
         )
     };
-    PENDING_BG_TEX64.store(0, Ordering::Release);
     if status == STATUS_OK && handle != 0 {
         Ok(handle)
     } else {
+        clear_pending_bg();
         Err(status)
     }
 }
@@ -442,7 +483,7 @@ fn page_update_buttons_raw(
         btn_ptrs.as_ptr()
     };
     let (_, tex64) = resolve_background(background, PUSH_ALERT_HOOKED.load(Ordering::Acquire));
-    PENDING_BG_TEX64.store(tex64, Ordering::Release);
+    arm_pending_bg(tex64);
     // SAFETY: validated `vise_gameui_api_v1::page_update_buttons` slot, non-null ctx, live C strings.
     let status = unsafe {
         let update_fn: PageUpdateButtonsFn = std::mem::transmute(function);
@@ -455,10 +496,10 @@ fn page_update_buttons_raw(
             btn_ptrs.len() as u32,
         )
     };
-    PENDING_BG_TEX64.store(0, Ordering::Release);
     if status == STATUS_OK {
         Ok(())
     } else {
+        clear_pending_bg();
         Err(status)
     }
 }
@@ -698,6 +739,7 @@ pub fn show_saving(background: Option<u8>) -> bool {
 
 /// Takes our alert down from a title thread (Pause Menu or script thread).
 pub fn close_on_title_thread() {
+    clear_pending_bg();
     CLOSE_REQUESTED_MS.store(0, Ordering::Release);
     ALERT_PHASE.store(AlertPhase::None as u8, Ordering::Release);
     let alert = ALERT.swap(0, Ordering::AcqRel);
@@ -1046,5 +1088,14 @@ mod tests {
             resolve_background(99, true),
             (STOCK_BACKGROUND_COUNT, EXTRA_BACKGROUND_TEX64[13])
         );
+    }
+
+    #[test]
+    fn consume_override_if_fresh_respects_ttl_and_zero() {
+        use super::consume_override_if_fresh;
+        assert_eq!(consume_override_if_fresh(0x1234, 1000, 2500), 0x1234);
+        assert_eq!(consume_override_if_fresh(0x1234, 2500, 2500), 0x1234);
+        assert_eq!(consume_override_if_fresh(0x1234, 2501, 2500), 0);
+        assert_eq!(consume_override_if_fresh(0, 1000, 2500), 0);
     }
 }
