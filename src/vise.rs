@@ -77,6 +77,7 @@ const VISE_KEY_MOD_REPEAT: u32 = 1 << 3;
 const VISE_FONT_REGULAR: i32 = 0;
 const VISE_FONT_BOLD: i32 = 2;
 const VISE_GRADIENT_HORIZONTAL: i32 = 0;
+const VISE_GRADIENT_VERTICAL: i32 = 1;
 const VISE_PAUSE_ICON_STOCK: u32 = 2;
 /// Stock Pause Menu "Game" icon index (ABI 1.9 fallback).
 const VISE_PAUSE_ICON_GAME: u32 = 1;
@@ -3676,8 +3677,257 @@ unsafe fn maybe_prewarm_modal_resources(draw: &DrawView) {
     }
 }
 
+unsafe fn draw_settings_bg_preview(
+    draw: &DrawView,
+    active: Option<crate::native_settings::ActiveSettingsPreview>,
+    now_ms: u64,
+) {
+    let (hovered, pool_mask) = match active {
+        Some(p) => (p.hovered_bg, p.pool_mask),
+        None => (None, config::ALL_BACKGROUNDS_MASK),
+    };
+    let Some(frame) = crate::bg_preview::prepare_frame(hovered, pool_mask, now_ms) else {
+        // SAFETY: `draw.ctx` and `draw.destroy_canvas` belong to the active HUD frame.
+        unsafe {
+            crate::bg_preview::release_gpu_canvas(draw.ctx, draw.destroy_canvas);
+        }
+        return;
+    };
+    let (img_w, img_h) = frame
+        .thumb
+        .as_ref()
+        .map_or((512, 256), |t| (t.width, t.height));
+    let layout = crate::bg_preview::compute_card_layout(
+        draw.viewport_width,
+        draw.viewport_height,
+        img_w,
+        img_h,
+    );
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
+    unsafe {
+        draw_preview_card_frame(draw, &frame, &layout);
+        draw_preview_card_body(draw, &frame, &layout);
+    }
+}
+
+unsafe fn draw_preview_card_frame(
+    draw: &DrawView,
+    frame: &crate::bg_preview::PreviewFrame,
+    layout: &crate::bg_preview::PreviewCardLayout,
+) {
+    let a = frame.alpha;
+    let strings = crate::settings_lang::table(crate::lang::current());
+    let bg_idx = usize::from(frame.bg.saturating_sub(1)).min(19);
+    let title = strings.background_options[bg_idx].to_str().unwrap_or("");
+    let mut idx_buf = [0u8; 8];
+    let idx_len = format_bg_index_tag(frame.bg, &mut idx_buf);
+    let idx_view = ViseStrView {
+        data: idx_buf.as_ptr(),
+        len: idx_len,
+    };
+
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
+    unsafe {
+        let c = layout.card;
+        (draw.draw_rect)(
+            draw.ctx,
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            0.06,
+            0.07,
+            0.10,
+            0.92 * a,
+            8.0,
+        );
+        (draw.draw_rect_outline)(
+            draw.ctx,
+            c.x,
+            c.y,
+            c.w,
+            c.h,
+            0.94,
+            0.95,
+            1.0,
+            0.22 * a,
+            8.0,
+            1.5,
+        );
+        // Use the dynamic CJK canvas slot for the hovered title so scrolling across all 20
+        // CJK background names reuses one slot instead of filling the 8-slot static toast cache.
+        draw_crisp_text_impl(
+            draw,
+            ViseStrView {
+                data: title.as_ptr(),
+                len: title.len(),
+            },
+            crate::cjk_text::TextPaint {
+                x: layout.title_x,
+                y: layout.header_y,
+                size_px: layout.title_size_px,
+                weight: VISE_FONT_BOLD,
+                rgba: [0.97, 0.97, 0.99, a],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
+            true,
+        );
+        draw_crisp_text(
+            draw,
+            idx_view,
+            crate::cjk_text::TextPaint {
+                x: layout.index_x,
+                y: layout.header_y + 2.0,
+                size_px: (layout.title_size_px * 0.80).max(12.0),
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.72, 0.75, 0.82, 0.90 * a],
+                align: VISE_TEXT_ALIGN_RIGHT,
+            },
+        );
+    }
+}
+
+unsafe fn draw_preview_well_backdrop(
+    draw: &DrawView,
+    w: crate::bg_preview::Rect,
+    bg: u8,
+    alpha: f32,
+) {
+    let (top, bot) = crate::bg_preview::backdrop_gradient_for_bg(bg);
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
+    unsafe {
+        if !try_draw_gradient(
+            draw,
+            w.x,
+            w.y,
+            w.w,
+            w.h,
+            top[0],
+            top[1],
+            top[2],
+            0.98 * alpha,
+            bot[0],
+            bot[1],
+            bot[2],
+            0.98 * alpha,
+            VISE_GRADIENT_VERTICAL,
+        ) {
+            (draw.draw_rect)(
+                draw.ctx,
+                w.x,
+                w.y,
+                w.w,
+                w.h,
+                f32::midpoint(top[0], bot[0]),
+                f32::midpoint(top[1], bot[1]),
+                f32::midpoint(top[2], bot[2]),
+                0.98 * alpha,
+                4.0,
+            );
+        }
+    }
+}
+
+unsafe fn draw_preview_card_body(
+    draw: &DrawView,
+    frame: &crate::bg_preview::PreviewFrame,
+    layout: &crate::bg_preview::PreviewCardLayout,
+) {
+    let a = frame.alpha;
+    let strings = crate::settings_lang::table(crate::lang::current());
+    let badge_text = if frame.in_pool {
+        strings.preview_in_pool.to_str().unwrap_or("")
+    } else {
+        strings.preview_excluded.to_str().unwrap_or("")
+    };
+    let loading_text = strings.preview_loading.to_str().unwrap_or("");
+    let w = layout.image_well;
+
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
+    unsafe {
+        draw_preview_well_backdrop(draw, w, frame.bg, a);
+        let mut drew_img = false;
+        if let (Some(api), Some(thumb)) = (canvas_api(draw), frame.thumb.as_deref()) {
+            drew_img = crate::bg_preview::draw_thumbnail_canvas(
+                api,
+                frame.bg,
+                thumb,
+                layout.image_dest,
+                a,
+            );
+        }
+        if !drew_img && frame.loading {
+            draw_crisp_text(
+                draw,
+                ViseStrView {
+                    data: loading_text.as_ptr(),
+                    len: loading_text.len(),
+                },
+                crate::cjk_text::TextPaint {
+                    x: w.x + w.w * 0.5,
+                    y: w.y + w.h * 0.5 - layout.badge_size_px * 0.5,
+                    size_px: layout.badge_size_px,
+                    weight: VISE_FONT_REGULAR,
+                    rgba: [0.72, 0.75, 0.82, 0.85 * a],
+                    align: VISE_TEXT_ALIGN_CENTER,
+                },
+            );
+        }
+        (draw.draw_rect_outline)(
+            draw.ctx,
+            w.x,
+            w.y,
+            w.w,
+            w.h,
+            1.0,
+            1.0,
+            1.0,
+            0.14 * a,
+            4.0,
+            1.0,
+        );
+        let d = layout.badge_dot;
+        let (dr, dg, db) = if frame.in_pool {
+            (0.24, 0.84, 0.58)
+        } else {
+            (0.86, 0.52, 0.28)
+        };
+        (draw.draw_rect)(draw.ctx, d.x, d.y, d.w, d.h, dr, dg, db, a, d.w * 0.5);
+        draw_crisp_text(
+            draw,
+            ViseStrView {
+                data: badge_text.as_ptr(),
+                len: badge_text.len(),
+            },
+            crate::cjk_text::TextPaint {
+                x: layout.badge_text_x,
+                y: layout.footer_y,
+                size_px: layout.badge_size_px,
+                weight: VISE_FONT_REGULAR,
+                rgba: [0.88, 0.90, 0.95, 0.95 * a],
+                align: VISE_TEXT_ALIGN_LEFT,
+            },
+        );
+    }
+}
+
+fn format_bg_index_tag(bg: u8, buf: &mut [u8; 8]) -> usize {
+    let clamped = bg.clamp(1, native_alert::MAX_BACKGROUND_COUNT);
+    let mut n = 0usize;
+    buf[n] = b'#';
+    n += 1;
+    if clamped >= 10 {
+        buf[n] = b'0' + (clamped / 10);
+        n += 1;
+    }
+    buf[n] = b'0' + (clamped % 10);
+    n += 1;
+    buf[n..n + 5].copy_from_slice(b" / 20");
+    n + 5
+}
+
 unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
-    crate::native_settings::poll_if_active();
+    let settings_preview = crate::native_settings::poll_if_active();
     // SAFETY: `DrawView::from_raw` checks `draw.is_null()` and `size` before copying fields.
     let Some(draw) = (unsafe { DrawView::from_raw(draw) }) else {
         return;
@@ -3688,8 +3938,13 @@ unsafe extern "C" fn on_hud(_user: *mut c_void, draw: *const ViseDrawApi) {
             .unwrap_or_else(PoisonError::into_inner);
         *slot = Some((draw.ctx as usize, destroy_fn));
     }
-    LAST_HUD_MS.store(monotonic_ms(), Ordering::Release);
-    native_alert::on_hud_frame(monotonic_ms());
+    let now_ms = monotonic_ms();
+    LAST_HUD_MS.store(now_ms, Ordering::Release);
+    // SAFETY: `draw` is the validated active VISE draw view for this frame.
+    unsafe {
+        draw_settings_bg_preview(&draw, settings_preview, now_ms);
+    }
+    native_alert::on_hud_frame(now_ms);
     if let Some(choice) = native_alert::poll_choice() {
         on_alert_choice(choice);
     }
@@ -4753,10 +5008,13 @@ pub unsafe extern "C" fn vise_plugin_shutdown(_host: *const ViseHostHeader) {
             unsafe {
                 button_icons::release_all(ctx, Some(destroy_fn));
                 busy_ring::release(ctx, Some(destroy_fn));
+                crate::bg_preview::release_gpu_canvas(ctx, Some(destroy_fn));
                 crate::cjk_text::release_all(ctx, Some(destroy_fn));
             }
         }
     }
+
+    crate::bg_preview::shutdown(join_bg);
 
     let restore_audio = quit_modal::should_restore_audio_on_shutdown(quitting);
     quit_modal::shutdown_audio(join_bg, restore_audio);

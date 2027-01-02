@@ -24,6 +24,10 @@ alert_background = 2
 ; ignoring alert_background. Set to false to pin a static alert_background instead.
 alert_background_random = true
 
+; Which backgrounds (1 to 20) are included in the random rotation: "all" or a
+; comma-separated list of IDs (e.g. 1,2,4,7,8,14,15). At least one stays enabled.
+alert_background_pool = all
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; "auto" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.

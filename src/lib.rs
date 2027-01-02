@@ -1,6 +1,8 @@
 #![cfg(windows)]
 #![allow(non_snake_case, reason = "Windows DLL crate name and DllMain ABI")]
 
+mod bg_preview;
+mod bg_ttpf;
 mod busy_ring;
 mod button_icons;
 mod cjk_text;
@@ -178,6 +180,7 @@ pub(crate) fn ensure_runtime_init() {
     quit_modal::init_audio_restore(plugin_dir.as_deref());
     quit_modal::prewarm_input_backends();
     feature_alert::init(plugin_dir.as_deref());
+    bg_preview::init(plugin_dir.as_deref());
     update_check::check_vise_version(plugin_dir.as_deref());
     if config::check_updates_enabled() {
         update_check::start_background_check();

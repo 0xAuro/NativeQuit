@@ -11,7 +11,14 @@ VISE (https://github.com/letilav0/VISE): the list of alert backgrounds and the
 layout of its host tables.
 Copyright (c) 2026 letilav0
 
-All three are under the MIT License:
+Runtime background preview decoding (src/bg_ttpf.rs) adapts Gfx10 mip layout,
+detiling, and BC7 / BC1 block decoding from:
+
+bcpack-rs (https://github.com/Ahmet-Dedeler/bcpack-rs)
+Copyright (c) Ahmet Dedeler (https://ahmetdedeler.com)
+Dual-licensed under the MIT License or Apache License, Version 2.0.
+
+All four are used under the MIT License:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

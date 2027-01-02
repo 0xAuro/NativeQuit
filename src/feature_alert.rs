@@ -34,6 +34,7 @@ pub struct FeatureAnnouncement {
 
 pub const FEATURE_SAVE_BEFORE_QUIT: &str = "save_before_quit";
 pub const FEATURE_ALERT_BACKGROUND_RANDOM: &str = "alert_background_random";
+pub const FEATURE_ALERT_BACKGROUND_POOL: &str = "alert_background_pool";
 
 fn save_before_quit_text() -> (&'static str, &'static str, &'static str) {
     let t = crate::lang::strings();
@@ -55,6 +56,16 @@ fn alert_background_random_text() -> (&'static str, &'static str, &'static str) 
     (t.feature_alert_title, t.feature_random_bg_line1, line2)
 }
 
+fn alert_background_pool_text() -> (&'static str, &'static str, &'static str) {
+    let t = crate::lang::strings();
+    let line2 = if crate::vise::settings_entry_registered() {
+        t.feature_bg_pool_line2
+    } else {
+        t.feature_bg_pool_ini_line2
+    };
+    (t.feature_alert_title, t.feature_bg_pool_line1, line2)
+}
+
 /// Ordered registry of one-time feature announcements. Unseen applicable entries are queued
 /// FIFO on startup and shown one at a time.
 pub const FEATURES: &[FeatureAnnouncement] = &[
@@ -69,6 +80,12 @@ pub const FEATURES: &[FeatureAnnouncement] = &[
         bypass_fresh_baseline: false,
         is_applicable: crate::config::alert_background_random_enabled,
         resolve_text: alert_background_random_text,
+    },
+    FeatureAnnouncement {
+        id: FEATURE_ALERT_BACKGROUND_POOL,
+        bypass_fresh_baseline: false,
+        is_applicable: crate::config::alert_background_random_enabled,
+        resolve_text: alert_background_pool_text,
     },
 ];
 
@@ -476,6 +493,7 @@ mod tests {
         );
         assert!(is_seen(&fresh_path, FEATURE_SAVE_BEFORE_QUIT));
         assert!(is_seen(&fresh_path, FEATURE_ALERT_BACKGROUND_RANDOM));
+        assert!(is_seen(&fresh_path, FEATURE_ALERT_BACKGROUND_POOL));
         let _ = fs::remove_dir_all(&fresh_root);
 
         let upgrade_root = temp_dir("prod_upgrade");
@@ -489,6 +507,11 @@ mod tests {
         }
         if crate::config::alert_background_random_enabled() {
             expected.push(FEATURE_ALERT_BACKGROUND_RANDOM);
+            expected.push(FEATURE_ALERT_BACKGROUND_POOL);
+        }
+        if expected.len() > MAX_UNSEEN_ALERTS {
+            let skip = expected.len() - MAX_UNSEEN_ALERTS;
+            expected.drain(..skip);
         }
         assert_eq!(ids, expected);
         let _ = fs::remove_dir_all(&upgrade_root);
