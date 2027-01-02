@@ -30,28 +30,50 @@ const SLOT_X: i32 = 3;
 /// Number of stock alert background pictures exposed directly by VISE `page_show`.
 pub const STOCK_BACKGROUND_COUNT: u8 = 6;
 
+/// 64-bit UI texture store keys for the 6 stock alert backgrounds (`1..=6`), used by the
+/// live Settings preview renderer to load thumbnails directly from the game's UI texture pack.
+pub const STOCK_BACKGROUND_TEX64: [u64; 6] = [
+    0x0F5D_BED6_896C_69C7, // 1: Barbed-Wire Fence (Pink)
+    0xAA0A_B9DB_55F6_8AC8, // 2: Palm Trees (Pink)
+    0xA7E7_BA8D_BC52_70ED, // 3: Heels & Cash (Pink)
+    0xD4F2_E0FD_0B83_F7DD, // 4: Pool & Flamingo Float (Blue)
+    0xD578_E5E2_808D_ECA4, // 5: Heels & Martini (Blue)
+    0x79A4_50A2_AB85_66A4, // 6: Flamingos (Blue)
+];
+
 /// Additional native `2048x1024` UI backdrop silhouettes from the game's UI texture pack
 /// (indices `7..=20`), unlocked via a byte-verified VISE `register_hook` on
 /// `AlertManager::push_alert` (automatically falls back to `1..=6` if unavailable).
 pub const EXTRA_BACKGROUND_TEX64: [u64; 14] = [
     0x2B46_658C_802F_5F81, // 7: Yacht
-    0x67A5_0617_BE78_A3E1, // 8: Sports car
-    0x5632_6549_F92C_574A, // 9: City skyline & beach
-    0x5632_B824_A31C_F17B, // 10: Beach umbrellas & birds
-    0x14F4_5A4B_F987_1EBF, // 11: Overhead beach chairs & umbrellas
+    0x67A5_0617_BE78_A3E1, // 8: Supercar
+    0x5632_6549_F92C_574A, // 9: City Skyline
+    0x5632_B824_A31C_F17B, // 10: Beach Umbrellas
+    0x14F4_5A4B_F987_1EBF, // 11: Overhead Beach
     0x39E0_4DE0_AAA6_245C, // 12: Seaplane
-    0x2F25_AF71_ECA5_0400, // 13: Art-deco building
-    0x9B2E_1E6A_ACAE_71DD, // 14: Sunglasses & martini glass
-    0xC349_9042_AD5E_6178, // 15: Pistol, magazine & bullets
-    0x069C_B2AD_A383_E40D, // 16: Tall marsh grass
-    0x519E_AB54_449A_40F8, // 17: Single palm tree
-    0x7186_C9C8_F9D8_6E69, // 18: Twin palm trees
-    0x0FEC_7BA4_0B8B_26DA, // 19: Palm fronds
-    0x81D6_3CAC_5CB4_3C34, // 20: Pool ladder
+    0x2F25_AF71_ECA5_0400, // 13: Art Deco Hotel
+    0x9B2E_1E6A_ACAE_71DD, // 14: Martini & Sunglasses
+    0xC349_9042_AD5E_6178, // 15: Pistol & Bullets
+    0x069C_B2AD_A383_E40D, // 16: Marsh Grass
+    0x519E_AB54_449A_40F8, // 17: Palm Trees (Purple)
+    0x7186_C9C8_F9D8_6E69, // 18: Palm Grove (Purple)
+    0x0FEC_7BA4_0B8B_26DA, // 19: Palm Fronds
+    0x81D6_3CAC_5CB4_3C34, // 20: Pool Ladder (Blue)
 ];
 
 /// Total number of selectable alert backgrounds (`1..=20`).
 pub const MAX_BACKGROUND_COUNT: u8 = STOCK_BACKGROUND_COUNT + EXTRA_BACKGROUND_TEX64.len() as u8;
+
+/// Returns the 64-bit UI texture store key for background `1..=20`, or `None` if out of range.
+pub const fn background_tex64(bg: u8) -> Option<u64> {
+    if bg >= 1 && bg <= STOCK_BACKGROUND_COUNT {
+        Some(STOCK_BACKGROUND_TEX64[(bg - 1) as usize])
+    } else if bg > STOCK_BACKGROUND_COUNT && bg <= MAX_BACKGROUND_COUNT {
+        Some(EXTRA_BACKGROUND_TEX64[(bg - STOCK_BACKGROUND_COUNT - 1) as usize])
+    } else {
+        None
+    }
+}
 
 /// Byte-verified entry of `AlertManager::push_alert(mgr, desc)` (build 1.0.2.1).
 pub(crate) const PUSH_ALERT_RVA: u64 = 0x0235_9100;
@@ -161,9 +183,9 @@ pub fn active_background_count() -> u8 {
 /// Pure: resolves a user-chosen background index (`1..=20`) into `(vise_bg_slot, override_tex64)`.
 ///
 /// Stock pictures (`1..=6`) pass straight through with `override_tex64 == 0`.
-/// Extra pictures (`7..=20`) pass stock slot `6` to VISE `page_show` and return their 64-bit
-/// silhouette texture hash when `extra_hook_active` is true, or wrap cleanly into `1..=6` when
-/// the hook is unavailable.
+/// Extra pictures (`7..=20`) pass their matching native theme slot (`2` pink/purple for `7..=19`,
+/// `6` coastal blue for `20`) to VISE `page_show` along with their 64-bit silhouette texture hash
+/// when `extra_hook_active` is true, or wrap cleanly into `1..=6` when the hook is unavailable.
 pub(crate) const fn resolve_background(background: u8, extra_hook_active: bool) -> (u8, u64) {
     let clamped = if background < 1 {
         1
@@ -176,7 +198,12 @@ pub(crate) const fn resolve_background(background: u8, extra_hook_active: bool) 
         (clamped, 0)
     } else if extra_hook_active {
         let idx = (clamped - STOCK_BACKGROUND_COUNT - 1) as usize;
-        (STOCK_BACKGROUND_COUNT, EXTRA_BACKGROUND_TEX64[idx])
+        let theme_slot = if clamped == MAX_BACKGROUND_COUNT {
+            STOCK_BACKGROUND_COUNT // 20: Pool Ladder (Blue) -> native blue alert theme
+        } else {
+            2 // 7..=19: purple silhouettes -> native pink/purple alert theme
+        };
+        (theme_slot, EXTRA_BACKGROUND_TEX64[idx])
     } else {
         (((clamped - 1) % STOCK_BACKGROUND_COUNT) + 1, 0)
     }
@@ -1069,10 +1096,16 @@ mod tests {
             assert_eq!(resolve_background(bg, true), (bg, 0));
             assert_eq!(resolve_background(bg, false), (bg, 0));
         }
-        // Extra backgrounds (7..=20) use stock slot 6 + their 64-bit texture hash when hooked.
+        // Extra backgrounds (7..=20) pair purple silhouettes (7..=19) with native theme slot 2
+        // and the blue silhouette (20) with native theme slot 6, plus their 64-bit texture hash.
         for bg in (STOCK_BACKGROUND_COUNT + 1)..=MAX_BACKGROUND_COUNT {
             let (slot, tex) = resolve_background(bg, true);
-            assert_eq!(slot, STOCK_BACKGROUND_COUNT);
+            let expected_slot = if bg == MAX_BACKGROUND_COUNT {
+                STOCK_BACKGROUND_COUNT
+            } else {
+                2
+            };
+            assert_eq!(slot, expected_slot);
             assert_eq!(
                 tex,
                 EXTRA_BACKGROUND_TEX64[(bg - STOCK_BACKGROUND_COUNT - 1) as usize]

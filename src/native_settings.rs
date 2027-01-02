@@ -32,9 +32,14 @@ const GAMEUI_OFF_ROW_SET_INT: usize = 832;
 const GAMEUI_OFF_ROW_POLL: usize = 856;
 const GAMEUI_OFF_PAGE_OPEN: usize = 864;
 const GAMEUI_OFF_PAGE_IS_OPEN: usize = 872;
+const GAMEUI_OFF_PAGE_GET_FOCUSED_ROW: usize = 888;
 const GAMEUI_MIN_SIZE_SETTINGS_PAGES: usize = GAMEUI_OFF_PAGE_IS_OPEN + size_of::<usize>();
+const GAMEUI_EXTENDED_SIZE_SETTINGS_PAGES: usize = 904;
 
 const OPEN_GRACE: Duration = Duration::from_millis(1500);
+const FALLBACK_PREVIEW_HOLD: Duration = Duration::from_secs(3);
+const BG_COUNT: usize = crate::native_alert::MAX_BACKGROUND_COUNT as usize;
+const STOCK_BG_COUNT: usize = crate::native_alert::STOCK_BACKGROUND_COUNT as usize;
 
 #[repr(C)]
 struct ViseGameUiSettingsRowDesc {
@@ -68,6 +73,7 @@ type RowSetIntFn = unsafe extern "C" fn(*mut c_void, u32, i32) -> i32;
 type RowPollFn = unsafe extern "C" fn(*mut c_void, u32, *mut i32, *mut f32, *mut i32) -> i32;
 type PageOpenFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type PageIsOpenFn = unsafe extern "C" fn(*mut c_void, u32, *mut i32) -> i32;
+type PageGetFocusedRowFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
 
 #[derive(Clone, Copy)]
 struct SettingsPagesApi {
@@ -81,6 +87,7 @@ struct SettingsPagesApi {
     row_poll: RowPollFn,
     page_open: PageOpenFn,
     page_is_open: PageIsOpenFn,
+    page_get_focused_row: Option<PageGetFocusedRowFn>,
 }
 
 // SAFETY: VISE's `vise_gameui_api_v1` function pointers and `ctx` are process-lifetime runtime
@@ -100,6 +107,12 @@ impl SettingsPagesApi {
         if ctx.is_null() {
             return None;
         }
+        let page_get_focused_row =
+            if reported_size >= GAMEUI_OFF_PAGE_GET_FOCUSED_ROW + size_of::<usize>() {
+                read_opt_fn::<PageGetFocusedRowFn>(buf, GAMEUI_OFF_PAGE_GET_FOCUSED_ROW)
+            } else {
+                None
+            };
         Some(Self {
             ctx,
             page_create: read_opt_fn::<PageCreateFn>(buf, GAMEUI_OFF_PAGE_CREATE)?,
@@ -111,6 +124,7 @@ impl SettingsPagesApi {
             row_poll: read_opt_fn::<RowPollFn>(buf, GAMEUI_OFF_ROW_POLL)?,
             page_open: read_opt_fn::<PageOpenFn>(buf, GAMEUI_OFF_PAGE_OPEN)?,
             page_is_open: read_opt_fn::<PageIsOpenFn>(buf, GAMEUI_OFF_PAGE_IS_OPEN)?,
+            page_get_focused_row,
         })
     }
 
@@ -141,7 +155,7 @@ impl SettingsPagesApi {
             }
             let raw_fn = GetProcAddress(h, c"vise_core_get_gameui_api".as_ptr().cast())?;
             let get_api: GetGameUiApiFn = std::mem::transmute(raw_fn);
-            let mut storage = [0u64; GAMEUI_MIN_SIZE_SETTINGS_PAGES.div_ceil(8)];
+            let mut storage = [0u64; GAMEUI_EXTENDED_SIZE_SETTINGS_PAGES.div_ceil(8)];
             let byte_len = storage.len() * size_of::<u64>();
             if get_api(storage.as_mut_ptr().cast::<c_void>(), byte_len as u32) == 0 {
                 return None;
@@ -253,6 +267,66 @@ pub(crate) fn reconcile_background_pair(
     (next_random, next_bg, None)
 }
 
+/// Pure: reconciles the 20 randomizer pool bool rows against `prev_mask`, enforcing that at least
+/// one background always stays enabled. Returns `(next_mask, snap_back_indices)` where every index
+/// in `snap_back_indices` must be snapped back ON in the UI because disabling it would empty the
+/// pool.
+pub(crate) fn reconcile_pool_toggles(
+    prev_mask: u32,
+    polled: &[(i32, bool); BG_COUNT],
+) -> (u32, Vec<usize>) {
+    let mut candidate =
+        config::effective_pool_mask(prev_mask, crate::native_alert::MAX_BACKGROUND_COUNT);
+    let mut turned_off = Vec::new();
+    for (idx, &(val, changed)) in polled.iter().enumerate() {
+        if !changed {
+            continue;
+        }
+        let bit = 1u32 << idx;
+        if val != 0 {
+            candidate |= bit;
+        } else {
+            candidate &= !bit;
+            turned_off.push(idx);
+        }
+    }
+    candidate &= config::ALL_BACKGROUNDS_MASK;
+    if candidate != 0 {
+        return (candidate, Vec::new());
+    }
+    // User tried to disable the last remaining background: snap those rows back ON.
+    if let Some(&keep_idx) = turned_off.first() {
+        return (1u32 << keep_idx, vec![keep_idx]);
+    }
+    (config::ALL_BACKGROUNDS_MASK, Vec::new())
+}
+
+/// Pure: maps a focused VISE settings row ID to the background index (`1..=20`) to preview.
+pub(crate) fn resolve_hovered_background(
+    focused_row_id: u32,
+    alert_bg_row_id: u32,
+    pool_row_ids: &[u32; BG_COUNT],
+    selected_alert_bg: u8,
+) -> Option<u8> {
+    if focused_row_id == 0 {
+        return None;
+    }
+    if focused_row_id == alert_bg_row_id {
+        return Some(selected_alert_bg.clamp(1, crate::native_alert::MAX_BACKGROUND_COUNT));
+    }
+    pool_row_ids
+        .iter()
+        .position(|&id| id == focused_row_id)
+        .map(|idx| (idx + 1) as u8)
+}
+
+/// Live preview state returned by `poll_if_active` while our native Settings page is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveSettingsPreview {
+    pub hovered_bg: Option<u8>,
+    pub pool_mask: u32,
+}
+
 #[derive(Clone, Copy)]
 struct NativePageHandles {
     api: SettingsPagesApi,
@@ -262,23 +336,25 @@ struct NativePageHandles {
     native_alert_id: u32,
     alert_bg_random_id: u32,
     alert_bg_id: u32,
+    pool_row_ids: [u32; BG_COUNT],
     language_id: u32,
     check_updates_id: u32,
     warn_outdated_vise_id: u32,
 }
 
 impl NativePageHandles {
-    fn all_row_ids(self) -> [u32; 8] {
-        [
-            self.save_before_quit_id,
-            self.skip_confirmation_id,
-            self.native_alert_id,
-            self.alert_bg_random_id,
-            self.alert_bg_id,
-            self.language_id,
-            self.check_updates_id,
-            self.warn_outdated_vise_id,
-        ]
+    fn all_row_ids(self) -> [u32; 8 + BG_COUNT] {
+        let mut out = [0u32; 8 + BG_COUNT];
+        out[0] = self.save_before_quit_id;
+        out[1] = self.skip_confirmation_id;
+        out[2] = self.native_alert_id;
+        out[3] = self.alert_bg_random_id;
+        out[4] = self.alert_bg_id;
+        out[5..5 + BG_COUNT].copy_from_slice(&self.pool_row_ids);
+        out[5 + BG_COUNT] = self.language_id;
+        out[6 + BG_COUNT] = self.check_updates_id;
+        out[7 + BG_COUNT] = self.warn_outdated_vise_id;
+        out
     }
 }
 
@@ -305,6 +381,7 @@ struct ControllerState {
     built_lang: Option<Lang>,
     opened_at: Option<Instant>,
     seen_open: bool,
+    fallback_preview: Option<(u8, Instant)>,
 }
 
 static CONTROLLER: Mutex<ControllerState> = Mutex::new(ControllerState {
@@ -312,6 +389,7 @@ static CONTROLLER: Mutex<ControllerState> = Mutex::new(ControllerState {
     built_lang: None,
     opened_at: None,
     seen_open: false,
+    fallback_preview: None,
 });
 static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -485,6 +563,82 @@ fn build_quit_tab(
     }
 }
 
+fn build_backgrounds_tab(
+    api: &SettingsPagesApi,
+    page_id: u32,
+    snap: LiveConfigSnapshot,
+    strings: &'static SettingsStrings,
+) -> Option<[u32; BG_COUNT]> {
+    let mut tab_bg = 0u32;
+    let mut sec_classic = 0u32;
+    let mut sec_extra = 0u32;
+    let pool = config::effective_pool_mask(
+        snap.alert_background_pool,
+        crate::native_alert::MAX_BACKGROUND_COUNT,
+    );
+    // SAFETY: `api` and `page_id` are valid; all labels and help pointers are `'static`.
+    unsafe {
+        if (api.tab_add)(
+            api.ctx,
+            page_id,
+            strings.tab_backgrounds.as_ptr(),
+            &raw mut tab_bg,
+        ) != VISE_OK
+            || tab_bg == 0
+        {
+            return None;
+        }
+        if (api.section_add)(
+            api.ctx,
+            tab_bg,
+            strings.section_classic_backgrounds.as_ptr(),
+            &raw mut sec_classic,
+        ) != VISE_OK
+            || sec_classic == 0
+        {
+            return None;
+        }
+        let mut row_ids = [0u32; BG_COUNT];
+        for (idx, slot) in row_ids.iter_mut().enumerate().take(STOCK_BG_COUNT) {
+            let enabled = i32::from((pool & (1u32 << idx)) != 0);
+            *slot = add_row(
+                api,
+                sec_classic,
+                &make_bool_desc(
+                    strings.background_options[idx],
+                    strings.bg_pool_toggle_help,
+                    enabled,
+                    1,
+                ),
+            )?;
+        }
+        if (api.section_add)(
+            api.ctx,
+            tab_bg,
+            strings.section_extra_backgrounds.as_ptr(),
+            &raw mut sec_extra,
+        ) != VISE_OK
+            || sec_extra == 0
+        {
+            return None;
+        }
+        for (idx, slot) in row_ids.iter_mut().enumerate().skip(STOCK_BG_COUNT) {
+            let enabled = i32::from((pool & (1u32 << idx)) != 0);
+            *slot = add_row(
+                api,
+                sec_extra,
+                &make_bool_desc(
+                    strings.background_options[idx],
+                    strings.bg_pool_toggle_help,
+                    enabled,
+                    1,
+                ),
+            )?;
+        }
+        Some(row_ids)
+    }
+}
+
 fn build_options_tab(
     api: &SettingsPagesApi,
     page_id: u32,
@@ -591,20 +745,23 @@ fn build_page(
             alert_bg_random_id,
             alert_bg_id,
         )| {
-            build_options_tab(&api, page_id, snap, strings, lang_options).map(
-                |(language_id, check_updates_id, warn_outdated_vise_id)| NativePageHandles {
-                    api,
-                    page_id,
-                    save_before_quit_id,
-                    skip_confirmation_id,
-                    native_alert_id,
-                    alert_bg_random_id,
-                    alert_bg_id,
-                    language_id,
-                    check_updates_id,
-                    warn_outdated_vise_id,
-                },
-            )
+            build_backgrounds_tab(&api, page_id, snap, strings).and_then(|pool_row_ids| {
+                build_options_tab(&api, page_id, snap, strings, lang_options).map(
+                    |(language_id, check_updates_id, warn_outdated_vise_id)| NativePageHandles {
+                        api,
+                        page_id,
+                        save_before_quit_id,
+                        skip_confirmation_id,
+                        native_alert_id,
+                        alert_bg_random_id,
+                        alert_bg_id,
+                        pool_row_ids,
+                        language_id,
+                        check_updates_id,
+                        warn_outdated_vise_id,
+                    },
+                )
+            })
         },
     );
     if built.is_none() {
@@ -640,6 +797,14 @@ fn sync_handles_from_snapshot(h: &NativePageHandles, snap: LiveConfigSnapshot) {
             h.alert_bg_id,
             bg_to_list_index(snap.alert_background),
         );
+        let pool = config::effective_pool_mask(
+            snap.alert_background_pool,
+            crate::native_alert::MAX_BACKGROUND_COUNT,
+        );
+        for (idx, &row_id) in h.pool_row_ids.iter().enumerate() {
+            let enabled = i32::from((pool & (1u32 << idx)) != 0);
+            let _ = (h.api.row_set_int)(h.api.ctx, row_id, enabled);
+        }
         let _ = (h.api.row_set_int)(h.api.ctx, h.language_id, lang_to_list_index(snap.language));
         let _ = (h.api.row_set_int)(h.api.ctx, h.check_updates_id, i32::from(snap.check_updates));
         let _ = (h.api.row_set_int)(
@@ -666,9 +831,10 @@ fn poll_row(api: &SettingsPagesApi, row_id: u32) -> Option<(i32, bool)> {
     (status == VISE_OK).then_some((val, changed != 0))
 }
 
-fn poll_rows_and_apply(h: &NativePageHandles) {
+fn poll_rows_and_apply(h: &NativePageHandles) -> (LiveConfigSnapshot, Option<u8>) {
     let prev = config::snapshot();
     let mut next = prev;
+    let mut changed_bg = None;
 
     if let Some((v, true)) = poll_row(&h.api, h.save_before_quit_id) {
         next.save_before_quit = v != 0;
@@ -694,11 +860,36 @@ fn poll_rows_and_apply(h: &NativePageHandles) {
             );
             next.alert_background_random = next_rand;
             next.alert_background = next_bg;
+            if bg_ch {
+                changed_bg = Some(next_bg);
+            }
             if let Some(toggle_v) = sync_rand {
                 // SAFETY: `h.api` and `h.alert_bg_random_id` belong to our live page.
                 unsafe {
                     let _ = (h.api.row_set_int)(h.api.ctx, h.alert_bg_random_id, toggle_v);
                 }
+            }
+        }
+    }
+    let mut polled_pool = [(1i32, false); BG_COUNT];
+    let mut any_pool_changed = false;
+    for (idx, &row_id) in h.pool_row_ids.iter().enumerate() {
+        if let Some((v, ch)) = poll_row(&h.api, row_id) {
+            polled_pool[idx] = (v, ch);
+            if ch {
+                any_pool_changed = true;
+                changed_bg = Some((idx + 1) as u8);
+            }
+        }
+    }
+    if any_pool_changed {
+        let (next_pool, snap_back) =
+            reconcile_pool_toggles(prev.alert_background_pool, &polled_pool);
+        next.alert_background_pool = next_pool;
+        for idx in snap_back {
+            // SAFETY: `h.api` and `h.pool_row_ids[idx]` belong to our live page.
+            unsafe {
+                let _ = (h.api.row_set_int)(h.api.ctx, h.pool_row_ids[idx], 1);
             }
         }
     }
@@ -715,12 +906,22 @@ fn poll_rows_and_apply(h: &NativePageHandles) {
     if next != prev {
         config::apply_live_in_memory(next);
     }
+    (next, changed_bg)
+}
+
+fn query_focused_row(h: &NativePageHandles) -> Option<u32> {
+    let get_focused = h.api.page_get_focused_row?;
+    let mut focused = 0u32;
+    // SAFETY: `h.api` and `h.page_id` belong to our live page; `focused` is a valid stack pointer.
+    let status = unsafe { get_focused(h.api.ctx, h.page_id, &raw mut focused) };
+    (status == VISE_OK).then_some(focused)
 }
 
 fn destroy_existing_page(guard: &mut ControllerState) -> Option<SettingsPagesApi> {
     guard.built_lang = None;
     guard.opened_at = None;
     guard.seen_open = false;
+    guard.fallback_preview = None;
     NATIVE_ACTIVE.store(false, Ordering::Release);
     let old = guard.handles.take()?;
     // SAFETY: `old.api` and `old.page_id` belong to our live native settings page.
@@ -774,35 +975,61 @@ pub(crate) fn try_open_from_live_config() -> bool {
     }
     guard.opened_at = Some(Instant::now());
     guard.seen_open = false;
+    guard.fallback_preview = None;
     NATIVE_ACTIVE.store(true, Ordering::Release);
     true
 }
 
-/// Polls active native Settings rows on each DX12 HUD frame while our page is open.
-pub(crate) fn poll_if_active() {
+/// Polls active native Settings rows on each DX12 HUD frame while our page is open,
+/// returning live background-preview targeting when the page is visible.
+pub(crate) fn poll_if_active() -> Option<ActiveSettingsPreview> {
     if !NATIVE_ACTIVE.load(Ordering::Acquire) {
-        return;
+        return None;
     }
     let mut guard = CONTROLLER.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(h) = guard.handles else {
         NATIVE_ACTIVE.store(false, Ordering::Release);
-        return;
+        return None;
     };
-    poll_rows_and_apply(&h);
+    let (live, changed_bg) = poll_rows_and_apply(&h);
+    if let Some(bg) = changed_bg {
+        guard.fallback_preview = Some((bg, Instant::now()));
+    }
     let mut is_open = 0i32;
     // SAFETY: `h.api` and `h.page_id` belong to our live native settings page.
     let open_ok =
         unsafe { (h.api.page_is_open)(h.api.ctx, h.page_id, &raw mut is_open) == VISE_OK };
     if open_ok && is_open != 0 {
         guard.seen_open = true;
-        return;
+        let hovered_bg = if let Some(focused) = query_focused_row(&h) {
+            resolve_hovered_background(
+                focused,
+                h.alert_bg_id,
+                &h.pool_row_ids,
+                live.alert_background,
+            )
+        } else {
+            guard
+                .fallback_preview
+                .filter(|(_, at)| at.elapsed() < FALLBACK_PREVIEW_HOLD)
+                .map(|(bg, _)| bg)
+        };
+        return Some(ActiveSettingsPreview {
+            hovered_bg,
+            pool_mask: config::effective_pool_mask(
+                live.alert_background_pool,
+                crate::native_alert::MAX_BACKGROUND_COUNT,
+            ),
+        });
     }
     let past_grace = guard.opened_at.is_none_or(|t| t.elapsed() >= OPEN_GRACE);
     if guard.seen_open || past_grace {
         guard.opened_at = None;
         guard.seen_open = false;
+        guard.fallback_preview = None;
         NATIVE_ACTIVE.store(false, Ordering::Release);
     }
+    None
 }
 
 /// Called from `on_tick` once gameplay resumes to clear active state cleanly.
@@ -821,6 +1048,7 @@ pub(crate) fn on_tick_resumed() {
     if !still_open {
         guard.opened_at = None;
         guard.seen_open = false;
+        guard.fallback_preview = None;
         NATIVE_ACTIVE.store(false, Ordering::Release);
     }
 }
@@ -939,6 +1167,7 @@ mod tests {
                 row_poll: mock_row_poll,
                 page_open: mock_page_open,
                 page_is_open: mock_page_is_open,
+                page_get_focused_row: None,
             }
         }
     }
@@ -1064,6 +1293,7 @@ mod tests {
             native_alert: true,
             alert_background_random: true,
             alert_background: 2,
+            alert_background_pool: config::ALL_BACKGROUNDS_MASK,
             language: None,
             check_updates: true,
             warn_outdated_vise: true,
@@ -1079,6 +1309,7 @@ mod tests {
             built_lang: None,
             opened_at: None,
             seen_open: false,
+            fallback_preview: None,
         };
         let snap = default_snap();
 
@@ -1112,12 +1343,20 @@ mod tests {
         assert_eq!(rt.created_titles, vec!["Native Quit", "Native Quit"]);
         assert_eq!(
             rt.tab_labels,
-            vec!["Quit & Alert", "Options", "退出与提示", "选项"]
+            vec![
+                "Quit & Alert",
+                "Backgrounds",
+                "Options",
+                "退出与提示",
+                "背景",
+                "选项"
+            ]
         );
-        assert_eq!(rt.row_labels.len(), 16);
-        assert_eq!(rt.list_options[0][0], "Picture 1");
+        // 8 general rows + 20 background pool toggles = 28 rows per page (56 across 2 builds).
+        assert_eq!(rt.row_labels.len(), 56);
+        assert_eq!(rt.list_options[0][0], "Barbed-Wire Fence (Pink)");
         assert_eq!(rt.list_options[1][0], "Auto (Follow Game)");
-        assert_eq!(rt.list_options[2][0], "图片 1");
+        assert_eq!(rt.list_options[2][0], "铁丝网围栏（粉色）");
         assert_eq!(rt.list_options[3][0], "自动（跟随游戏）");
     }
 
@@ -1133,6 +1372,7 @@ mod tests {
             built_lang: None,
             opened_at: None,
             seen_open: false,
+            fallback_preview: None,
         };
         let built = ensure_page_for_lang(&mut state, default_snap(), Lang::Ja, || Some(api));
         assert!(built.is_none());
@@ -1173,6 +1413,37 @@ mod tests {
             reconcile_background_pair(false, 2, 0, false, -5, true),
             (false, 1, None)
         );
+    }
+
+    #[test]
+    fn pool_toggle_reconciliation_prevents_empty_pool() {
+        // Disabling one background out of all 20 leaves 19 enabled and needs no snap-back.
+        let mut polled = [(1i32, false); BG_COUNT];
+        polled[3] = (0, true);
+        let (next, snap) = reconcile_pool_toggles(config::ALL_BACKGROUNDS_MASK, &polled);
+        assert_eq!(next, config::ALL_BACKGROUNDS_MASK & !(1u32 << 3));
+        assert!(snap.is_empty());
+
+        // Attempting to disable the final remaining background snaps it back ON.
+        let only_five = 1u32 << 4;
+        let mut polled_last = [(0i32, false); BG_COUNT];
+        polled_last[4] = (0, true);
+        let (next_last, snap_last) = reconcile_pool_toggles(only_five, &polled_last);
+        assert_eq!(next_last, only_five);
+        assert_eq!(snap_last, vec![4]);
+    }
+
+    #[test]
+    fn hovered_background_resolves_picker_and_pool_rows() {
+        let mut pool_ids = [0u32; BG_COUNT];
+        for (i, slot) in pool_ids.iter_mut().enumerate() {
+            *slot = 100 + i as u32;
+        }
+        assert_eq!(resolve_hovered_background(0, 50, &pool_ids, 7), None);
+        assert_eq!(resolve_hovered_background(999, 50, &pool_ids, 7), None);
+        assert_eq!(resolve_hovered_background(50, 50, &pool_ids, 7), Some(7));
+        assert_eq!(resolve_hovered_background(100, 50, &pool_ids, 7), Some(1));
+        assert_eq!(resolve_hovered_background(119, 50, &pool_ids, 7), Some(20));
     }
 
     #[test]

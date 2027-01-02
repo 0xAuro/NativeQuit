@@ -4,7 +4,7 @@
 use crate::lang::Lang;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,8 +13,13 @@ static WARN_OUTDATED_VISE: AtomicBool = AtomicBool::new(true);
 static SKIP_CONFIRMATION: AtomicBool = AtomicBool::new(false);
 static SAVE_BEFORE_QUIT: AtomicBool = AtomicBool::new(true);
 static NATIVE_ALERT: AtomicBool = AtomicBool::new(true);
+/// Bitmask with all 20 alert backgrounds enabled (`bits 0..=19` -> backgrounds `1..=20`).
+pub(crate) const ALL_BACKGROUNDS_MASK: u32 =
+    (1u32 << crate::native_alert::MAX_BACKGROUND_COUNT) - 1;
+
 static ALERT_BACKGROUND: AtomicU8 = AtomicU8::new(DEFAULT_ALERT_BACKGROUND);
 static ALERT_BACKGROUND_RANDOM: AtomicBool = AtomicBool::new(true);
+static ALERT_BACKGROUND_POOL: AtomicU32 = AtomicU32::new(ALL_BACKGROUNDS_MASK);
 static RANDOM_BG_COUNTER: AtomicU64 = AtomicU64::new(0);
 static RANDOM_BG_DECK: Mutex<BackgroundDeck> = Mutex::new(BackgroundDeck::new());
 static INI_SAVE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -68,6 +73,12 @@ alert_background = 2",
         "; Pick a random picture (1 to 20) behind the full-screen alert each time it opens,\n\
 ; ignoring alert_background. Set to false to pin a static alert_background instead.\n\
 alert_background_random = true",
+    ),
+    (
+        "alert_background_pool",
+        "; Which backgrounds (1 to 20) are included in the random rotation: \"all\" or a\n\
+; comma-separated list of IDs (e.g. 1,2,4,7,8,14,15). At least one stays enabled.\n\
+alert_background_pool = all",
     ),
     (
         "language",
@@ -292,7 +303,83 @@ struct ParsedConfig {
     native_alert: bool,
     alert_background: u8,
     alert_background_random: bool,
+    alert_background_pool: u32,
     language: Option<Lang>,
+}
+
+/// Pure: returns the bit for a 1-based background index (`1..=20`), or `0` if out of range.
+pub(crate) const fn bg_pool_bit(bg: u8) -> u32 {
+    if bg >= 1 && bg <= crate::native_alert::MAX_BACKGROUND_COUNT {
+        1u32 << (bg - 1)
+    } else {
+        0
+    }
+}
+
+/// Pure: parses `alert_background_pool` (`"all"` or comma-separated `1..=20` IDs and `a-b` ranges)
+/// into a non-empty 20-bit mask, returning `None` for invalid/empty values.
+pub(crate) fn parse_background_pool(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Some(ALL_BACKGROUNDS_MASK);
+    }
+    let mut mask = 0u32;
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.trim().parse::<u8>(), end_s.trim().parse::<u8>())
+            {
+                let (lo, hi) = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                for n in lo..=hi.min(crate::native_alert::MAX_BACKGROUND_COUNT) {
+                    mask |= bg_pool_bit(n);
+                }
+            }
+        } else if let Ok(n) = token.parse::<u8>() {
+            mask |= bg_pool_bit(n);
+        }
+    }
+    (mask != 0).then_some(mask & ALL_BACKGROUNDS_MASK)
+}
+
+/// Pure: formats a 20-bit background pool mask as `"all"` or sorted comma-separated `1..=20` IDs.
+pub(crate) fn format_background_pool(mask: u32) -> String {
+    let masked = mask & ALL_BACKGROUNDS_MASK;
+    if masked == 0 || masked == ALL_BACKGROUNDS_MASK {
+        return String::from("all");
+    }
+    let mut out = String::new();
+    for bg in 1..=crate::native_alert::MAX_BACKGROUND_COUNT {
+        if (masked & bg_pool_bit(bg)) != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(&bg.to_string());
+        }
+    }
+    out
+}
+
+/// Pure: sanitizes a pool mask against the active background count (`6` or `20`), ensuring at
+/// least one valid background bit is always set.
+pub(crate) const fn effective_pool_mask(pool_mask: u32, max_count: u8) -> u32 {
+    let clamped = if max_count < 1 {
+        1
+    } else if max_count > crate::native_alert::MAX_BACKGROUND_COUNT {
+        crate::native_alert::MAX_BACKGROUND_COUNT
+    } else {
+        max_count
+    };
+    let valid_mask = (1u32 << clamped) - 1;
+    let active = pool_mask & valid_mask;
+    if active == 0 {
+        valid_mask
+    } else {
+        active
+    }
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -323,6 +410,7 @@ fn parse_config(text: &str) -> ParsedConfig {
         native_alert: true,
         alert_background: DEFAULT_ALERT_BACKGROUND,
         alert_background_random: true,
+        alert_background_pool: ALL_BACKGROUNDS_MASK,
         language: None,
     };
     for raw in text.trim_start_matches('\u{FEFF}').lines() {
@@ -363,6 +451,10 @@ fn parse_config(text: &str) -> ParsedConfig {
         } else if key.eq_ignore_ascii_case("alert_background_random") {
             if let Some(b) = parse_bool(v) {
                 cfg.alert_background_random = b;
+            }
+        } else if key.eq_ignore_ascii_case("alert_background_pool") {
+            if let Some(mask) = parse_background_pool(v) {
+                cfg.alert_background_pool = mask;
             }
         } else if key.eq_ignore_ascii_case("language") {
             cfg.language = Lang::parse(v);
@@ -406,6 +498,7 @@ fn load_file(path: &Path) -> bool {
     NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
     ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
     ALERT_BACKGROUND_RANDOM.store(cfg.alert_background_random, Ordering::Relaxed);
+    ALERT_BACKGROUND_POOL.store(cfg.alert_background_pool, Ordering::Relaxed);
     crate::lang::set_pinned(cfg.language);
     true
 }
@@ -542,6 +635,7 @@ pub fn init(path: PathBuf) {
         NATIVE_ALERT.store(cfg.native_alert, Ordering::Relaxed);
         ALERT_BACKGROUND.store(cfg.alert_background, Ordering::Relaxed);
         ALERT_BACKGROUND_RANDOM.store(cfg.alert_background_random, Ordering::Relaxed);
+        ALERT_BACKGROUND_POOL.store(cfg.alert_background_pool, Ordering::Relaxed);
         crate::lang::set_pinned(cfg.language);
     }
     let mtime = file_mtime(&path);
@@ -622,6 +716,7 @@ pub(crate) struct LiveConfigSnapshot {
     pub native_alert: bool,
     pub alert_background: u8,
     pub alert_background_random: bool,
+    pub alert_background_pool: u32,
     pub language: Option<Lang>,
 }
 
@@ -635,6 +730,7 @@ pub(crate) fn snapshot() -> LiveConfigSnapshot {
         native_alert: NATIVE_ALERT.load(Ordering::Relaxed),
         alert_background: ALERT_BACKGROUND.load(Ordering::Relaxed),
         alert_background_random: ALERT_BACKGROUND_RANDOM.load(Ordering::Relaxed),
+        alert_background_pool: ALERT_BACKGROUND_POOL.load(Ordering::Relaxed),
         language: crate::lang::pinned(),
     }
 }
@@ -642,6 +738,10 @@ pub(crate) fn snapshot() -> LiveConfigSnapshot {
 /// Applies live settings changes in memory (safe on the render thread) and marks the INI dirty
 /// so `flush_pending_save` persists them on the next script tick or shutdown.
 pub(crate) fn apply_live_in_memory(next: LiveConfigSnapshot) {
+    let pool = effective_pool_mask(
+        next.alert_background_pool,
+        crate::native_alert::MAX_BACKGROUND_COUNT,
+    );
     CHECK_UPDATES.store(next.check_updates, Ordering::Relaxed);
     WARN_OUTDATED_VISE.store(next.warn_outdated_vise, Ordering::Relaxed);
     SKIP_CONFIRMATION.store(next.skip_confirmation, Ordering::Relaxed);
@@ -653,6 +753,7 @@ pub(crate) fn apply_live_in_memory(next: LiveConfigSnapshot) {
         Ordering::Relaxed,
     );
     ALERT_BACKGROUND_RANDOM.store(next.alert_background_random, Ordering::Relaxed);
+    ALERT_BACKGROUND_POOL.store(pool, Ordering::Relaxed);
     crate::lang::set_pinned(next.language);
     INI_SAVE_DIRTY.store(true, Ordering::Release);
 }
@@ -677,6 +778,7 @@ pub(crate) fn update_ini_values(existing: &str, cfg: LiveConfigSnapshot) -> Stri
         .alert_background
         .clamp(1, crate::native_alert::MAX_BACKGROUND_COUNT)
         .to_string();
+    let pool_str = format_background_pool(cfg.alert_background_pool);
     let lang_str = cfg.language.map_or("auto", Lang::code);
 
     let mut out = String::with_capacity(base.len() + 64);
@@ -716,6 +818,8 @@ pub(crate) fn update_ini_values(existing: &str, cfg: LiveConfigSnapshot) -> Stri
                         "alert_background_random = {}",
                         ini_bool(cfg.alert_background_random)
                     ))
+                } else if key.eq_ignore_ascii_case("alert_background_pool") {
+                    Some(format!("alert_background_pool = {pool_str}"))
                 } else if key.eq_ignore_ascii_case("language") {
                     Some(format!("language = {lang_str}"))
                 } else {
@@ -782,6 +886,7 @@ struct BackgroundDeck {
     order: [u8; MAX_BG_DECK_LEN],
     len: usize,
     pos: usize,
+    pool_mask: u32,
     recent: [u8; RECENT_GUARD_LEN],
     recent_len: usize,
 }
@@ -792,6 +897,7 @@ impl BackgroundDeck {
             order: [0; MAX_BG_DECK_LEN],
             len: 0,
             pos: 0,
+            pool_mask: 0,
             recent: [0; RECENT_GUARD_LEN],
             recent_len: 0,
         }
@@ -813,9 +919,13 @@ impl BackgroundDeck {
         }
     }
 
-    fn reshuffle(&mut self, seed: u64, total: usize) {
-        for (i, slot) in self.order.iter_mut().take(total).enumerate() {
-            *slot = (i + 1) as u8;
+    fn reshuffle(&mut self, seed: u64, active_mask: u32) {
+        let mut total = 0usize;
+        for bg in 1..=crate::native_alert::MAX_BACKGROUND_COUNT {
+            if (active_mask & bg_pool_bit(bg)) != 0 {
+                self.order[total] = bg;
+                total += 1;
+            }
         }
         let mut rng = seed ^ 0xA076_1D64_78BD_642F;
         for i in (1..total).rev() {
@@ -837,12 +947,21 @@ impl BackgroundDeck {
         }
         self.len = total;
         self.pos = 0;
+        self.pool_mask = active_mask;
     }
 
-    fn next(&mut self, seed: u64, count: u8) -> u8 {
-        let total = usize::from(count.clamp(2, crate::native_alert::MAX_BACKGROUND_COUNT));
-        if self.len != total || self.pos >= self.len {
-            self.reshuffle(seed, total);
+    fn next(&mut self, seed: u64, count: u8, pool_mask: u32) -> u8 {
+        let active = effective_pool_mask(pool_mask, count);
+        if active.is_power_of_two() {
+            let pick = (active.trailing_zeros() + 1) as u8;
+            self.pool_mask = active;
+            self.len = 1;
+            self.pos = 1;
+            self.push_recent(pick);
+            return pick;
+        }
+        if self.pool_mask != active || self.pos >= self.len {
+            self.reshuffle(seed, active);
         }
         let pick = self.order[self.pos];
         self.pos += 1;
@@ -852,10 +971,12 @@ impl BackgroundDeck {
 }
 
 /// Picks the next randomized alert background picture (`1..=20`, or `1..=6` on fallback)
-/// from a Fisher-Yates shuffle bag so every picture is shown once per full cycle before
-/// reshuffling, and the last 4 pictures never immediately repeat across a reshuffle boundary.
+/// from the user's enabled randomization pool via a Fisher-Yates shuffle bag so every enabled
+/// picture is shown once per full cycle before reshuffling, and recent picks never immediately
+/// repeat across a reshuffle boundary.
 pub fn random_alert_background() -> u8 {
     let count = crate::native_alert::active_background_count();
+    let pool = ALERT_BACKGROUND_POOL.load(Ordering::Relaxed);
     let clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
@@ -865,7 +986,7 @@ pub fn random_alert_background() -> u8 {
     let mut deck = RANDOM_BG_DECK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    deck.next(seed, count)
+    deck.next(seed, count, pool)
 }
 
 #[cfg(test)]
@@ -911,6 +1032,7 @@ mod tests {
                 native_alert: true,
                 alert_background: 2,
                 alert_background_random: true,
+                alert_background_pool: super::ALL_BACKGROUNDS_MASK,
                 language: None,
             }
         );
@@ -924,6 +1046,7 @@ mod tests {
                 native_alert: true,
                 alert_background: 2,
                 alert_background_random: true,
+                alert_background_pool: super::ALL_BACKGROUNDS_MASK,
                 language: None,
             }
         );
@@ -939,6 +1062,7 @@ mod tests {
                 native_alert: true,
                 alert_background: 2,
                 alert_background_random: true,
+                alert_background_pool: super::ALL_BACKGROUNDS_MASK,
                 language: None,
             }
         );
@@ -956,6 +1080,7 @@ mod tests {
                 "native_alert",
                 "alert_background",
                 "alert_background_random",
+                "alert_background_pool",
                 "language"
             ]
         );
@@ -1011,6 +1136,10 @@ alert_background = 2
 ; ignoring alert_background. Set to false to pin a static alert_background instead.
 alert_background_random = true
 
+; Which backgrounds (1 to 20) are included in the random rotation: \"all\" or a
+; comma-separated list of IDs (e.g. 1,2,4,7,8,14,15). At least one stays enabled.
+alert_background_pool = all
+
 ; Language of the Pause Menu entry, the confirmation panel, and the update alerts.
 ; \"auto\" follows the game's own language setting; or pin one of:
 ; en, fr, de, it, es, pt, pl, ru, ko, ja, zh, zh-tw, tr.
@@ -1034,7 +1163,14 @@ language = en
         let old = "\u{FEFF}check_updates = false\r\nwarn_outdated_vise = false\r\nskip_confirmation = false\r\nsave_before_quit = false\r\nnative_alert = false\r\nalert_background = 0\r\n\r\n\r\n";
         let (updated, added) = append_missing_keys(old)
             .expect("alert_background_random and language should be appended");
-        assert_eq!(added, vec!["alert_background_random", "language"]);
+        assert_eq!(
+            added,
+            vec![
+                "alert_background_random",
+                "alert_background_pool",
+                "language"
+            ]
+        );
         assert!(updated.starts_with("\u{FEFF}check_updates = false\r\n"));
         assert!(
             !updated.contains("\r\n\r\n\r\n"),
@@ -1073,7 +1209,7 @@ language = en
                 let mut cycle_picks = Vec::with_capacity(usize::from(count));
                 for step in 0..u64::from(count) {
                     let entropy = cycle.wrapping_mul(10_007).wrapping_add(step);
-                    let pic = deck.next(entropy, count);
+                    let pic = deck.next(entropy, count, super::ALL_BACKGROUNDS_MASK);
                     assert!(
                         (1..=count).contains(&pic),
                         "out-of-range pic {pic} for count={count}"
@@ -1207,10 +1343,14 @@ language = en
             native_alert: false,
             alert_background: 5,
             alert_background_random: false,
+            alert_background_pool: super::bg_pool_bit(2)
+                | super::bg_pool_bit(7)
+                | super::bg_pool_bit(14),
             language: Some(Lang::ZhTw),
         };
         let written = super::update_ini_values(&initial, next);
         assert!(written.starts_with("; custom user header\n"));
+        assert!(written.contains("alert_background_pool = 2,7,14\n"));
         assert!(written.contains("language = zh-tw\n"));
         let parsed = parse_config(&written);
         assert_eq!(parsed.check_updates, next.check_updates);
@@ -1220,7 +1360,42 @@ language = en
         assert_eq!(parsed.native_alert, next.native_alert);
         assert_eq!(parsed.alert_background, next.alert_background);
         assert_eq!(parsed.alert_background_random, next.alert_background_random);
+        assert_eq!(parsed.alert_background_pool, next.alert_background_pool);
         assert_eq!(parsed.language, next.language);
+    }
+
+    #[test]
+    fn background_pool_parsing_formatting_and_deck_subset() {
+        use super::{
+            bg_pool_bit, format_background_pool, parse_background_pool, BackgroundDeck,
+            ALL_BACKGROUNDS_MASK,
+        };
+
+        assert_eq!(parse_background_pool("all"), Some(ALL_BACKGROUNDS_MASK));
+        assert_eq!(parse_background_pool("ALL"), Some(ALL_BACKGROUNDS_MASK));
+        assert_eq!(parse_background_pool(""), None);
+        assert_eq!(parse_background_pool("0,21,nope"), None);
+        let subset = bg_pool_bit(1) | bg_pool_bit(8) | bg_pool_bit(15);
+        assert_eq!(parse_background_pool("15, 1, 8, 99, 1"), Some(subset));
+        assert_eq!(format_background_pool(subset), "1,8,15");
+        assert_eq!(format_background_pool(ALL_BACKGROUNDS_MASK), "all");
+        assert_eq!(format_background_pool(0), "all");
+
+        let mut deck = BackgroundDeck::new();
+        for cycle in 0..6u64 {
+            let mut picks = Vec::new();
+            for step in 0..3u64 {
+                picks.push(deck.next(cycle * 97 + step, 20, subset));
+            }
+            picks.sort_unstable();
+            assert_eq!(picks, vec![1, 8, 15]);
+        }
+
+        // Single-item pool returns that item without looping.
+        let single = bg_pool_bit(14);
+        for step in 0..5u64 {
+            assert_eq!(deck.next(step, 20, single), 14);
+        }
     }
 
     #[test]
@@ -1238,6 +1413,7 @@ language = en
                 native_alert: true,
                 alert_background: 2,
                 alert_background_random: true,
+                alert_background_pool: super::ALL_BACKGROUNDS_MASK,
                 language: None,
             }
         );
@@ -1270,7 +1446,7 @@ language = en
 
     #[test]
     fn sync_ini_keys_preserves_section_divider_above_anchor_key() {
-        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nnative_alert = true\nalert_background = 2\nalert_background_random = false\nlanguage = auto\n";
+        let old = "; --- General ---\nwarn_outdated_vise = true\nskip_confirmation = false\nsave_before_quit = true\nnative_alert = true\nalert_background = 2\nalert_background_random = false\nalert_background_pool = all\nlanguage = auto\n";
         let (updated, added) = append_missing_keys(old).expect("check_updates should be inserted");
         assert_eq!(added, vec!["check_updates"]);
         let div_pos = updated.find("; --- General ---").unwrap();
