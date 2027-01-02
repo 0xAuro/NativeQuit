@@ -7,7 +7,7 @@
 //! the preview fades out) so we stay well within VISE's process-wide 16-canvas budget.
 
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -228,28 +228,111 @@ pub(crate) fn find_ttpf_in_roots(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-fn collect_search_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Ok(env_dir) = std::env::var("VISE_GAME_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            roots.push(PathBuf::from(trimmed));
-        }
-    }
-    if let Some(dir) = PLUGIN_DIR
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
+fn push_unique_root(roots: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dir.as_os_str().is_empty() && !roots.contains(&dir) {
         roots.push(dir);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            roots.push(parent.to_path_buf());
+}
+
+/// Pure: extracts candidate game directories from environment variables without hardcoding any
+/// runner-specific names. Prioritizes `VISE_GAME_DIR`, then any `*_GAME_DIR` directly and any
+/// `*_GAME_EXE` via its parent directory.
+pub(crate) fn collect_env_game_roots<I>(vars: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut vise_primary = Vec::new();
+    let mut others = Vec::new();
+    for (k, v) in vars {
+        let Some(key) = k.to_str() else {
+            continue;
+        };
+        let val = v.to_string_lossy();
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("VISE_GAME_DIR") {
+            push_unique_root(&mut vise_primary, PathBuf::from(trimmed));
+        } else if key.len() > 9 && key[key.len() - 9..].eq_ignore_ascii_case("_GAME_DIR") {
+            push_unique_root(&mut others, PathBuf::from(trimmed));
+        } else if key.len() > 9 && key[key.len() - 9..].eq_ignore_ascii_case("_GAME_EXE") {
+            if let Some(parent) = Path::new(trimmed).parent() {
+                push_unique_root(&mut others, parent.to_path_buf());
+            }
         }
     }
+    for dir in others {
+        push_unique_root(&mut vise_primary, dir);
+    }
+    vise_primary
+}
+
+/// Pure: reads a single-line `game-dir.txt` path hint from `dir` when present.
+pub(crate) fn read_game_dir_hint(dir: &Path) -> Option<PathBuf> {
+    let text = crate::read_bounded_utf8(&dir.join("game-dir.txt"), 4096).ok()?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    Some(PathBuf::from(line))
+}
+
+fn collect_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let host_info = crate::host_info_snapshot();
+    if let Some(game_dir) = host_info.as_ref().and_then(|i| i.game_dir.clone()) {
+        push_unique_root(&mut roots, game_dir);
+    }
+    for env_root in collect_env_game_roots(std::env::vars_os()) {
+        push_unique_root(&mut roots, env_root);
+    }
+
+    let runner_root = host_info.and_then(|i| i.runner_root);
+    let core_dir = crate::update_check::loaded_vise_core_dir();
+    let plugin_dir = PLUGIN_DIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    let mut hint_bases = Vec::new();
+    if let Some(r) = runner_root.clone() {
+        push_unique_root(&mut hint_bases, r);
+    }
+    if let Some(c) = core_dir.clone() {
+        push_unique_root(&mut hint_bases, c);
+    }
+    if let Some(p) = plugin_dir.as_deref() {
+        for anc in p.ancestors().take(4) {
+            push_unique_root(&mut hint_bases, anc.to_path_buf());
+        }
+    }
+    if let Some(e) = exe_dir.clone() {
+        push_unique_root(&mut hint_bases, e);
+    }
+    for base in &hint_bases {
+        if let Some(hinted) = read_game_dir_hint(base) {
+            push_unique_root(&mut roots, hinted);
+        }
+    }
+
+    if let Some(r) = runner_root {
+        push_unique_root(&mut roots, r);
+    }
+    if let Some(c) = core_dir {
+        push_unique_root(&mut roots, c);
+    }
+    if let Some(p) = plugin_dir {
+        push_unique_root(&mut roots, p);
+    }
+    if let Some(e) = exe_dir {
+        push_unique_root(&mut roots, e);
+    }
     if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
+        push_unique_root(&mut roots, cwd);
     }
     roots
 }
@@ -753,6 +836,51 @@ mod tests {
 
         let found = find_ttpf_in_roots(&[plugins_dir]);
         assert_eq!(found, Some(ttpf));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_env_game_roots_handles_generic_dir_and_exe_vars() {
+        let vars = vec![
+            (OsString::from("UNRELATED"), OsString::from(r"C:\skip")),
+            (
+                OsString::from("RUNNER_GAME_DIR"),
+                OsString::from(r"D:\SeparatedGame"),
+            ),
+            (
+                OsString::from("HOST_GAME_EXE"),
+                OsString::from(r"E:\AltGame\title.exe"),
+            ),
+            (
+                OsString::from("VISE_GAME_DIR"),
+                OsString::from(r"C:\PrimaryGame"),
+            ),
+        ];
+        let roots = collect_env_game_roots(vars);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\PrimaryGame"),
+                PathBuf::from(r"D:\SeparatedGame"),
+                PathBuf::from(r"E:\AltGame"),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_game_dir_hint_reads_first_non_comment_line() {
+        let base = std::env::temp_dir().join(format!("nq_game_dir_hint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("game-dir.txt"),
+            "# comment\n\n  D:\\TitleFiles  \n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_game_dir_hint(&base),
+            Some(PathBuf::from(r"D:\TitleFiles"))
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

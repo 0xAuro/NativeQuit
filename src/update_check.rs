@@ -41,7 +41,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Compiled-in fallback minimum VISE version (overridden live by `vise-compat.json` when online).
 pub const MIN_VISE_VERSION: &str = "1.1.0";
 /// Compiled-in fallback recommended VISE version (overridden live by `vise-compat.json` when online).
-pub const RECOMMENDED_VISE_VERSION: &str = "1.2.0";
+pub const RECOMMENDED_VISE_VERSION: &str = "1.3.0";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateNotice {
@@ -520,7 +520,7 @@ fn push_unique_manifest(out: &mut Vec<PathBuf>, dir: &Path) {
     }
 }
 
-fn loaded_vise_core_dir() -> Option<PathBuf> {
+pub(crate) fn loaded_vise_core_dir() -> Option<PathBuf> {
     let name = to_wide_null("vise_core.dll");
     // SAFETY: `name` is NUL-terminated UTF-16 and `GetModuleHandleW` does not increment refcounts.
     let h = unsafe { GetModuleHandleW(name.as_ptr()) };
@@ -530,8 +530,17 @@ fn loaded_vise_core_dir() -> Option<PathBuf> {
     crate::module_path_from_handle(h as usize).and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn vise_manifest_candidates(plugin_dir: Option<&Path>, exe_path: Option<&Path>) -> Vec<PathBuf> {
+fn vise_manifest_candidates(
+    plugin_dir: Option<&Path>,
+    runner_root: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if let Some(root) = runner_root {
+        if !root.as_os_str().is_empty() {
+            push_unique_manifest(&mut out, root);
+        }
+    }
     if let Some(dir) = plugin_dir {
         for anc in dir.ancestors().take(4) {
             push_unique_manifest(&mut out, anc);
@@ -544,6 +553,39 @@ fn vise_manifest_candidates(plugin_dir: Option<&Path>, exe_path: Option<&Path>) 
         push_unique_manifest(&mut out, parent);
     }
     out
+}
+
+fn resolve_installed_vise_version(
+    plugin_dir: Option<&Path>,
+    host_info: Option<&crate::vise::HostInfoSnapshot>,
+) -> Option<String> {
+    if let Some(ver) = host_info
+        .and_then(|info| info.version.as_deref())
+        .filter(|v| parse_semver(v).is_some())
+    {
+        return Some(ver.to_string());
+    }
+    let runner_root = host_info.and_then(|info| info.runner_root.as_deref());
+    let exe = std::env::current_exe().ok();
+    let Some((path, json)) = vise_manifest_candidates(plugin_dir, runner_root, exe.as_deref())
+        .into_iter()
+        .find_map(|p| {
+            crate::read_bounded_utf8(&p, crate::MAX_CONFIG_FILE_BYTES)
+                .ok()
+                .map(|text| (p, text))
+        })
+    else {
+        log::line("NativeQuit: vise-bundle.json not found; skipping VISE version check");
+        return None;
+    };
+    let installed = extract_json_string(&json, "version");
+    if installed.is_none() {
+        log::line(&format!(
+            "NativeQuit: could not read version from {}",
+            path.display()
+        ));
+    }
+    installed
 }
 
 const VISE_REQ_EVENTS: &[(&str, &str)] = &[
@@ -756,30 +798,16 @@ fn fetch_remote_vise_compat() -> Option<(String, String)> {
     Some(parse_vise_compat_json(text))
 }
 
-/// Checks the installed `vise-bundle.json` version against remote `vise-compat.json`
-/// (with compiled-in fallback when offline) and queues a warning if outdated.
+/// Checks the installed VISE version (preferring ABI 1.12 `host_info`, falling back to
+/// `vise-bundle.json`) against remote `vise-compat.json` (with compiled-in fallback when offline)
+/// and queues a warning if outdated.
 pub fn check_vise_version(plugin_dir: Option<&Path>) {
     if !crate::config::warn_outdated_vise_enabled() {
         log::line("NativeQuit: VISE version warning disabled (warn_outdated_vise = false)");
         return;
     }
-    let exe = std::env::current_exe().ok();
-    let Some((path, json)) = vise_manifest_candidates(plugin_dir, exe.as_deref())
-        .into_iter()
-        .find_map(|p| {
-            crate::read_bounded_utf8(&p, crate::MAX_CONFIG_FILE_BYTES)
-                .ok()
-                .map(|text| (p, text))
-        })
-    else {
-        log::line("NativeQuit: vise-bundle.json not found; skipping VISE version check");
-        return;
-    };
-    let Some(installed) = extract_json_string(&json, "version") else {
-        log::line(&format!(
-            "NativeQuit: could not read version from {}",
-            path.display()
-        ));
+    let host_info = crate::host_info_snapshot();
+    let Some(installed) = resolve_installed_vise_version(plugin_dir, host_info.as_ref()) else {
         return;
     };
 
@@ -1111,8 +1139,14 @@ mod tests {
     #[test]
     fn vise_manifest_candidates_walk_four_ancestors_for_packages_and_hook_layouts() {
         let pkg_plugins = std::path::Path::new(r"X:\Host\packages\game-pkg\plugins");
+        let runner_root = std::path::Path::new(r"X:\RunnerRoot");
         let exe = std::path::Path::new(r"X:\Host\bin\runner.exe");
-        let cands = super::vise_manifest_candidates(Some(pkg_plugins), Some(exe));
+        let cands =
+            super::vise_manifest_candidates(Some(pkg_plugins), Some(runner_root), Some(exe));
+        assert_eq!(
+            cands[0],
+            std::path::PathBuf::from(r"X:\RunnerRoot\vise-bundle.json")
+        );
         assert!(cands.contains(&std::path::PathBuf::from(
             r"X:\Host\packages\game-pkg\plugins\vise-bundle.json"
         )));
@@ -1126,10 +1160,20 @@ mod tests {
         assert!(cands.contains(&std::path::PathBuf::from(r"X:\Host\bin\vise-bundle.json")));
 
         let hook_plugins = std::path::Path::new(r"X:\Host\VISE-Hook\plugins");
-        let hook_cands = super::vise_manifest_candidates(Some(hook_plugins), None);
+        let hook_cands = super::vise_manifest_candidates(Some(hook_plugins), None, None);
         assert!(hook_cands.contains(&std::path::PathBuf::from(
             r"X:\Host\VISE-Hook\vise-bundle.json"
         )));
         assert!(hook_cands.contains(&std::path::PathBuf::from(r"X:\Host\vise-bundle.json")));
+
+        let snap = crate::vise::HostInfoSnapshot {
+            version: Some("1.3.0".to_string()),
+            runner_root: None,
+            game_dir: None,
+        };
+        assert_eq!(
+            super::resolve_installed_vise_version(None, Some(&snap)).as_deref(),
+            Some("1.3.0")
+        );
     }
 }
