@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0](https://github.com/0xAuro/NativeQuit/compare/v0.7.1...v0.8.0) (2027-01-02)
+
+
+### Features
+
+* Add a Backgrounds tab in VISE Plugins -&gt; Native Quit and matching INI setting so you can choose which backgrounds appear in random rotation ([ab9c330](https://github.com/0xAuro/NativeQuit/commit/ab9c3300716cf3ecae257d844b4f3a9b720b7741))
+* Match extra exit silhouettes to their native purple or blue alert backdrop theme ([ab9c330](https://github.com/0xAuro/NativeQuit/commit/ab9c3300716cf3ecae257d844b4f3a9b720b7741))
+* Replace generic Picture 1-20 labels with descriptive names for every exit background in all 13 supported languages ([ab9c330](https://github.com/0xAuro/NativeQuit/commit/ab9c3300716cf3ecae257d844b4f3a9b720b7741))
+* Show a live preview card with matching backdrop colors when hovering over any background in Native Quit settings ([ab9c330](https://github.com/0xAuro/NativeQuit/commit/ab9c3300716cf3ecae257d844b4f3a9b720b7741))
+
 ## [0.7.1](https://github.com/0xAuro/NativeQuit/compare/v0.7.0...v0.7.1) (2026-12-31)
 
 
