@@ -29,7 +29,7 @@
 
 ## Install
 
-Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` (ABI 1.10 or newer).
+Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.2+` recommended, or `v1.1.0+` minimum with ABI 1.10 or newer.
 
 1. Download `NativeQuit-vX.Y.Z.zip` from [Releases](https://github.com/0xAuro/NativeQuit/releases).
 2. Extract `NativeQuit.asi` and `NativeQuit.ini` into your `plugins/` folder.
@@ -66,7 +66,7 @@ Selecting **Quit Game** opens the game's full-screen exit prompt with three choi
 </p>
 
 > [!IMPORTANT]
-> Save and Quit requires VISE `v1.2.0+` so NativeQuit can confirm the autosave finished before closing. On older VISE versions, Save and Quit refuses to exit instead of risking unsaved progress.
+> Save and Quit waits for VISE to confirm the autosave write before closing the game. On unsupported VISE builds without save-write tracking, Save and Quit refuses to exit instead of risking unsaved progress.
 
 ---
 
@@ -108,7 +108,7 @@ Gamepad, keyboard, and mouse inputs work at the same time. Prompt icons adapt au
 
 ## In-game settings
 
-All options live in 3 Pause Menu tabs under Pause Menu, VISE Plugins, Native Quit. Changes take effect immediately and save to `NativeQuit.ini`.
+All options live in 3 Pause Menu tabs under Pause Menu, VISE Plugins, Native Quit on VISE `v1.2.2+`. Changes take effect immediately and save to `NativeQuit.ini`.
 
 | Tab | Options |
 | :--- | :--- |
