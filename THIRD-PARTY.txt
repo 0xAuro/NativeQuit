@@ -1,14 +1,7 @@
-The full-screen alert (src/native_alert.rs) uses work from these projects.
+NativeQuit uses work from these open-source projects.
 
-Just Quit (https://github.com/clock-worked/just-quit): asking to quit on the
-game's own alert, and reading the answer.
-Copyright (c) 2026 Chadwick2332
-
-Extras Menu: how to show the game's alert, and the addresses of its functions.
-Copyright (c) 2026 Vausito
-
-VISE (https://github.com/letilav0/VISE): the list of alert backgrounds and the
-layout of its host tables.
+VISE (https://github.com/letilav0/VISE): host plugin loader, GameUI page API,
+and host table definitions.
 Copyright (c) 2026 letilav0
 
 Runtime background preview decoding (src/bg_ttpf.rs) adapts Gfx10 mip layout,
@@ -18,7 +11,7 @@ bcpack-rs (https://github.com/Ahmet-Dedeler/bcpack-rs)
 Copyright (c) Ahmet Dedeler (https://ahmetdedeler.com)
 Dual-licensed under the MIT License or Apache License, Version 2.0.
 
-All four are used under the MIT License:
+Both are used under the MIT License:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
