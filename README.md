@@ -33,7 +33,7 @@
 
 ## Install
 
-Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.2+` recommended, or `v1.1.0+` minimum with ABI 1.10 or newer.
+Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.3.0+` recommended, or `v1.1.0+` minimum with ABI 1.10 or newer.
 
 1. Download `NativeQuit-vX.Y.Z.zip` from [Releases](https://github.com/0xAuro/NativeQuit/releases).
 2. Extract `NativeQuit.asi` and `NativeQuit.ini` into your `plugins/` folder.

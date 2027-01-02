@@ -25,6 +25,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
@@ -42,6 +43,18 @@ pub(crate) const MAX_STATE_FILE_BYTES: usize = 16 * 1024;
 
 static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static RUNTIME_INIT: AtomicBool = AtomicBool::new(false);
+static HOST_INFO: Mutex<Option<vise::HostInfoSnapshot>> = Mutex::new(None);
+
+pub(crate) fn set_host_info(info: Option<vise::HostInfoSnapshot>) {
+    *HOST_INFO.lock().unwrap_or_else(PoisonError::into_inner) = info;
+}
+
+pub(crate) fn host_info_snapshot() -> Option<vise::HostInfoSnapshot> {
+    HOST_INFO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
 
 /// Reads a UTF-8 file up to `max_bytes`, rejecting oversized files before allocating unbounded memory.
 pub(crate) fn read_bounded_utf8(path: &Path, max_bytes: usize) -> std::io::Result<String> {
