@@ -29,7 +29,7 @@
 
 ## Install
 
-Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` recommended, or `v1.1.0+` minimum with ABI 1.10 or newer.
+Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` (ABI 1.10 or newer).
 
 1. Download `NativeQuit-vX.Y.Z.zip` from [Releases](https://github.com/0xAuro/NativeQuit/releases).
 2. Extract `NativeQuit.asi` and `NativeQuit.ini` into your `plugins/` folder.
@@ -66,7 +66,7 @@ Selecting **Quit Game** opens the game's full-screen exit prompt with three choi
 </p>
 
 > [!IMPORTANT]
-> Save and Quit requires a VISE build that exposes `VISE::_STORY_SAVE_WRITE_COUNT`. Without it, Save and Quit refuses to close the game instead of risking unsaved progress.
+> Save and Quit requires VISE `v1.2.0+` so NativeQuit can confirm the autosave finished before closing. On older VISE versions, Save and Quit refuses to exit instead of risking unsaved progress.
 
 ---
 
