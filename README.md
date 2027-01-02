@@ -5,7 +5,7 @@
 <h1 align="center">NativeQuit</h1>
 
 <p align="center">
-  Standalone <a href="https://github.com/letilav0/VISE">VISE</a> plugin that adds a <strong>Quit Game</strong> button to the Pause Menu with Save and Quit, 20 localized exit backgrounds with live previews, adaptive controller icons, and 13 languages.
+  Standalone <a href="https://github.com/letilav0/VISE">VISE</a> plugin that adds a <strong>Quit Game</strong> button to the Pause Menu with Save and Quit, 20 localized exit backgrounds with live previews, adaptive controller icons, and 13 languages. Every option updates live from the Pause Menu.
 </p>
 
 ---
@@ -29,33 +29,95 @@
 
 ## Install
 
-Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) (`v1.2.0+` recommended, `v1.1.0+` minimum, ABI 1.10 or newer). Uses zero memory hooks or hardcoded game RVAs.
+Requires Windows 10 or 11 x64 and [VISE](https://github.com/letilav0/VISE) `v1.2.0+` recommended, or `v1.1.0+` minimum with ABI 1.10 or newer.
 
 1. Download `NativeQuit-vX.Y.Z.zip` from [Releases](https://github.com/0xAuro/NativeQuit/releases).
 2. Extract `NativeQuit.asi` and `NativeQuit.ini` into your `plugins/` folder.
-3. Launch the game and select **Quit Game** in the Pause Menu, or open Pause Menu, VISE Plugins, Native Quit to customize backgrounds and options live.
+3. Launch the game and select **Quit Game** in the Pause Menu, or open Pause Menu, VISE Plugins, Native Quit to configure backgrounds and options live.
 
 ## Features
 
-- **Save and Quit.** Opens the game's full-screen exit prompt to save before closing, quit without saving, or cancel. Waits until VISE confirms the autosave finished, and stays open with a notice if saving is blocked during a mission.
-- **20 localized exit backgrounds.** Rotates through 20 game silhouettes with matching purple or blue backdrop themes without repeating until the pool finishes. Choose which backgrounds stay in rotation and preview each one live in the Backgrounds tab.
-- **Instant quit.** Skip the confirmation prompt in settings if you prefer closing right away.
-- **Any input.** Full controller, mouse, and keyboard support with automatic icons for Xbox, PlayStation, Nintendo Switch, and keyboard or mouse.
-- **Clean shutdown.** Exits cleanly like Alt+F4 without leaving the process stuck in the background, works with Frame Generation overlays, and falls back to a drawn panel if full-screen alerts are unavailable.
-- **13 languages.** Matches your in-game language automatically across English, French, German, Italian, Spanish, Portuguese, Polish, Russian, Korean, Japanese, Simplified Chinese, Traditional Chinese, and Turkish, or pick one manually in settings.
-- **Update alerts.** Optional startup notifications when a newer version of NativeQuit or VISE is available.
+### Save and quit
+
+Selecting **Quit Game** opens the game's full-screen exit prompt with three choices: **Save and quit**, **Quit without saving**, and **Cancel**.
+
+- **Verified autosave.** Confirming **Save and quit** triggers an autosave in the background and keeps the alert screen open until VISE confirms the save write finished. If the game blocks saving during a mission, NativeQuit stays open and explains how to exit without saving.
+- **Second confirmation for unsaved exits.** Choosing **Quit without saving** dims the full-screen alert behind a bottom **YES** or **NO** confirmation bar. Choosing **NO** returns to the exit prompt cleanly.
+- **Classic or instant modes.** Disable **Save Before Quit** for the classic two-button **YES** or **NO** prompt, or enable **Skip Confirmation** to exit immediately from the Pause Menu.
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/pause-menu-entry.png" alt="Quit Game entry inside the in-game Pause Menu" width="100%"><br>
+      <sub><b>Pause Menu entry.</b> Adds Quit Game directly to the Pause Menu, or inside VISE Plugins on older VISE builds.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/confirm-modal.jpg" alt="Full-screen Exit Game screen with Save and Quit, Quit Without Saving, and Cancel buttons" width="100%"><br>
+      <sub><b>Full-screen Save and Quit.</b> Saves before closing, quits without saving, or cancels using the game's alert screen.</sub>
+    </td>
+  </tr>
+</table>
+</div>
+
+<p align="center">
+  <img src="assets/quit-without-saving-confirm.jpg" alt="Dimmed exit alert with bottom Quit Without Saving confirmation bar" width="100%"><br>
+  <sub><b>Unsaved exit confirmation.</b> Choosing Quit without saving dims the alert behind a second confirmation bar with live controller or keyboard prompts.</sub>
+</p>
+
+> [!IMPORTANT]
+> Save and Quit requires a VISE build that exposes `VISE::_STORY_SAVE_WRITE_COUNT`. Without it, Save and Quit refuses to close the game instead of risking unsaved progress.
+
+---
+
+### Exit backgrounds and live preview
+
+NativeQuit includes 20 named exit backgrounds translated across all 13 supported languages: 6 classic backdrops and 14 extra game silhouettes.
+
+- **No-repeat random rotation.** Enabled by default. Shuffles through every background turned on in the **Backgrounds** tab and finishes the active pool before repeating.
+- **Custom randomizer pool.** Toggle any of the 20 backgrounds on or off in the **Backgrounds** tab, or set `alert_background_pool` in `NativeQuit.ini`. At least one background stays enabled.
+- **Live hover preview.** Hovering any background in the **Quit & Alert** or **Backgrounds** tab renders a right-column preview card with matching pink, blue, or purple backdrop colors. Thumbnails decode on demand from your local game files, and this repository ships no game textures.
+- **Matched native themes.** Extra silhouettes pair with their native purple or blue alert backdrop theme automatically. If the optional alert hook for extra silhouettes is unavailable on a given build, NativeQuit falls back to the 6 classic backdrops through VISE's GameUI API.
+
+---
+
+### Input and clean shutdown
+
+Gamepad, keyboard, and mouse inputs work at the same time. Prompt icons adapt automatically to Xbox, PlayStation, Nintendo Switch, and keyboard or mouse.
+
+<div align="center">
+
+| Action | Xbox | PlayStation | Nintendo Switch | Keyboard and mouse |
+| :--- | :---: | :---: | :---: | :---: |
+| Save and quit / Confirm | A | Cross | B | Enter, Space, or click |
+| Quit without saving | X | Square | Y | Left or Right, then Enter |
+| Cancel / Back | B | Circle | A | Esc, Backspace, or click outside |
+
+</div>
+
+- **Clean process exit.** Sends the game window the same close command as Alt+F4. If the game fails to finish unloading after a few seconds, NativeQuit terminates the process so it does not stay running in the background.
+- **Overlay and fallback safety.** Works with Frame Generation overlays, and switches to a drawn confirmation panel if full-screen alerts are unavailable or disabled. When a host does not draw overlays at all, selecting **Quit Game** follows **Save Before Quit** directly.
+
+---
+
+### Languages and update alerts
+
+- **13 languages.** Follows the in-game language automatically within about 10 seconds across English, French, German, Italian, Spanish, Portuguese, Polish, Russian, Korean, Japanese, Simplified Chinese, Traditional Chinese, and Turkish, or pins a specific language in settings.
+- **Crisp CJK rendering.** Draws Chinese, Japanese, and Korean labels via cached Windows system font canvases (`Microsoft YaHei UI`, `Microsoft JhengHei UI`, `Yu Gothic UI`, and `Malgun Gothic`) on ABI 1.10 or newer hosts.
+- **Optional startup checks.** Shows brief startup notices when a newer NativeQuit release is published or when your installed VISE version is below the recommended release. Both alerts can be turned off in settings.
 
 ## In-game settings
 
-All options update live under Pause Menu, VISE Plugins, Native Quit and save automatically to `NativeQuit.ini`.
+All options live in 3 Pause Menu tabs under Pause Menu, VISE Plugins, Native Quit. Changes take effect immediately and save to `NativeQuit.ini`.
 
 | Tab | Options |
-| --- | --- |
-| General | Save before quit, skip confirmation, full-screen alert style, random or static background mode, language override, startup update and VISE version alerts |
-| Backgrounds | Toggle any of the 20 named exit silhouettes in or out of random rotation with a live hover preview card |
+| :--- | :--- |
+| Quit & Alert | Save Before Quit, Skip Confirmation, Native Full-Screen Alert, Randomize Alert Background, Alert Background (20 named choices) |
+| Backgrounds | On or off toggles for all 20 named backgrounds (Classic 1 to 6 and Extra 7 to 20) with a live hover preview card |
+| Options | Language (Auto or 13 languages), Check for Updates, Outdated VISE Warning |
 
 > [!NOTE]
-> Manual edits to `NativeQuit.ini` also hot-reload while the game runs; every key is documented in [NativeQuit.ini.example](NativeQuit.ini.example). Logs go to `NativeQuit.log` next to the plugin.
+> Manual edits to `NativeQuit.ini` also hot-reload while the game runs. Every key is listed in [NativeQuit.ini.example](NativeQuit.ini.example). Diagnostic logs write to `NativeQuit.log` next to the plugin.
 
 ## Releases
 
@@ -74,6 +136,8 @@ cargo build --release --locked
 Rename `target\release\NativeQuit.dll` to `NativeQuit.asi`, copy `NativeQuit.ini.example` to `NativeQuit.ini`, and place both in `plugins/`.
 
 ## Credits
+
+NativeQuit builds on these open-source projects:
 
 - NativeQuit development, Pause Menu UI, and localization by [@0xAuro](https://github.com/0xAuro).
 - [VISE](https://github.com/letilav0/VISE) (MIT) for the host plugin loader and GameUI page API (see [THIRD-PARTY.txt](THIRD-PARTY.txt)).
