@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1](https://github.com/0xAuro/NativeQuit/compare/v0.8.0...v0.8.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* compatibility patch for newer runners with separated game folders and VISE v1.3.0 (restores live exit-background previews in Settings and updates Save and Quit VISE requirements) ([efadcdc](https://github.com/0xAuro/NativeQuit/commit/efadcdc97c3cebbc6b4349be9a5ade2f92b76a24))
+
 ## [0.8.0](https://github.com/0xAuro/NativeQuit/compare/v0.7.1...v0.8.0) (2027-01-02)
 
 
